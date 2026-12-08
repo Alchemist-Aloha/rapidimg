@@ -1,3 +1,10 @@
+//! The single GPUI view: navigation state, the decode/prefetch scheduler, the texture cache,
+//! and rendering of the canvas, gallery grid and Material 3 overlays.
+//!
+//! Threading: decodes run on the dedicated rayon pool and report back through an unbounded
+//! channel drained on the UI thread (`Msg`). Every job carries the source `epoch`, so results
+//! from a folder the user already left are dropped. See `docs/architecture.md`.
+
 use crate::cache::{ByteLru, Weigh};
 use crate::config::{Boundary, CanvasBg, Config, RawMode, ScrollAction};
 use crate::decode::{self, ImageInfo, Stage, Want};
@@ -30,7 +37,7 @@ struct Tex {
 impl Weigh for Tex {
     fn bytes(&self) -> usize {
         let s = self.img.size(0);
-        (s.width.0 * s.height.0 * 4) as usize
+        (s.width.0 * s.height.0 * 4) as usize * self.img.frame_count()
     }
 }
 
@@ -58,7 +65,6 @@ enum Msg {
     Image {
         key: Key,
         epoch: u64,
-        idx: usize,
         tex: Option<Tex>,
         err: Option<String>,
     },
@@ -139,6 +145,9 @@ pub struct Viewer {
     flip_h: bool,
     flip_v: bool,
     transform_task: Option<Task<()>>,
+    /// Current animation frame and the timer advancing it.
+    frame: usize,
+    anim_task: Option<Task<()>>,
 
     title: String,
     gallery: bool,
@@ -190,11 +199,15 @@ impl Viewer {
                     let _ = tx.unbounded_send(Msg::Theme);
                 }
             })
+            .inspect_err(|e| log::warn!("theme live reload disabled: {e}"))
             .ok()
             .map(|mut w| {
                 use notify::Watcher;
                 for p in palette::watch_paths(&cfg.theme) {
-                    let _ = w.watch(&p, notify::RecursiveMode::Recursive);
+                    // Missing dirs (no Noctalia, no Luciole) are normal; just skip them.
+                    if let Err(e) = w.watch(&p, notify::RecursiveMode::Recursive) {
+                        log::debug!("not watching {}: {e}", p.display());
+                    }
                 }
                 w
             })
@@ -229,6 +242,8 @@ impl Viewer {
             flip_h: false,
             flip_v: false,
             transform_task: None,
+            frame: 0,
+            anim_task: None,
             title: String::new(),
             gallery,
             gallery_scroll: UniformListScrollHandle::new(),
@@ -284,7 +299,9 @@ impl Viewer {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let md = std::fs::metadata(&canon).ok();
+            let md = std::fs::metadata(&canon)
+                .inspect_err(|e| log::debug!("no metadata for {}: {e}", canon.display()))
+                .ok();
             self.source = Arc::new(DirSource::new(
                 canon.parent().map(PathBuf::from).unwrap_or_default(),
             ));
@@ -371,10 +388,14 @@ impl Viewer {
                     let _ = tx.unbounded_send(Msg::Rescan { epoch });
                 }
             })
+            .inspect_err(|e| log::warn!("folder live watch disabled: {e}"))
             .ok()
             .and_then(|mut w| {
                 use notify::Watcher;
                 w.watch(self.source.location(), notify::RecursiveMode::NonRecursive)
+                    .inspect_err(|e| {
+                        log::warn!("can't watch {}: {e}", self.source.location().display())
+                    })
                     .ok()
                     .map(|_| w)
             });
@@ -391,7 +412,19 @@ impl Viewer {
                 at,
             } if epoch == self.epoch => {
                 let same_source = source.location() == self.source.location();
+                log::info!(
+                    "opened {} ({} images{})",
+                    source.location().display(),
+                    entries.len(),
+                    if source.is_archive() { ", archive" } else { "" }
+                );
                 self.source = source;
+                if entries != self.entries {
+                    // Thumbnails are keyed by index, which a new listing invalidates.
+                    self.thumbs_inflight.clear();
+                    let dropped = self.thumbs.drain();
+                    self.pending_drop.extend(dropped.into_iter().map(|t| t.0));
+                }
                 self.entries = entries;
                 self.loading_source = false;
                 let idx = match at {
@@ -410,35 +443,42 @@ impl Viewer {
                 }
             }
             Msg::OpenFailed { epoch, err } if epoch == self.epoch => {
+                log::error!("open failed: {err}");
                 self.loading_source = false;
                 self.error = Some(err);
             }
             Msg::Image {
                 key,
                 epoch,
-                idx,
                 tex,
                 err,
             } => {
                 self.inflight.remove(&key);
+                // Match by key, not index: a folder scan can land after the priority decode
+                // and move the opened file to a different index.
+                let cur = (epoch == self.epoch && self.index < self.entries.len())
+                    .then(|| self.key(self.index));
+                let is_current = cur.as_ref() == Some(&key.0);
                 let Some(tex) = tex else {
-                    if epoch == self.epoch
-                        && idx == self.index
-                        && let Some(err) = err
-                    {
-                        self.shown = None;
-                        self.error = Some(err);
+                    match err {
+                        Some(err) if is_current => {
+                            self.shown = None;
+                            self.error = Some(err);
+                        }
+                        // Skipped as out of window under a stale index, yet it's on screen now.
+                        None if is_current && !self.gallery && !key.1 => {
+                            self.request(self.index, Want::Fast)
+                        }
+                        _ => {}
                     }
                     cx.notify();
                     return;
                 };
-                let cur =
-                    (epoch == self.epoch && idx < self.entries.len()).then(|| self.key(self.index));
                 let evicted = self
                     .cache
                     .insert(key.clone(), tex.clone(), |k| Some(&k.0) == cur.as_ref());
                 self.pending_drop.extend(evicted.into_iter().map(|t| t.img));
-                if epoch == self.epoch && idx == self.index && !self.gallery {
+                if is_current && !self.gallery {
                     let want_full = !self.raw_prefer_preview;
                     let showing_full = self
                         .shown
@@ -561,7 +601,6 @@ impl Viewer {
                 let _ = tx.unbounded_send(Msg::Image {
                     key: key.clone(),
                     epoch,
-                    idx,
                     tex,
                     err,
                 });
@@ -572,28 +611,43 @@ impl Viewer {
             {
                 return done(None, None);
             }
+            let t = std::time::Instant::now();
             let res = src
                 .read_bytes(&entry)
                 .and_then(|b| decode::decode(&b, &entry.name, want, &cfg, cancel));
             match res {
-                Ok(d) => match to_render(d.width, d.height, d.bgra) {
-                    Some(img) => done(
-                        Some(Tex {
-                            img,
-                            info: Arc::new(d.info),
-                            stage: d.stage,
-                        }),
-                        None,
-                    ),
-                    None => done(None, Some(format!("{}: bad pixel buffer", entry.name))),
-                },
+                Ok(mut d) => {
+                    log::debug!(
+                        "decoded {} {}x{} {:?} in {} ms",
+                        entry.name,
+                        d.width,
+                        d.height,
+                        d.stage,
+                        t.elapsed().as_millis()
+                    );
+                    match to_render(d.width, d.height, d.take_frames()) {
+                        Some(img) => done(
+                            Some(Tex {
+                                img,
+                                info: Arc::new(d.info),
+                                stage: d.stage,
+                            }),
+                            None,
+                        ),
+                        None => done(None, Some(format!("{}: bad pixel buffer", entry.name))),
+                    }
+                }
                 Err(e)
                     if e.downcast_ref::<flashraw::Error>()
                         .is_some_and(|e| matches!(e, flashraw::Error::Cancelled)) =>
                 {
+                    log::debug!("cancelled full RAW development of {}", entry.name);
                     done(None, None)
                 }
-                Err(e) => done(None, Some(format!("{}: {e:#}", entry.name))),
+                Err(e) => {
+                    log::warn!("decode failed: {}: {e:#}", entry.name);
+                    done(None, Some(format!("{}: {e:#}", entry.name)))
+                }
             }
         });
     }
@@ -618,8 +672,9 @@ impl Viewer {
             let img = src
                 .read_bytes(&entry)
                 .and_then(|b| decode::thumbnail(&b, &entry.name, THUMB))
+                .inspect_err(|e| log::warn!("thumbnail failed: {}: {e:#}", entry.name))
                 .ok()
-                .and_then(|d| to_render(d.width, d.height, d.bgra));
+                .and_then(|mut d| to_render(d.width, d.height, d.take_frames()));
             let _ = tx.unbounded_send(Msg::Thumb { epoch, idx, img });
         });
     }
@@ -642,6 +697,7 @@ impl Viewer {
             self.pan = Point::default();
             (self.rot, self.flip_h, self.flip_v) = (0, false, false);
             self.transform_task = None;
+            self.frame = 0;
         }
         let view = self
             .shown
@@ -658,7 +714,38 @@ impl Viewer {
             self.retransform(cx);
         }
         self.schedule_raw_full(cx);
+        self.start_animation(cx);
         cx.notify();
+    }
+
+    /// Advance animation frames on their own delays while this entry stays on screen.
+    fn start_animation(&mut self, cx: &mut Context<Self>) {
+        self.anim_task = None;
+        let Some(s) = &self.shown else { return };
+        let n = s.view.frame_count();
+        if n <= 1 || self.gallery {
+            return;
+        }
+        let key = s.key.0.clone();
+        self.anim_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let delay = this.update(cx, |v, _| {
+                    v.shown
+                        .as_ref()
+                        .filter(|s| s.key.0 == key)
+                        .map(|s| frame_delay(&s.view, v.frame.min(n - 1)))
+                });
+                let Ok(Some(delay)) = delay else { break };
+                cx.background_executor().timer(delay).await;
+                let alive = this.update(cx, |v, cx| {
+                    v.frame = (v.frame + 1) % n;
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     fn schedule_raw_full(&mut self, cx: &mut Context<Self>) {
@@ -713,12 +800,7 @@ impl Viewer {
         let (rot, fh, fv) = (self.rot, self.flip_h, self.flip_v);
         let job = cx.background_spawn(async move {
             let sz = base.size(0);
-            let (mut px, mut w, mut h) = (
-                base.as_bytes(0).unwrap_or_default().to_vec(),
-                sz.width.0 as u32,
-                sz.height.0 as u32,
-            );
-            let ops = [(fh, 2), (fv, 4)]
+            let ops: Vec<u32> = [(fh, 2), (fv, 4)]
                 .into_iter()
                 .filter(|o| o.0)
                 .map(|o| o.1)
@@ -727,11 +809,23 @@ impl Viewer {
                     2 => Some(3),
                     3 => Some(8),
                     _ => None,
-                });
-            for o in ops {
-                (px, w, h) = decode::orient(&px, w, h, o);
+                })
+                .collect();
+            let (mut out_w, mut out_h) = (sz.width.0 as u32, sz.height.0 as u32);
+            let mut frames = Vec::with_capacity(base.frame_count());
+            for i in 0..base.frame_count() {
+                let (mut px, mut w, mut h) = (
+                    base.as_bytes(i).unwrap_or_default().to_vec(),
+                    sz.width.0 as u32,
+                    sz.height.0 as u32,
+                );
+                for &o in &ops {
+                    (px, w, h) = decode::orient(&px, w, h, o);
+                }
+                (out_w, out_h) = (w, h);
+                frames.push((px, frame_delay(&base, i).as_millis() as u32));
             }
-            to_render(w, h, px)
+            to_render(out_w, out_h, frames)
         });
         self.transform_task = Some(cx.spawn(async move |this, cx| {
             let Some(img) = job.await else { return };
@@ -981,6 +1075,9 @@ impl Viewer {
     }
     fn set_gallery(&mut self, on: bool, cx: &mut Context<Self>) {
         self.gallery = on;
+        if on {
+            self.anim_task = None;
+        }
         if on && let Some(t) = self.raw_cancel.take() {
             t.cancel()
         }
@@ -1015,9 +1112,13 @@ impl Viewer {
                     self.index = usize::MAX; // force refresh
                     self.set_index(i, cx);
                 }
+                log::info!("trashed {}", path.display());
                 self.toast(format!("Moved {} to trash", entry.name), Some(path), cx);
             }
-            Err(e) => self.toast(format!("Trash failed: {e}"), None, cx),
+            Err(e) => {
+                log::error!("trash failed for {}: {e}", path.display());
+                self.toast(format!("Trash failed: {e}"), None, cx)
+            }
         }
     }
     fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
@@ -1046,7 +1147,10 @@ impl Viewer {
                     cx,
                 );
             }
-            _ => self.toast("Couldn't restore from trash".into(), None, cx),
+            other => {
+                log::error!("restore of {} failed: {other:?}", path.display());
+                self.toast("Couldn't restore from trash".into(), None, cx)
+            }
         }
     }
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
@@ -1133,15 +1237,40 @@ impl Viewer {
         );
         let dark = palette::resolve_dark(&self.cfg.theme, system_dark);
         let p = palette::load(&self.cfg.theme, dark);
+        // Appearance and file-watch events repeat; only repaint and log on a real change.
+        if cx.try_global::<Palette>() == Some(&p) {
+            return;
+        }
+        log::info!("theme applied ({})", if dark { "dark" } else { "light" });
         palette::apply(&p, dark, cx);
         cx.notify();
     }
 }
 
 /// BGRA pixels -> GPU-uploadable image (`None` if the buffer doesn't match the size).
-fn to_render(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
-    let frame = image::Frame::new(image::RgbaImage::from_raw(w, h, bgra)?);
-    Some(Arc::new(RenderImage::new([frame])))
+fn to_render(w: u32, h: u32, frames: Vec<(Vec<u8>, u32)>) -> Option<Arc<RenderImage>> {
+    let frames = frames
+        .into_iter()
+        .map(|(px, ms)| {
+            let delay = image::Delay::from_numer_denom_ms(ms, 1);
+            Some(image::Frame::from_parts(
+                image::RgbaImage::from_raw(w, h, px)?,
+                0,
+                0,
+                delay,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Arc::new(RenderImage::new(frames)))
+}
+
+/// How long frame `i` stays up. Browsers treat delays under 20 ms as 100 ms; so do we.
+fn frame_delay(img: &RenderImage, i: usize) -> Duration {
+    let (n, d) = img.delay(i).numer_denom_ms();
+    match n / d.max(1) {
+        ms if ms < 20 => Duration::from_millis(100),
+        ms => Duration::from_millis(ms as u64),
+    }
 }
 
 /// Subsequence match; consecutive and word-start hits score higher. `None` when not a match.
@@ -1218,6 +1347,9 @@ fn human_size(b: u64) -> String {
 impl Viewer {
     fn render_canvas(&mut self, p: &Palette, window: &mut Window) -> AnyElement {
         let img = self.shown.as_ref().map(|s| s.view.clone());
+        let frame = img
+            .as_ref()
+            .map_or(0, |i| self.frame.min(i.frame_count().saturating_sub(1)));
         let zoom = self.effective_zoom(window);
         let sf = window.scale_factor();
         let pan = self.pan;
@@ -1251,7 +1383,7 @@ impl Viewer {
                         row += 1;
                     }
                 }
-                let _ = window.paint_image(bounds, ib, Corners::default(), img, 0, false);
+                let _ = window.paint_image(bounds, ib, Corners::default(), img, frame, false);
             },
         )
         .size_full()

@@ -1,45 +1,147 @@
-name: release
+name: build
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: '1.100.1'
+  # AppImages (linuxdeploy, appimagetool, ours) run without FUSE on CI runners.
+  APPIMAGE_EXTRACT_AND_RUN: '1'
+  # Packaged-binary canary: real RAW/HEIC/AVIF/JXL/JPEG/PNG fixtures, decoded headless.
+  CANARY: tests/fixtures/*.jpg tests/fixtures/*.png tests/fixtures/*.heic tests/fixtures/*.avif tests/fixtures/*.jxl tests/fixtures/*.raf
 
 jobs:
   test:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@master
-        with: { toolchain: '1.100.1', components: 'clippy, rustfmt' }
-      - run: sudo apt-get update && sudo apt-get install -y nasm libwayland-dev libxkbcommon-dev libvulkan-dev libfontconfig-dev
+        with: { toolchain: '${{ env.RUST_TOOLCHAIN }}', components: 'clippy, rustfmt' }
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm pkg-config libwayland-dev libxkbcommon-dev libvulkan-dev \
+            libfontconfig1-dev libfreetype-dev liblzma-dev
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # Decode canary: real .raf/.heic/.avif/.jxl/.jpg/.png fixtures + zip/tar archives.
-      - run: cargo test --release --locked
+      - run: cargo test --locked
 
-  package:
-    if: startsWith(github.ref, 'refs/tags/')
+  # .deb + .AppImage on the newest Ubuntu runner (26.04): the AppImage needs a host glibc at least as new.
+  deb-appimage:
     needs: test
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-26.04 }
+          - { arch: aarch64, runner: ubuntu-26.04-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@master
-        with: { toolchain: '1.100.1' }
-      - run: sudo apt-get update && sudo apt-get install -y nasm libwayland-dev libxkbcommon-dev libvulkan-dev libfontconfig-dev libfuse2
-      - run: cargo install cargo-deb --locked
-      - run: cargo deb
-      - name: AppImage
+        with: { toolchain: '${{ env.RUST_TOOLCHAIN }}' }
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: release-${{ matrix.arch }}
+      - name: System dependencies
         run: |
-          curl -fsSLo /usr/local/bin/linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-          curl -fsSLo /usr/local/bin/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x /usr/local/bin/linuxdeploy /usr/local/bin/appimagetool
-          packaging/appimage.sh
-      - name: Smoke-test packaged binary
-        run: target/release/rapidimg --version
-      - uses: softprops/action-gh-release@v2
+          sudo apt-get update
+          sudo apt-get install -y nasm pkg-config libwayland-dev libxkbcommon-dev libvulkan-dev \
+            libfontconfig1-dev libfreetype-dev liblzma-dev file desktop-file-utils
+      - run: cargo build --release --locked
+      - name: Install cargo-deb
+        run: cargo install cargo-deb --locked
+      - name: Build .deb
+        run: cargo deb --no-build
+      - name: Canary on the installed .deb
+        run: |
+          sudo apt-get install -y ./target/debian/*.deb
+          dpkg -L rapidimg
+          /usr/bin/rapidimg --version
+          /usr/bin/rapidimg --decode-check $CANARY
+      - name: Fetch linuxdeploy + appimagetool
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSLo "$HOME/.local/bin/linuxdeploy" \
+            "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${{ matrix.arch }}.AppImage"
+          curl -fsSLo "$HOME/.local/bin/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.arch }}.AppImage"
+          chmod +x "$HOME/.local/bin/linuxdeploy" "$HOME/.local/bin/appimagetool"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build .AppImage
+        run: packaging/appimage.sh
+      - name: Canary on the .AppImage
+        run: |
+          app=$(ls target/rapidimg-*-${{ matrix.arch }}.AppImage)
+          chmod +x "$app"
+          "$app" --version
+          "$app" --decode-check $CANARY
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: rapidimg-${{ matrix.arch }}-deb-appimage
+          path: |
+            target/debian/*.deb
+            target/rapidimg-*.AppImage
+          if-no-files-found: error
+
+  # Arch Linux package via makepkg from the checked-out source.
+  pacman:
+    needs: test
+    runs-on: ubuntu-26.04
+    container: archlinux:base-devel
+    steps:
+      - name: System dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git rustup nasm wayland vulkan-icd-loader libxkbcommon \
+            fontconfig freetype2 xz namcap
+          useradd -m builder
+      - uses: actions/checkout@v7.0.1
+      - name: Source tarball for makepkg
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir -p /home/builder/pkg
+          cp packaging/PKGBUILD /home/builder/pkg/
+          sed -i "s/^pkgver=.*/pkgver=$ver/" /home/builder/pkg/PKGBUILD
+          git archive --prefix="rapidimg-$ver/" -o "/home/builder/pkg/rapidimg-$ver.tar.gz" HEAD
+          chown -R builder:builder /home/builder/pkg
+      - name: makepkg (build, check canary, package)
+        run: |
+          su builder -c "rustup toolchain install $RUST_TOOLCHAIN --profile minimal"
+          su builder -c "cd ~/pkg && makepkg --noconfirm --cleanbuild"
+      - name: Install and run the packaged binary
+        run: |
+          pacman -U --noconfirm /home/builder/pkg/rapidimg-*.pkg.tar.zst
+          namcap /home/builder/pkg/rapidimg-*.pkg.tar.zst || true
+          rapidimg --version
+          rapidimg --decode-check $CANARY
+          mkdir -p dist && cp /home/builder/pkg/rapidimg-*.pkg.tar.zst dist/
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: rapidimg-x86_64-pacman
+          path: dist/*.pkg.tar.zst
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [deb-appimage, pacman]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with: { path: dist, merge-multiple: true }
+      - uses: softprops/action-gh-release@v3.0.5
         with:
           files: |
-            target/debian/*.deb
-            target/*.AppImage
+            dist/**/*.deb
+            dist/**/*.AppImage
+            dist/**/*.pkg.tar.zst
             packaging/PKGBUILD

@@ -613,4 +613,29 @@ mod tests {
         );
         assert_eq!(sibling_container(&d.join("a"), false, true), None);
     }
+
+    #[test]
+    fn sevenz_solid_block() {
+        let d = tmpdir("7z");
+        let src = d.join("src");
+        std::fs::create_dir_all(src.join("ch01")).unwrap();
+        for n in ["ch01/1.png", "ch01/2.png", "ch01/notes.txt"] {
+            std::fs::write(src.join(n), n.repeat(100)).unwrap();
+        }
+        let ar = d.join("book.cb7");
+        sevenz_rust2::compress_to_path(&src, &ar).unwrap();
+        let s = ArchiveSource::open(&ar).unwrap();
+        let mut e = s.list_entries().unwrap();
+        sort_entries(&mut e, SortBy::Natural, false);
+        assert_eq!(e.len(), 2);
+        // Second read is served from the cached solid block.
+        assert_eq!(
+            s.read_bytes(&e[0]).unwrap(),
+            "ch01/1.png".repeat(100).as_bytes()
+        );
+        assert_eq!(
+            s.read_bytes(&e[1]).unwrap(),
+            "ch01/2.png".repeat(100).as_bytes()
+        );
+    }
 }

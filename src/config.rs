@@ -1,3 +1,6 @@
+//! `~/.config/rapidimg/config.toml`: every key has a default, so a partial or missing file works.
+//! The reference for users lives in `docs/configuration.md`; keep both in sync.
+
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -212,7 +215,7 @@ impl Config {
         let path = config_dir().join("config.toml");
         match std::fs::read_to_string(&path) {
             Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
-                eprintln!("rapidimg: ignoring invalid {}: {e}", path.display());
+                log::error!("ignoring invalid {}: {e}", path.display());
                 Config::default()
             }),
             Err(_) => Config::default(),
