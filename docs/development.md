@@ -60,7 +60,8 @@ never log file contents, EXIF GPS coordinates or other personal data at `info` o
   `cargo test --release timings -- --ignored --nocapture` decodes and thumbnails the 24 MP
   fixtures and prints release-mode times.
 - **Startup phases:** with `RUST_LOG=rapidimg=debug`, rapidimg prints `startup: … at N ms` from
-  process start: app running, window created, first frame, image on screen.
+  process start: app running, window created, first frame, and the first render containing
+  the image (not a compositor presentation timestamp).
 - **Launch versus other viewers:** see [benchmarks.md](benchmarks.md) (local `bench/` scripts,
   headless umbriel).
 

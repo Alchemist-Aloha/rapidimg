@@ -112,6 +112,25 @@ Remaining:
 - **HEIC:** the synthetic file is a single HEVC tile, so heic-rs decodes it on one thread.
   Phone HEICs are tile grids and decode in parallel.
 
+## 2026-12-08: First-frame decode on Wayland
+
+Release builds on the live Umbriel session (`DP-1`, `agent-test`), warm file cache,
+seven interleaved runs per build and image. Times are medians in ms from process spawn.
+`Map` is the compositor's window event. `Image render` is the first app render containing
+the image; it is not a display refresh timestamp.
+
+| Image | Map before | Map after | Image render before | Image render after |
+|---|---:|---:|---:|---:|
+| Tiny PNG | 229 | 231 | 211 | 214 |
+| 24 MP JPEG | 239 | 306 | 201 | 269 |
+| 24 MP JXL | 347 | 398 | 303 | 365 |
+| 24 MP HEIC | 216 | 913 | not observed | 881 |
+
+Before, the HEIC mapped blank; its decode completed at 683 ms, and the inactive test
+workspace did not produce a subsequent render. After, the first submitted buffer
+contains the image. The trade-off is that GPUI's roughly 180–200 ms of window and GPU
+setup no longer overlaps the decode. A tiny file still maps at roughly the same time.
+
 ## Re-running
 
 The scripts live in `bench/`. That directory is git-ignored, so they exist only in local checkouts.

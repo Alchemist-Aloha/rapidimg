@@ -146,8 +146,8 @@ fn main() {
         .build()
         .expect("failed to start decode thread pool");
     let pool = std::sync::Arc::new(pool);
-    // The first image decodes while GPUI sets up the GPU and window.
-    let boot = viewer::boot(&cfg, &pool, &path, gallery);
+    // Start decoding before GPUI initializes, then await the result without blocking its loop.
+    let boot = viewer::boot(&cfg, &pool, path, gallery);
     log::debug!("startup: config and pool ready at {} ms", since_start());
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -178,14 +178,22 @@ fn main() {
                 ..Default::default()
             };
             let fullscreen = cfg.general.start_fullscreen;
-            let cfg = cfg.clone();
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                if fullscreen {
-                    window.toggle_fullscreen();
+            cx.spawn(async move |cx| {
+                let boot = boot.await;
+                let opened = cx.update(|cx| {
+                    gpui_kit::open_window(options, cx, move |window, cx| {
+                        if fullscreen {
+                            window.toggle_fullscreen();
+                        }
+                        log::debug!("startup: window created at {} ms", since_start());
+                        cx.new(|cx| viewer::Viewer::new(cfg, pool, boot, window, cx))
+                    })
+                });
+                if let Err(e) = opened.await {
+                    log::error!("could not open rapidimg window: {e:#}");
+                    cx.update(|cx| cx.quit());
                 }
-                log::debug!("startup: window created at {} ms", since_start());
-                cx.new(|cx| viewer::Viewer::new(cfg, pool, boot, path, gallery, window, cx))
             })
-            .detach_and_log_err(cx);
+            .detach();
         });
 }

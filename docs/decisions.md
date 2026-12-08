@@ -3,6 +3,13 @@
 Short records of choices that differ from `specs.md` or that a future reader would question.
 Newest first. Add an entry whenever you deviate from the spec or pick between real options.
 
+## 2026-12-08: Decode before requesting the first window
+
+For a single-image or archive launch, await the initial decode before asking GPUI to
+open a window. GPUI draws immediately when creating the Wayland window and exposes no
+way to defer its first presentation while setting up the GPU. Slow inputs therefore
+delay mapping, but do not show a blank canvas. Gallery launches stay asynchronous.
+
 ## 2026-12-08: CI on Ubuntu 26.04 runners
 
 Latest GitHub images (`ubuntu-26.04`, `ubuntu-26.04-arm`) and pinned action versions.

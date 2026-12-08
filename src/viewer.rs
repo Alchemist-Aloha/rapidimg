@@ -14,13 +14,16 @@ use crate::decode::{self, ImageInfo, Stage, Want};
 use crate::keys::{self, *};
 use crate::palette::{self, Palette};
 use crate::source::{self, DirSource, MediaEntry, MediaSource};
+use anyhow::Context as _;
 use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use futures::channel::mpsc::{UnboundedSender, unbounded};
+use futures::channel::oneshot;
+use futures::future::{Either, ready};
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
@@ -190,22 +193,19 @@ pub struct Viewer {
     _theme_watcher: Option<notify::RecommendedWatcher>,
     _appearance: Option<Subscription>,
     _accent: Task<()>,
-    /// Startup decode started by `boot`, adopted by the first `open`.
-    early: Option<(PathBuf, MediaEntry)>,
 }
 
 impl Viewer {
+    /// Create the startup view, with the initial image (or error) already available.
     pub fn new(
         cfg: Arc<Config>,
         pool: Arc<rayon::ThreadPool>,
         boot: Boot,
-        path: PathBuf,
-        gallery: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let default_size = cfg.view.default_size;
-        let Boot { tx, mut rx, early } = boot;
+        let (tx, mut rx) = unbounded();
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -258,8 +258,8 @@ impl Viewer {
             focus,
             pool,
             tx,
-            epoch: 0,
-            epoch_atomic: Arc::new(AtomicU64::new(0)),
+            epoch: 1,
+            epoch_atomic: Arc::new(AtomicU64::new(1)),
             cur_atomic: Arc::new(AtomicUsize::new(0)),
             source: Arc::new(DirSource::new(PathBuf::from("."))),
             entries: Vec::new(),
@@ -282,7 +282,7 @@ impl Viewer {
             frame: 0,
             anim_task: None,
             title: String::new(),
-            gallery,
+            gallery: matches!(&boot.0, Launch::Gallery(_)),
             gallery_scroll: UniformListScrollHandle::new(),
             gallery_cols: 6,
             show_info: false,
@@ -303,17 +303,11 @@ impl Viewer {
             _theme_watcher: None,
             _appearance: Some(appearance),
             _accent: accent,
-            early,
         };
         this.arm_watcher();
         this.reload_theme(cx);
         log::debug!("startup: theme applied at {} ms", crate::since_start());
-        this.open(path, None, cx);
-        // The early decode usually finished during window setup: take it now so the first
-        // frame already shows the image.
-        while let Ok(msg) = rx.try_recv() {
-            this.on_msg(msg, cx);
-        }
+        this.start(boot.0, cx);
         cx.spawn(async move |this, cx| {
             while let Some(msg) = rx.next().await {
                 if this.update(cx, |v, cx| v.on_msg(msg, cx)).is_err() {
@@ -326,6 +320,58 @@ impl Viewer {
     }
 
     // ------------------------------------------------------------ sources
+
+    fn start(&mut self, launch: Launch, cx: &mut Context<Self>) {
+        let epoch = self.epoch;
+        let initial = match launch {
+            Launch::Gallery(path) => {
+                self.queue_listing(At::First, move |cfg| {
+                    source::open_location(&path, cfg.general.include_archives)
+                });
+                return;
+            }
+            Launch::Image(Ok(initial)) => initial,
+            Launch::Image(Err(e)) => {
+                self.on_msg(
+                    Msg::OpenFailed {
+                        epoch,
+                        err: format!("{e:#}"),
+                    },
+                    cx,
+                );
+                return;
+            }
+        };
+        self.source = initial.source;
+        self.entries = initial.entries;
+        if let Some((tex, err)) = initial.image {
+            self.on_msg(
+                Msg::Image {
+                    epoch,
+                    key: (self.key(0), false),
+                    tex,
+                    err,
+                },
+                cx,
+            );
+        }
+        if initial.scan_pending {
+            let at = At::Name(self.entries[0].name.clone());
+            let source = self.source.clone();
+            self.queue_listing(at, move |_| {
+                Ok(source::Opened {
+                    source,
+                    select: None,
+                })
+            });
+        } else {
+            self.source_ready();
+            self.watch_dir();
+            if !self.entries.is_empty() {
+                self.prefetch();
+            }
+        }
+    }
 
     fn key(&self, idx: usize) -> String {
         entry_key(self.source.location(), &self.entries[idx].name)
@@ -346,30 +392,31 @@ impl Viewer {
         self.pending_drop.extend(dropped.into_iter().map(|t| t.0));
         let mut at = at.unwrap_or(At::First);
 
-        // Priority path: an image file is decoded before its folder is scanned. At startup
-        // `boot` already started that decode; adopt it rather than decoding twice.
-        let early = self.early.take();
-        let adopted = early.is_some();
-        if let Some((dir, entry)) = early.or_else(|| priority_entry(&path)) {
+        // An explicitly opened image can decode before its directory is scanned.
+        if !self.gallery
+            && let Some((dir, entry)) = priority_entry(&path)
+        {
             let name = entry.name.clone();
             self.source = Arc::new(DirSource::new(dir));
             self.entries = vec![entry];
-            if adopted {
-                self.inflight.insert((self.key(0), false));
-            }
             self.set_index(0, cx);
             at = At::Name(name);
         }
 
+        self.queue_listing(at, move |cfg| {
+            source::open_location(&path, cfg.general.include_archives)
+        });
+    }
+
+    fn queue_listing(
+        &self,
+        at: At,
+        open: impl FnOnce(&Config) -> anyhow::Result<source::Opened> + Send + 'static,
+    ) {
         let (tx, epoch, cfg) = (self.tx.clone(), self.epoch, self.cfg.clone());
         self.pool.spawn(move || {
-            let res = source::open_location(&path, cfg.general.include_archives).and_then(|o| {
-                let mut entries = o.source.list_entries()?;
-                source::sort_entries(
-                    &mut entries,
-                    cfg.general.sort_by,
-                    cfg.general.sort_descending,
-                );
+            let res = open(&cfg).and_then(|o| {
+                let entries = sorted_entries(o.source.as_ref(), &cfg)?;
                 let at = o.select.map(At::Name).unwrap_or(at);
                 Ok((o.source, entries, at))
             });
@@ -555,6 +602,24 @@ impl Viewer {
 
     // ------------------------------------------------------------ loading
 
+    fn source_ready(&mut self) {
+        self.loading_source = false;
+        log::info!(
+            "opened {} ({} images{})",
+            self.source.location().display(),
+            self.entries.len(),
+            if self.source.is_archive() {
+                ", archive"
+            } else {
+                ""
+            }
+        );
+        if self.entries.is_empty() {
+            self.shown = None;
+            self.error = Some(format!("No images in {}", self.source.source_label()));
+        }
+    }
+
     fn on_msg(&mut self, msg: Msg, cx: &mut Context<Self>) {
         match msg {
             Msg::Opened {
@@ -564,12 +629,26 @@ impl Viewer {
                 at,
             } if epoch == self.epoch => {
                 let same_source = source.location() == self.source.location();
-                log::info!(
-                    "opened {} ({} images{})",
-                    source.location().display(),
-                    entries.len(),
-                    if source.is_archive() { ", archive" } else { "" }
-                );
+                let idx = match at {
+                    At::Name(n) => entries.iter().position(|e| e.name == n).unwrap_or(0),
+                    At::First => 0,
+                    At::Last => entries.len().saturating_sub(1),
+                };
+                // The priority image (or its decode error) is already current. A folder scan
+                // only moves its index; it must not clear the error and retry the decode.
+                let keep_current = self.loading_source
+                    && same_source
+                    && !self.gallery
+                    && self
+                        .entries
+                        .get(self.index)
+                        .zip(entries.get(idx))
+                        .is_some_and(|(old, new)| old.name == new.name)
+                    && (self.error.is_some()
+                        || self
+                            .shown
+                            .as_ref()
+                            .is_some_and(|s| s.key.0 == self.key(self.index)));
                 self.source = source;
                 if entries != self.entries {
                     // Thumbnails are keyed by index, which a new listing invalidates.
@@ -578,16 +657,13 @@ impl Viewer {
                     self.pending_drop.extend(dropped.into_iter().map(|t| t.0));
                 }
                 self.entries = entries;
-                self.loading_source = false;
-                let idx = match at {
-                    At::Name(n) => self.entries.iter().position(|e| e.name == n).unwrap_or(0),
-                    At::First => 0,
-                    At::Last => self.entries.len().saturating_sub(1),
-                };
-                if self.entries.is_empty() {
-                    self.shown = None;
-                    self.error = Some(format!("No images in {}", self.source.source_label()));
-                } else {
+                self.source_ready();
+                if keep_current {
+                    self.index = idx;
+                    self.cur_atomic.store(idx, Relaxed);
+                    self.schedule_raw_full(cx);
+                    self.prefetch();
+                } else if !self.entries.is_empty() {
                     self.set_index(idx, cx);
                 }
                 if !same_source || self._dir_watcher.is_none() {
@@ -1478,13 +1554,16 @@ fn entry_key(location: &std::path::Path, name: &str) -> String {
 
 /// For an image file (not an archive): its folder and its own entry, so it can be shown before
 /// the folder scan. Blocking metadata calls.
-fn priority_entry(path: &std::path::Path) -> Option<(PathBuf, MediaEntry)> {
-    if !path.is_file() || source::is_archive_path(path) {
+fn priority_entry(path: &Path) -> Option<(PathBuf, MediaEntry)> {
+    if !path.is_file() {
         return None;
     }
     let canon = std::fs::canonicalize(path)
         .inspect_err(|e| log::debug!("can't canonicalize {}: {e}", path.display()))
         .ok()?;
+    if source::is_archive_path(&canon) {
+        return None;
+    }
     let name = canon.file_name()?.to_string_lossy().into_owned();
     let md = std::fs::metadata(&canon)
         .inspect_err(|e| log::debug!("no metadata for {}: {e}", canon.display()))
@@ -1498,38 +1577,78 @@ fn priority_entry(path: &std::path::Path) -> Option<(PathBuf, MediaEntry)> {
     Some((canon.parent().map(PathBuf::from).unwrap_or_default(), entry))
 }
 
-/// Started by `main` before GPUI: the message channel and, for an image path, that image's
-/// decode, which then overlaps GPU and window setup (~180 ms) instead of following it.
-pub struct Boot {
-    tx: UnboundedSender<Msg>,
-    rx: UnboundedReceiver<Msg>,
-    /// The priority entry whose decode is already in flight (sent as epoch 1).
-    early: Option<(PathBuf, MediaEntry)>,
+fn sorted_entries(source: &dyn MediaSource, cfg: &Config) -> anyhow::Result<Vec<MediaEntry>> {
+    let mut entries = source.list_entries()?;
+    source::sort_entries(
+        &mut entries,
+        cfg.general.sort_by,
+        cfg.general.sort_descending,
+    );
+    Ok(entries)
 }
 
+struct Initial {
+    source: Arc<dyn MediaSource>,
+    entries: Vec<MediaEntry>,
+    image: Option<(Option<Tex>, Option<String>)>,
+    scan_pending: bool,
+}
+
+enum Launch {
+    Gallery(PathBuf),
+    Image(anyhow::Result<Initial>),
+}
+
+/// Initial view state to install before the first Wayland frame.
+pub struct Boot(Launch);
+
+/// Start resolving and decoding the initial image on the pool. Gallery launches don't wait
+/// for a full-size decode. The caller awaits this before requesting a GPUI window.
 pub fn boot(
     cfg: &Arc<Config>,
     pool: &rayon::ThreadPool,
-    path: &std::path::Path,
+    path: PathBuf,
     gallery: bool,
-) -> Boot {
-    let (tx, rx) = unbounded::<Msg>();
-    let early = if gallery { None } else { priority_entry(path) };
-    if let Some((dir, entry)) = &early {
-        let (tx, cfg, dir, entry) = (tx.clone(), cfg.clone(), dir.clone(), entry.clone());
-        pool.spawn(move || {
-            let key = (entry_key(&dir, &entry.name), false);
-            let (tex, err) = decode_entry(&DirSource::new(dir), &entry, Want::Fast, &cfg, None);
-            // Epoch 1 is the viewer's first `open`, which adopts this job instead of requesting.
-            let _ = tx.unbounded_send(Msg::Image {
-                key,
-                epoch: 1,
-                tex,
-                err,
-            });
-        });
+) -> impl Future<Output = Boot> + use<> {
+    if gallery {
+        return Either::Left(ready(Boot(Launch::Gallery(path))));
     }
-    Boot { tx, rx, early }
+    let (tx, rx) = oneshot::channel();
+    let cfg = cfg.clone();
+    pool.spawn(move || {
+        let _ = tx.send(prepare_image(&path, &cfg));
+    });
+    Either::Right(async move {
+        Boot(Launch::Image(
+            rx.await
+                .context("startup decode did not finish")
+                .and_then(|r| r),
+        ))
+    })
+}
+
+fn prepare_image(path: &Path, cfg: &Config) -> anyhow::Result<Initial> {
+    let (source, entries, scan_pending) = match priority_entry(path) {
+        Some((dir, entry)) => (
+            Arc::new(DirSource::new(dir)) as Arc<dyn MediaSource>,
+            vec![entry],
+            true,
+        ),
+        None => {
+            let opened = source::open_location(path, cfg.general.include_archives)?;
+            let entries = sorted_entries(opened.source.as_ref(), cfg)?;
+            (opened.source, entries, false)
+        }
+    };
+    let image = entries
+        .first()
+        .map(|entry| decode_entry(source.as_ref(), entry, Want::Fast, cfg, None));
+    Ok(Initial {
+        source,
+        entries,
+        image,
+        scan_pending,
+    })
 }
 
 /// BGRA pixels -> GPU-uploadable image (`None` if the buffer doesn't match the size).
@@ -2285,7 +2404,7 @@ impl Render for Viewer {
         if self.shown.is_some() {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
-                log::debug!("startup: image on screen at {} ms", crate::since_start())
+                log::debug!("startup: image rendered at {} ms", crate::since_start())
             });
         }
         let p = *cx.global::<Palette>();
@@ -2296,12 +2415,10 @@ impl Render for Viewer {
         } else {
             p.surface
         };
-        let title = self
-            .entries
-            .get(self.index)
-            .map_or("rapidimg".to_string(), |e| {
-                format!("{}{} — rapidimg", crate::title_prefix(), e.name)
-            });
+        let title = self.entries.get(self.index).map_or_else(
+            || format!("{}rapidimg", crate::title_prefix()),
+            |e| format!("{}{} — rapidimg", crate::title_prefix(), e.name),
+        );
         if title != self.title {
             window.set_window_title(&title);
             self.title = title;
