@@ -15,7 +15,7 @@ use crate::keys::{self, *};
 use crate::palette::{self, Palette};
 use crate::source::{self, DirSource, MediaEntry, MediaSource};
 use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedSender, unbounded};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -190,29 +190,22 @@ pub struct Viewer {
     _theme_watcher: Option<notify::RecommendedWatcher>,
     _appearance: Option<Subscription>,
     _accent: Task<()>,
+    /// Startup decode started by `boot`, adopted by the first `open`.
+    early: Option<(PathBuf, MediaEntry)>,
 }
 
 impl Viewer {
     pub fn new(
-        cfg: Config,
-        pool: rayon::ThreadPool,
+        cfg: Arc<Config>,
+        pool: Arc<rayon::ThreadPool>,
+        boot: Boot,
         path: PathBuf,
         gallery: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let default_size = cfg.view.default_size;
-        let cfg = Arc::new(cfg);
-        let pool = Arc::new(pool);
-        let (tx, mut rx) = unbounded::<Msg>();
-        cx.spawn(async move |this, cx| {
-            while let Some(msg) = rx.next().await {
-                if this.update(cx, |v, cx| v.on_msg(msg, cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        let Boot { tx, mut rx, early } = boot;
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -310,21 +303,32 @@ impl Viewer {
             _theme_watcher: None,
             _appearance: Some(appearance),
             _accent: accent,
+            early,
         };
         this.arm_watcher();
         this.reload_theme(cx);
+        log::debug!("startup: theme applied at {} ms", crate::since_start());
         this.open(path, None, cx);
+        // The early decode usually finished during window setup: take it now so the first
+        // frame already shows the image.
+        while let Ok(msg) = rx.try_recv() {
+            this.on_msg(msg, cx);
+        }
+        cx.spawn(async move |this, cx| {
+            while let Some(msg) = rx.next().await {
+                if this.update(cx, |v, cx| v.on_msg(msg, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         this
     }
 
     // ------------------------------------------------------------ sources
 
     fn key(&self, idx: usize) -> String {
-        format!(
-            "{}\0{}",
-            self.source.location().display(),
-            self.entries[idx].name
-        )
+        entry_key(self.source.location(), &self.entries[idx].name)
     }
 
     /// Open a file, directory or archive. `at` overrides which entry is shown first.
@@ -342,27 +346,17 @@ impl Viewer {
         self.pending_drop.extend(dropped.into_iter().map(|t| t.0));
         let mut at = at.unwrap_or(At::First);
 
-        // Priority path: an image file is decoded before its folder is scanned.
-        if path.is_file()
-            && !source::is_archive_path(&path)
-            && let Ok(canon) = std::fs::canonicalize(&path)
-        {
-            let name = canon
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let md = std::fs::metadata(&canon)
-                .inspect_err(|e| log::debug!("no metadata for {}: {e}", canon.display()))
-                .ok();
-            self.source = Arc::new(DirSource::new(
-                canon.parent().map(PathBuf::from).unwrap_or_default(),
-            ));
-            self.entries = vec![MediaEntry {
-                name: name.clone(),
-                size: md.as_ref().map_or(0, |m| m.len()),
-                modified: md.as_ref().and_then(|m| m.modified().ok()),
-                created: md.and_then(|m| m.created().ok()),
-            }];
+        // Priority path: an image file is decoded before its folder is scanned. At startup
+        // `boot` already started that decode; adopt it rather than decoding twice.
+        let early = self.early.take();
+        let adopted = early.is_some();
+        if let Some((dir, entry)) = early.or_else(|| priority_entry(&path)) {
+            let name = entry.name.clone();
+            self.source = Arc::new(DirSource::new(dir));
+            self.entries = vec![entry];
+            if adopted {
+                self.inflight.insert((self.key(0), false));
+            }
             self.set_index(0, cx);
             at = At::Name(name);
         }
@@ -792,44 +786,8 @@ impl Viewer {
             {
                 return done(None, None);
             }
-            let t = std::time::Instant::now();
-            let res = src
-                .read_bytes(&entry)
-                .and_then(|b| decode::decode(&b, &entry.name, want, &cfg, cancel));
-            match res {
-                Ok(mut d) => {
-                    log::debug!(
-                        "decoded {} {}x{} {:?} in {} ms",
-                        entry.name,
-                        d.width,
-                        d.height,
-                        d.stage,
-                        t.elapsed().as_millis()
-                    );
-                    match to_render(d.width, d.height, d.take_frames()) {
-                        Some(img) => done(
-                            Some(Tex {
-                                img,
-                                info: Arc::new(d.info),
-                                stage: d.stage,
-                            }),
-                            None,
-                        ),
-                        None => done(None, Some(format!("{}: bad pixel buffer", entry.name))),
-                    }
-                }
-                Err(e)
-                    if e.downcast_ref::<flashraw::Error>()
-                        .is_some_and(|e| matches!(e, flashraw::Error::Cancelled)) =>
-                {
-                    log::debug!("cancelled full RAW development of {}", entry.name);
-                    done(None, None)
-                }
-                Err(e) => {
-                    log::warn!("decode failed: {}: {e:#}", entry.name);
-                    done(None, Some(format!("{}: {e:#}", entry.name)))
-                }
-            }
+            let (tex, err) = decode_entry(src.as_ref(), &entry, want, &cfg, cancel);
+            done(tex, err)
         });
     }
 
@@ -1463,6 +1421,115 @@ impl Viewer {
         palette::apply(&p, dark, cx);
         cx.notify();
     }
+}
+
+/// Read and decode one entry into a texture. `(None, None)` means cancelled. Runs on the pool.
+fn decode_entry(
+    src: &dyn MediaSource,
+    entry: &MediaEntry,
+    want: Want,
+    cfg: &Config,
+    cancel: Option<flashraw::CancelToken>,
+) -> (Option<Tex>, Option<String>) {
+    let t = std::time::Instant::now();
+    let res = src
+        .read_bytes(entry)
+        .and_then(|b| decode::decode(&b, &entry.name, want, cfg, cancel));
+    match res {
+        Ok(mut d) => {
+            log::debug!(
+                "decoded {} {}x{} {:?} in {} ms",
+                entry.name,
+                d.width,
+                d.height,
+                d.stage,
+                t.elapsed().as_millis()
+            );
+            match to_render(d.width, d.height, d.take_frames()) {
+                Some(img) => (
+                    Some(Tex {
+                        img,
+                        info: Arc::new(d.info),
+                        stage: d.stage,
+                    }),
+                    None,
+                ),
+                None => (None, Some(format!("{}: bad pixel buffer", entry.name))),
+            }
+        }
+        Err(e)
+            if e.downcast_ref::<flashraw::Error>()
+                .is_some_and(|e| matches!(e, flashraw::Error::Cancelled)) =>
+        {
+            log::debug!("cancelled full RAW development of {}", entry.name);
+            (None, None)
+        }
+        Err(e) => {
+            log::warn!("decode failed: {}: {e:#}", entry.name);
+            (None, Some(format!("{}: {e:#}", entry.name)))
+        }
+    }
+}
+
+/// Cache key of `name` in the source at `location` (see `Viewer::key`).
+fn entry_key(location: &std::path::Path, name: &str) -> String {
+    format!("{}\0{}", location.display(), name)
+}
+
+/// For an image file (not an archive): its folder and its own entry, so it can be shown before
+/// the folder scan. Blocking metadata calls.
+fn priority_entry(path: &std::path::Path) -> Option<(PathBuf, MediaEntry)> {
+    if !path.is_file() || source::is_archive_path(path) {
+        return None;
+    }
+    let canon = std::fs::canonicalize(path)
+        .inspect_err(|e| log::debug!("can't canonicalize {}: {e}", path.display()))
+        .ok()?;
+    let name = canon.file_name()?.to_string_lossy().into_owned();
+    let md = std::fs::metadata(&canon)
+        .inspect_err(|e| log::debug!("no metadata for {}: {e}", canon.display()))
+        .ok();
+    let entry = MediaEntry {
+        name,
+        size: md.as_ref().map_or(0, |m| m.len()),
+        modified: md.as_ref().and_then(|m| m.modified().ok()),
+        created: md.and_then(|m| m.created().ok()),
+    };
+    Some((canon.parent().map(PathBuf::from).unwrap_or_default(), entry))
+}
+
+/// Started by `main` before GPUI: the message channel and, for an image path, that image's
+/// decode, which then overlaps GPU and window setup (~180 ms) instead of following it.
+pub struct Boot {
+    tx: UnboundedSender<Msg>,
+    rx: UnboundedReceiver<Msg>,
+    /// The priority entry whose decode is already in flight (sent as epoch 1).
+    early: Option<(PathBuf, MediaEntry)>,
+}
+
+pub fn boot(
+    cfg: &Arc<Config>,
+    pool: &rayon::ThreadPool,
+    path: &std::path::Path,
+    gallery: bool,
+) -> Boot {
+    let (tx, rx) = unbounded::<Msg>();
+    let early = if gallery { None } else { priority_entry(path) };
+    if let Some((dir, entry)) = &early {
+        let (tx, cfg, dir, entry) = (tx.clone(), cfg.clone(), dir.clone(), entry.clone());
+        pool.spawn(move || {
+            let key = (entry_key(&dir, &entry.name), false);
+            let (tex, err) = decode_entry(&DirSource::new(dir), &entry, Want::Fast, &cfg, None);
+            // Epoch 1 is the viewer's first `open`, which adopts this job instead of requesting.
+            let _ = tx.unbounded_send(Msg::Image {
+                key,
+                epoch: 1,
+                tex,
+                err,
+            });
+        });
+    }
+    Boot { tx, rx, early }
 }
 
 /// BGRA pixels -> GPU-uploadable image (`None` if the buffer doesn't match the size).
@@ -2211,6 +2278,15 @@ impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for img in self.pending_drop.drain(..) {
             let _ = window.drop_image(img);
+        }
+        if self.title.is_empty() {
+            log::debug!("startup: first frame at {} ms", crate::since_start());
+        }
+        if self.shown.is_some() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                log::debug!("startup: image on screen at {} ms", crate::since_start())
+            });
         }
         let p = *cx.global::<Palette>();
         let pure_black =

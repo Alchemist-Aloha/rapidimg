@@ -6,6 +6,13 @@ All notable changes to this project are documented here. Format:
 
 ## [Unreleased]
 
+### Changed
+
+- Startup: the first image now decodes while GPUI creates the GPU device and the window,
+  instead of after it. For a 24 MP image (release build, median), JPEG, PNG and AVIF are on
+  screen when the window appears (JPEG 287 → 225 ms, PNG 396 → 208 ms, AVIF 407 → 228 ms).
+  WebP, JXL and HEIC are each about 190 ms sooner.
+
 ### Added
 
 - Settings page (`Ctrl+,`): default display size, mouse wheel, folder-end behavior, sort key

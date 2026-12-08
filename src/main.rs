@@ -16,6 +16,12 @@ use std::path::PathBuf;
 
 const USAGE: &str = "usage: rapidimg [--gallery] [PATH]\n       rapidimg --decode-check FILE...\n\n  PATH  image, directory, or archive (.zip .cbz .tar[.gz|.zst|.xz] .7z .cb7)\n  --decode-check  decode every image (archives: every entry) without a window; exit 1 on failure\n";
 
+/// Milliseconds since `main` started, for `debug!` startup timings.
+pub fn since_start() -> u128 {
+    START.get().map_or(0, |t| t.elapsed().as_millis())
+}
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 /// Test harnesses (e.g. compositor workspace rules) can tag windows via `RAPIDIMG_TITLE_PREFIX`.
 pub fn title_prefix() -> &'static str {
     static P: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -98,10 +104,12 @@ fn decode_check(paths: &[PathBuf]) -> bool {
 }
 
 fn main() {
+    START.get_or_init(std::time::Instant::now);
     // RUST_LOG overrides, e.g. RUST_LOG=rapidimg=debug for per-image decode timings.
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("rapidimg=info,warn"),
     )
+    .format_timestamp_millis()
     .init();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|a| a == "--decode-check") {
@@ -130,17 +138,23 @@ fn main() {
     // A bare directory starts in the grid, per the spec.
     let gallery = gallery || path.is_dir();
 
-    let cfg = config::Config::load();
+    let cfg = std::sync::Arc::new(config::Config::load());
     // Decoding runs on its own pool so it never competes with GPUI's UI thread.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(cfg.decode_threads())
         .thread_name(|i| format!("rapidimg-decode-{i}"))
         .build()
         .expect("failed to start decode thread pool");
+    let pool = std::sync::Arc::new(pool);
+    // The first image decodes while GPUI sets up the GPU and window.
+    let boot = viewer::boot(&cfg, &pool, &path, gallery);
+    log::debug!("startup: config and pool ready at {} ms", since_start());
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
+            log::debug!("startup: GPUI app running at {} ms", since_start());
             gpui_kit::init(cx);
+            log::debug!("startup: gpui-kit initialised at {} ms", since_start());
             keys::bind(&cfg, cx);
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 
@@ -169,7 +183,8 @@ fn main() {
                 if fullscreen {
                     window.toggle_fullscreen();
                 }
-                cx.new(|cx| viewer::Viewer::new(cfg, pool, path, gallery, window, cx))
+                log::debug!("startup: window created at {} ms", since_start());
+                cx.new(|cx| viewer::Viewer::new(cfg, pool, boot, path, gallery, window, cx))
             })
             .detach_and_log_err(cx);
         });

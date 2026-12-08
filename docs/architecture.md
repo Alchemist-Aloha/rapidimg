@@ -16,6 +16,18 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 | `keys.rs` | Actions (`actions!`), default keymap, `[keys]` overrides, key contexts, rebinding | `config` |
 | `config.rs` | `rapidimg.toml` schema with defaults, `read`, comment-preserving `write` (`toml_edit`) | — |
 
+## Startup
+
+1. `main` loads the config, builds the decode pool and calls `viewer::boot`.
+2. For an image path (and no `--gallery`), `boot` starts decoding it on the pool right away, as epoch 1.
+3. GPUI then initialises: it parses fonts and sets up wgpu, the Vulkan device and the window, about 150–180 ms in total, all inside GPUI.
+4. The decode runs during that setup, not after it.
+5. The first `open()` adopts the in-flight job (marks its key in flight instead of requesting it again).
+6. `Viewer::new` drains any finished results before the first frame, so a fast decode is on screen in frame one.
+7. The folder scan runs afterwards, as before.
+
+`RUST_LOG=rapidimg=debug` prints `startup: … at N ms` lines for each phase, measured from process start.
+
 ## Threads and data flow
 
 ```text
