@@ -135,6 +135,10 @@ On the same display, opening a folder with 12,001 PNG entries took **17.8 → 9.
 from window creation to the sorted listing reaching the gallery (nine interleaved
 runs). Window mapping was unchanged at 218 → 219 ms; the scan runs asynchronously.
 
+Reading PNG animation metadata from the decoder instead of scanning compressed bytes
+cut 24 MP still-PNG decode from **150 to 145 ms** (`--decode-check`, 11 interleaved runs).
+In nine GUI runs, the first image render was unchanged at about 345 ms.
+
 ## Re-running
 
 The scripts live in `bench/`. That directory is git-ignored, so they exist only in local checkouts.

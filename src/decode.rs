@@ -231,11 +231,6 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
                 .ok_or_else(|| anyhow!("jpeg: no dimensions"))?;
             rgba(w as u32, h as u32, px, "JPEG")
         }
-        Fmt::Png if is_apng(b) => {
-            use image::AnimationDecoder;
-            let dec = image::codecs::png::PngDecoder::new(Cursor::new(b))?.apng()?;
-            collect_anim(dec.into_frames(), "APNG")?
-        }
         Fmt::Gif => {
             use image::AnimationDecoder;
             let dec = image::codecs::gif::GifDecoder::new(Cursor::new(b))?;
@@ -247,6 +242,12 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
             // in parallel.
             dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
             let mut r = dec.read_info()?;
+            if r.info().animation_control().is_some() {
+                use image::AnimationDecoder;
+                drop(r);
+                let dec = image::codecs::png::PngDecoder::new(Cursor::new(b))?.apng()?;
+                return collect_anim(dec.into_frames(), "APNG");
+            }
             let mut buf = vec![
                 0;
                 r.output_buffer_size()
@@ -410,13 +411,6 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
         }
     }
     Ok(d)
-}
-
-/// APNG files carry an `acTL` chunk before the first `IDAT`.
-fn is_apng(b: &[u8]) -> bool {
-    let actl = b.windows(4).position(|w| w == b"acTL");
-    let idat = b.windows(4).position(|w| w == b"IDAT");
-    matches!((actl, idat), (Some(a), Some(i)) if a < i)
 }
 
 fn collect_anim(frames: image::Frames<'_>, format: &'static str) -> Result<Decoded> {
@@ -954,6 +948,29 @@ mod tests {
         let f = decode(&raf, "x.raf", Want::RawFull, &cfg, None).unwrap();
         assert_eq!(f.stage, Stage::RawFull);
         assert!(f.width >= p.width);
+    }
+
+    #[test]
+    fn png_text_is_not_an_animation_control_chunk() {
+        let mut bytes = Vec::new();
+        let mut enc = png::Encoder::new(&mut bytes, 1, 1);
+        enc.set_color(png::ColorType::Rgb);
+        enc.add_text_chunk("Comment".into(), "acTL is a PNG chunk type".into())
+            .unwrap();
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&[25, 50, 75]).unwrap();
+        writer.finish().unwrap();
+
+        let decoded = decode(
+            &bytes,
+            "still.png",
+            Want::Fast,
+            &config::Config::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(decoded.bgra, [75, 50, 25, 255]);
+        assert!(decoded.more.is_empty());
     }
 
     #[test]
