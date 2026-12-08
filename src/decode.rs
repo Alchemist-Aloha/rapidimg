@@ -277,6 +277,10 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
                 }
                 return Decoded::animated(w, h, frames, "WebP");
             }
+            #[cfg(feature = "libwebp")]
+            if let Some(px) = libwebp_rgba(b, w, h) {
+                return Ok(rgba(w, h, px, "WebP"));
+            }
             let mut buf = vec![
                 0;
                 dec.output_buffer_size()
@@ -648,6 +652,26 @@ fn fill_exif(info: &mut ImageInfo, ex: &exif::Exif) -> u32 {
 }
 
 /// Expand 1/2/3/4-channel u8 samples to RGBA8.
+/// Still WebP through libwebp into an RGBA buffer we own. `None` lets image-webp try.
+#[cfg(feature = "libwebp")]
+fn libwebp_rgba(b: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    let stride = w as usize * 4;
+    let mut out = vec![0u8; stride * h as usize];
+    // SAFETY: `b` is readable for `b.len()` bytes and `out` writable for `out.len()` bytes with
+    // rows `stride` apart; libwebp writes only inside it and returns null on any failure
+    // (including a size that doesn't fit).
+    let ok = unsafe {
+        libwebp_sys::WebPDecodeRGBAInto(
+            b.as_ptr(),
+            b.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            stride as i32,
+        )
+    };
+    (!ok.is_null()).then_some(out)
+}
+
 /// Gray, gray+alpha or RGB samples -> RGBA, in parallel blocks.
 fn expand(px: Vec<u8>, channels: usize) -> Vec<u8> {
     fn go<const C: usize>(px: &[u8], f: impl Fn(&[u8; C]) -> [u8; 4] + Sync) -> Vec<u8> {
@@ -862,6 +886,23 @@ mod tests {
         assert_eq!(expand(vec![7], 1), [7, 7, 7, 255]);
         let (w, h, px) = par_rgba(1, 2, 3, &[1u8, 0, 0, 2], |&v| [v, v, v, 255]);
         assert_eq!((w, h, px), (1, 2, vec![1, 1, 1, 255, 2, 2, 2, 255]));
+    }
+
+    #[cfg(feature = "libwebp")]
+    #[test]
+    fn libwebp_matches_image_webp_on_lossless() {
+        let (w, h) = (37u32, 23u32);
+        let px: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let mut file = Vec::new();
+        image_webp::WebPEncoder::new(&mut file)
+            .encode(&px, w, h, image_webp::ColorType::Rgba8)
+            .unwrap();
+        assert_eq!(libwebp_rgba(&file, w, h).unwrap(), px);
+        let mut dec = image_webp::WebPDecoder::new(Cursor::new(&file)).unwrap();
+        let mut buf = vec![0; dec.output_buffer_size().unwrap()];
+        dec.read_image(&mut buf).unwrap();
+        assert_eq!(buf, px);
+        assert!(libwebp_rgba(&file[..file.len() / 2], w, h).is_none());
     }
 
     #[test]

@@ -81,3 +81,11 @@ text inputs or menus). Revisit if kit inputs are added.
 
 All preset sizes center the image so zoom-to-cursor math stays one formula. Long webtoon
 pages open mid-page. Top alignment is a possible follow-up.
+
+## 2026-12-08: libwebp is a default feature
+
+The spec lists `image-webp` first and `libwebp-sys` as an option. For a 24 MP lossy WebP,
+image-webp takes ~330 ms and libwebp ~120 ms. libwebp is compiled from vendored sources and
+linked statically, so packages gain no runtime dependency, only a C compiler at build time (the
+build already needs `nasm`). Still images use libwebp. Animated WebP and builds with
+`--no-default-features` use image-webp. A test checks that both decode lossless WebP identically.

@@ -24,7 +24,8 @@ theme, register `packaging/noctalia/colors.toml` as a Noctalia user template wri
 
 ## Build
 
-Needs Rust 1.100.1 (pinned in `rust-toolchain.toml`) and `nasm` (AV1 SIMD in rav1d).
+Needs Rust 1.100.1 (pinned in `rust-toolchain.toml`), `nasm` (AV1 SIMD in rav1d) and a C
+compiler (the vendored, statically linked libwebp; `--no-default-features` for pure-Rust WebP).
 
 ```sh
 cargo build --release

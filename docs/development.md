@@ -5,6 +5,9 @@
 - Rust **1.100.1**, pinned in `rust-toolchain.toml` (gpui-pre 0.3.16 needs it). rustup
   installs it on first use: `rustup toolchain install 1.100.1 --profile minimal -c clippy -c rustfmt`.
 - `nasm` (x86_64): rav1d's AV1 SIMD assembly, pulled in by `avif-decode`.
+- A C compiler (`cc`/gcc): the default `libwebp` feature builds the vendored libwebp and links it
+  statically, so there's no runtime dependency. `--no-default-features` builds pure-Rust WebP
+  (`image-webp`) instead.
 - Linux headers/libs: `wayland`, `libxkbcommon`, `fontconfig`, `freetype2`, `xz` (liblzma),
   `vulkan-icd-loader`. No X11 libraries are needed or linked.
 
