@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=rapidimg
+GenericName=Image Viewer
+Comment=Fast GPU-accelerated image viewer with RAW, HEIF and archive support
+Exec=rapidimg %f
+Icon=rapidimg
+Terminal=false
+Categories=Graphics;Viewer;RasterGraphics;
+Keywords=image;photo;raw;heic;comic;viewer;
+MimeType=image/jpeg;image/png;image/apng;image/gif;image/webp;image/bmp;image/tiff;image/x-icon;image/vnd.microsoft.icon;image/jxl;image/avif;image/heif;image/heic;image/qoi;image/vnd.adobe.photoshop;image/vnd.radiance;image/x-dcraw;image/x-adobe-dng;image/x-fuji-raf;image/x-nikon-nef;image/x-canon-cr2;image/x-canon-cr3;image/x-sony-arw;image/x-olympus-orf;image/x-panasonic-rw2;image/x-pentax-pef;application/zip;application/x-7z-compressed;application/x-cbz;application/x-cbr;application/x-cb7;application/x-tar;
+StartupWMClass=rapidimg

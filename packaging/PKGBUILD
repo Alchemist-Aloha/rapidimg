@@ -1,0 +1,36 @@
+# Maintainer: AlchemistAloha
+pkgname=rapidimg
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Wayland-only, GPU-accelerated image viewer with RAW, HEIF and archive support'
+arch=('x86_64' 'aarch64')
+url='https://github.com/AlchemistAloha/rapidimg'
+license=('MIT')
+depends=('wayland' 'vulkan-icd-loader' 'libxkbcommon' 'fontconfig')
+makedepends=('cargo' 'nasm')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  cargo build --release --locked --frozen
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  cargo test --release --locked --frozen
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/rapidimg "$pkgdir/usr/bin/rapidimg"
+  install -Dm644 packaging/rapidimg.desktop "$pkgdir/usr/share/applications/rapidimg.desktop"
+  install -Dm644 packaging/rapidimg.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/rapidimg.svg"
+  install -Dm644 packaging/noctalia/colors.toml "$pkgdir/usr/share/rapidimg/noctalia/colors.toml"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

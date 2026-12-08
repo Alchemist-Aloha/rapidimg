@@ -1,0 +1,45 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: '1.100.1', components: 'clippy, rustfmt' }
+      - run: sudo apt-get update && sudo apt-get install -y nasm libwayland-dev libxkbcommon-dev libvulkan-dev libfontconfig-dev
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # Decode canary: real .raf/.heic/.avif/.jxl/.jpg/.png fixtures + zip/tar archives.
+      - run: cargo test --release --locked
+
+  package:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: '1.100.1' }
+      - run: sudo apt-get update && sudo apt-get install -y nasm libwayland-dev libxkbcommon-dev libvulkan-dev libfontconfig-dev libfuse2
+      - run: cargo install cargo-deb --locked
+      - run: cargo deb
+      - name: AppImage
+        run: |
+          curl -fsSLo /usr/local/bin/linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          curl -fsSLo /usr/local/bin/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /usr/local/bin/linuxdeploy /usr/local/bin/appimagetool
+          packaging/appimage.sh
+      - name: Smoke-test packaged binary
+        run: target/release/rapidimg --version
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/debian/*.deb
+            target/*.AppImage
+            packaging/PKGBUILD

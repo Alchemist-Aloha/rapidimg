@@ -1,0 +1,723 @@
+//! Magic-byte sniffing and dispatch to the fastest decoder per format.
+//! Every path ends in a BGRA8 buffer (GPUI's `RenderImage` layout).
+
+use crate::config::{self, RawMode};
+use crate::source::is_raw_name;
+use anyhow::{Result, anyhow, bail};
+use rayon::prelude::*;
+use std::io::Cursor;
+
+/// Largest texture side we upload; bigger images are downscaled once on decode.
+pub const MAX_TEXTURE: u32 = 16384;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Final,
+    RawPreview,
+    RawFull,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ImageInfo {
+    pub format: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub file_size: u64,
+    pub color_space: String,
+    pub exif: Vec<(&'static str, String)>,
+}
+
+pub struct Decoded {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+    pub info: ImageInfo,
+    pub stage: Stage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    /// Whatever shows fastest given `raw.mode` (embedded preview for RAW).
+    Fast,
+    /// Full sensor development for RAW (same as `Fast` for other formats).
+    RawFull,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fmt {
+    Jpeg,
+    Png,
+    Gif,
+    Webp,
+    Jxl,
+    Avif,
+    Heif,
+    Qoi,
+    Psd,
+    Hdr,
+    Bmp,
+    Tiff,
+    Ico,
+    Raw,
+}
+
+fn sniff(b: &[u8], name: &str) -> Option<Fmt> {
+    if is_raw_name(name) {
+        return Some(Fmt::Raw);
+    }
+    let s = |p: &[u8]| b.starts_with(p);
+    Some(match () {
+        _ if s(&[0xFF, 0xD8, 0xFF]) => Fmt::Jpeg,
+        _ if s(b"\x89PNG\r\n\x1a\n") => Fmt::Png,
+        _ if s(b"GIF8") => Fmt::Gif,
+        _ if b.len() > 12 && s(b"RIFF") && &b[8..12] == b"WEBP" => Fmt::Webp,
+        _ if s(&[0xFF, 0x0A]) || s(b"\0\0\0\x0cJXL \r\n\x87\n") => Fmt::Jxl,
+        _ if b.len() > 12 && &b[4..8] == b"ftyp" => {
+            // Scan major + compatible brands inside the ftyp box.
+            let len =
+                (u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize).clamp(16, b.len().min(256));
+            let brands = &b[8..len];
+            let has = |x: &[u8]| brands.chunks(4).any(|c| c == x);
+            if has(b"avif") || has(b"avis") {
+                Fmt::Avif
+            } else if has(b"crx ") {
+                Fmt::Raw
+            } else if has(b"heic")
+                || has(b"heix")
+                || has(b"mif1")
+                || has(b"msf1")
+                || has(b"heim")
+                || has(b"hevc")
+            {
+                Fmt::Heif
+            } else {
+                return None;
+            }
+        }
+        _ if s(b"qoif") => Fmt::Qoi,
+        _ if s(b"8BPS") => Fmt::Psd,
+        _ if s(b"#?RADIANCE") || s(b"#?RGBE") => Fmt::Hdr,
+        _ if s(b"BM") => Fmt::Bmp,
+        _ if s(b"II*\0") || s(b"MM\0*") => Fmt::Tiff,
+        _ if s(&[0, 0, 1, 0]) => Fmt::Ico,
+        _ => return None,
+    })
+}
+
+pub fn format_name(bytes: &[u8], name: &str) -> &'static str {
+    match sniff(bytes, name) {
+        Some(Fmt::Jpeg) => "JPEG",
+        Some(Fmt::Png) => "PNG",
+        Some(Fmt::Gif) => "GIF",
+        Some(Fmt::Webp) => "WebP",
+        Some(Fmt::Jxl) => "JPEG XL",
+        Some(Fmt::Avif) => "AVIF",
+        Some(Fmt::Heif) => "HEIF",
+        Some(Fmt::Qoi) => "QOI",
+        Some(Fmt::Psd) => "PSD",
+        Some(Fmt::Hdr) => "Radiance HDR",
+        Some(Fmt::Bmp) => "BMP",
+        Some(Fmt::Tiff) => "TIFF",
+        Some(Fmt::Ico) => "ICO",
+        Some(Fmt::Raw) => "RAW",
+        None => "unknown",
+    }
+}
+
+/// Decode for display. `cancel` aborts long RAW developments.
+pub fn decode(
+    bytes: &[u8],
+    name: &str,
+    want: Want,
+    cfg: &config::Config,
+    cancel: Option<flashraw::CancelToken>,
+) -> Result<Decoded> {
+    let fmt = sniff(bytes, name).ok_or_else(|| anyhow!("unrecognised image format"))?;
+    let mut d = if fmt == Fmt::Raw {
+        let full = want == Want::RawFull || cfg.raw.mode == RawMode::FullOnly;
+        decode_raw(bytes, full, cfg, cancel)?
+    } else {
+        decode_plain(bytes, fmt, cfg.heif.prefer_10bit)?
+    };
+    d.info.file_size = bytes.len() as u64;
+    limit_size(&mut d, MAX_TEXTURE);
+    rgba_to_bgra(&mut d.bgra);
+    Ok(d)
+}
+
+/// Small preview for the gallery grid. RAW files use their embedded thumbnail/preview.
+pub fn thumbnail(bytes: &[u8], name: &str, max_side: u32) -> Result<Decoded> {
+    let fmt = sniff(bytes, name).ok_or_else(|| anyhow!("unrecognised image format"))?;
+    let mut d = if fmt == Fmt::Raw {
+        raw_embedded(bytes, true)?
+    } else {
+        decode_plain(bytes, fmt, false)?
+    };
+    limit_size(&mut d, max_side);
+    rgba_to_bgra(&mut d.bgra);
+    Ok(d)
+}
+
+fn rgba(width: u32, height: u32, rgba: Vec<u8>, format: &'static str) -> Decoded {
+    Decoded {
+        width,
+        height,
+        bgra: rgba,
+        info: ImageInfo {
+            format,
+            width,
+            height,
+            color_space: "sRGB".into(),
+            ..Default::default()
+        },
+        stage: Stage::Final,
+    }
+}
+
+fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
+    use zune_core::bytestream::ZCursor;
+    use zune_core::colorspace::ColorSpace as ZCs;
+    use zune_core::options::DecoderOptions;
+
+    let mut apply_exif_orientation = true;
+    let mut d = match fmt {
+        Fmt::Jpeg => {
+            let opts = DecoderOptions::new_fast().jpeg_set_out_colorspace(ZCs::RGBA);
+            let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(b), opts);
+            let px = dec.decode()?;
+            let (w, h) = dec
+                .dimensions()
+                .ok_or_else(|| anyhow!("jpeg: no dimensions"))?;
+            rgba(w as u32, h as u32, px, "JPEG")
+        }
+        Fmt::Png => {
+            let mut dec = png::Decoder::new(Cursor::new(b));
+            dec.set_transformations(
+                png::Transformations::EXPAND
+                    | png::Transformations::STRIP_16
+                    | png::Transformations::ALPHA,
+            );
+            let mut r = dec.read_info()?;
+            let mut buf = vec![
+                0;
+                r.output_buffer_size()
+                    .ok_or_else(|| anyhow!("png too large"))?
+            ];
+            let fi = r.next_frame(&mut buf)?;
+            buf.truncate(fi.buffer_size());
+            let px = expand(buf, fi.color_type.samples());
+            rgba(fi.width, fi.height, px, "PNG")
+        }
+        Fmt::Webp => {
+            let mut dec = image_webp::WebPDecoder::new(Cursor::new(b))?;
+            let (w, h) = dec.dimensions();
+            let mut buf = vec![
+                0;
+                dec.output_buffer_size()
+                    .ok_or_else(|| anyhow!("webp too large"))?
+            ];
+            dec.read_image(&mut buf)?;
+            let px = expand(buf, if dec.has_alpha() { 4 } else { 3 });
+            rgba(w, h, px, "WebP")
+        }
+        Fmt::Jxl => {
+            apply_exif_orientation = false; // jxl-oxide renders oriented output
+            let img = jxl_oxide::JxlImage::builder()
+                .read(Cursor::new(b))
+                .map_err(|e| anyhow!("jxl: {e}"))?;
+            let render = img.render_frame(0).map_err(|e| anyhow!("jxl: {e}"))?;
+            let mut stream = render.stream();
+            let (w, h, c) = (stream.width(), stream.height(), stream.channels() as usize);
+            let mut buf = vec![0u8; w as usize * h as usize * c];
+            stream.write_to_buffer(&mut buf);
+            rgba(w, h, expand(buf, c), "JPEG XL")
+        }
+        Fmt::Avif => {
+            let img = avif_decode::Decoder::from_avif(b)?.to_image()?;
+            let (w, h, px): (usize, usize, Vec<u8>) = match img {
+                avif_decode::Image::Rgba8(i) => (
+                    i.width(),
+                    i.height(),
+                    i.pixels().flat_map(|p| [p.r, p.g, p.b, p.a]).collect(),
+                ),
+                avif_decode::Image::Rgb8(i) => (
+                    i.width(),
+                    i.height(),
+                    i.pixels().flat_map(|p| [p.r, p.g, p.b, 255]).collect(),
+                ),
+                avif_decode::Image::Rgba16(i) => (
+                    i.width(),
+                    i.height(),
+                    i.pixels()
+                        .flat_map(|p| {
+                            [
+                                (p.r >> 8) as u8,
+                                (p.g >> 8) as u8,
+                                (p.b >> 8) as u8,
+                                (p.a >> 8) as u8,
+                            ]
+                        })
+                        .collect(),
+                ),
+                avif_decode::Image::Rgb16(i) => (
+                    i.width(),
+                    i.height(),
+                    i.pixels()
+                        .flat_map(|p| [(p.r >> 8) as u8, (p.g >> 8) as u8, (p.b >> 8) as u8, 255])
+                        .collect(),
+                ),
+                avif_decode::Image::Gray8(i) => (
+                    i.width(),
+                    i.height(),
+                    i.pixels()
+                        .flat_map(|p| {
+                            let v = p.value();
+                            [v, v, v, 255]
+                        })
+                        .collect(),
+                ),
+                avif_decode::Image::Gray16(i) => (
+                    i.width(),
+                    i.height(),
+                    i.pixels()
+                        .flat_map(|p| {
+                            let v = (p.value() >> 8) as u8;
+                            [v, v, v, 255]
+                        })
+                        .collect(),
+                ),
+            };
+            rgba(w as u32, h as u32, px, "AVIF")
+        }
+        Fmt::Heif => {
+            apply_exif_orientation = false; // irot/imir are applied by the decoder
+            decode_heif(b, prefer_10bit)?
+        }
+        Fmt::Qoi => {
+            let mut dec = zune_qoi::QoiDecoder::new(ZCursor::new(b));
+            let px = dec.decode()?;
+            let (w, h) = dec
+                .dimensions()
+                .ok_or_else(|| anyhow!("qoi: no dimensions"))?;
+            let c = dec.colorspace().map_or(4, |c| c.num_components());
+            rgba(w as u32, h as u32, expand(px, c), "QOI")
+        }
+        Fmt::Psd => {
+            let mut dec = zune_psd::PSDDecoder::new(ZCursor::new(b));
+            let res = dec.decode().map_err(|e| anyhow!("psd: {e:?}"))?;
+            let (w, h) = dec
+                .dimensions()
+                .ok_or_else(|| anyhow!("psd: no dimensions"))?;
+            let c = dec.colorspace().map_or(3, |c| c.num_components());
+            let px = match res {
+                zune_core::result::DecodingResult::U8(v) => v,
+                zune_core::result::DecodingResult::U16(v) => {
+                    v.iter().map(|&x| (x >> 8) as u8).collect()
+                }
+                zune_core::result::DecodingResult::F32(v) => v
+                    .iter()
+                    .map(|&x| (x.clamp(0.0, 1.0) * 255.0) as u8)
+                    .collect(),
+                _ => bail!("psd: unsupported sample type"),
+            };
+            rgba(w as u32, h as u32, expand(px, c), "PSD")
+        }
+        Fmt::Hdr => {
+            let mut dec = zune_hdr::HdrDecoder::new(ZCursor::new(b));
+            let px = dec.decode()?;
+            let (w, h) = dec
+                .dimensions()
+                .ok_or_else(|| anyhow!("hdr: no dimensions"))?;
+            // Reinhard tone map + sRGB-ish gamma for display.
+            let px: Vec<u8> = px
+                .iter()
+                .map(|&v| ((v / (1.0 + v)).max(0.0).powf(1.0 / 2.2) * 255.0) as u8)
+                .collect();
+            rgba(w as u32, h as u32, expand(px, 3), "Radiance HDR")
+        }
+        Fmt::Gif | Fmt::Bmp | Fmt::Tiff | Fmt::Ico => {
+            let img = image::load_from_memory(b)?.into_rgba8();
+            let (w, h) = img.dimensions();
+            rgba(w, h, img.into_raw(), format_name(b, ""))
+        }
+        Fmt::Raw => unreachable!(),
+    };
+    if let Ok(ex) = exif::Reader::new().read_from_container(&mut Cursor::new(b)) {
+        let o = fill_exif(&mut d.info, &ex);
+        if apply_exif_orientation && o > 1 {
+            orient_in_place(&mut d, o);
+        }
+    }
+    Ok(d)
+}
+
+fn decode_heif(b: &[u8], prefer_10bit: bool) -> Result<Decoded> {
+    // System libheif (its codec plugins) first when built in; pure Rust otherwise or on failure.
+    #[cfg(feature = "system-libheif")]
+    if let Ok(d) = decode_libheif(b) {
+        return Ok(d);
+    }
+    use heic_rs::{DecodeOptions, PixelLayout};
+    // 10-bit sources decode to 16-bit and are rounded down here, rather than truncated in-decoder.
+    let layout = if prefer_10bit {
+        PixelLayout::Rgba16
+    } else {
+        PixelLayout::Rgba8
+    };
+    let img = heic_rs::decode(
+        b,
+        &DecodeOptions::default()
+            .with_layout(layout)
+            .with_alpha(true),
+    )
+    .map_err(|e| anyhow!("heif: {e}"))?;
+    let px = match img.layout {
+        PixelLayout::Rgba16 => img
+            .data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| ((u16::from_ne_bytes([s[0], s[1]]) as u32 + 128) / 257) as u8)
+            .collect(),
+        _ => img.data,
+    };
+    Ok(rgba(img.width, img.height, px, "HEIF"))
+}
+
+#[cfg(feature = "system-libheif")]
+fn decode_libheif(b: &[u8]) -> Result<Decoded> {
+    use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
+    let lib = LibHeif::new();
+    let ctx = HeifContext::read_from_bytes(b)?;
+    let handle = ctx.primary_image_handle()?;
+    let img = lib.decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), None)?;
+    let plane = img
+        .planes()
+        .interleaved
+        .ok_or_else(|| anyhow!("heif: no interleaved plane"))?;
+    let (w, h) = (plane.width, plane.height);
+    let mut px = Vec::with_capacity(w as usize * h as usize * 4);
+    for row in plane.data.chunks(plane.stride).take(h as usize) {
+        px.extend_from_slice(&row[..w as usize * 4]);
+    }
+    Ok(rgba(w, h, px, "HEIF"))
+}
+
+fn decode_raw(
+    b: &[u8],
+    full: bool,
+    cfg: &config::Config,
+    cancel: Option<flashraw::CancelToken>,
+) -> Result<Decoded> {
+    if !full {
+        return raw_embedded(b, false);
+    }
+    use flashraw::{ColorSpace, DecodeOptions, OutputFormat, WhiteBalanceMode};
+    let raw = flashraw::FlashRaw::open(b)?;
+    let mut opts =
+        DecodeOptions::new(OutputFormat::Rgba8).with_color_space(match cfg.raw.color_space {
+            config::ColorSpace::Srgb => ColorSpace::Srgb,
+            config::ColorSpace::DisplayP3 => ColorSpace::DisplayP3,
+        });
+    opts.white_balance = match cfg.raw.white_balance {
+        config::WhiteBalance::Camera => WhiteBalanceMode::AsShot,
+        config::WhiteBalance::Auto => WhiteBalanceMode::Auto,
+        config::WhiteBalance::Daylight => WhiteBalanceMode::Daylight,
+    };
+    opts.preview_fallback = true;
+    opts.cancel = cancel;
+    let frame = raw.decode(opts)?;
+    let px = frame
+        .as_u8()
+        .ok_or_else(|| anyhow!("raw: no 8-bit output"))?;
+    let px = expand(px.to_vec(), frame.cpp as usize);
+    let mut d = rgba(frame.width, frame.height, px, "RAW");
+    d.stage = Stage::RawFull;
+    d.info.color_space = match cfg.raw.color_space {
+        config::ColorSpace::Srgb => "sRGB",
+        config::ColorSpace::DisplayP3 => "Display P3",
+    }
+    .into();
+    raw_info(&raw, &mut d.info);
+    Ok(d)
+}
+
+/// Stage 1: the largest (or, for thumbnails, smallest usable) embedded preview, no sensor decode.
+fn raw_embedded(b: &[u8], small: bool) -> Result<Decoded> {
+    let raw = flashraw::FlashRaw::open(b)?;
+    let pick = if small {
+        // The tiny EXIF thumbnail is often 160px; prefer one big enough for a grid cell.
+        raw.previews()
+            .iter()
+            .filter(|p| p.width >= 256 || p.width == 0)
+            .min_by_key(|p| p.width)
+            .or(raw.preview())
+    } else {
+        raw.preview()
+    };
+    let mut d = match pick {
+        Some(p) if p.encoding == flashraw::PreviewEncoding::Jpeg => {
+            use zune_core::{
+                bytestream::ZCursor, colorspace::ColorSpace as ZCs, options::DecoderOptions,
+            };
+            let jpg = raw.preview_bytes(p)?;
+            let mut dec = zune_jpeg::JpegDecoder::new_with_options(
+                ZCursor::new(jpg),
+                DecoderOptions::new_fast().jpeg_set_out_colorspace(ZCs::RGBA),
+            );
+            let px = dec.decode()?;
+            let (w, h) = dec
+                .dimensions()
+                .ok_or_else(|| anyhow!("raw preview: no dimensions"))?;
+            let mut d = rgba(w as u32, h as u32, px, "RAW");
+            orient_in_place(&mut d, p.orientation as u32);
+            d
+        }
+        Some(p) => {
+            let img = raw.decode_preview_rgb(p)?;
+            let mut d = rgba(img.width, img.height, expand(img.rgb, 3), "RAW");
+            orient_in_place(&mut d, p.orientation as u32);
+            d
+        }
+        None => {
+            // No embedded preview: a fast half-size demosaic.
+            let mut o = flashraw::DecodeOptions::new(flashraw::OutputFormat::Rgba8);
+            o.demosaic = flashraw::Demosaic::HalfSize;
+            let f = raw.decode(o)?;
+            let px = f
+                .as_u8()
+                .ok_or_else(|| anyhow!("raw: no 8-bit output"))?
+                .to_vec();
+            rgba(f.width, f.height, expand(px, f.cpp as usize), "RAW")
+        }
+    };
+    d.stage = Stage::RawPreview;
+    raw_info(&raw, &mut d.info);
+    Ok(d)
+}
+
+fn raw_info(raw: &flashraw::FlashRaw, info: &mut ImageInfo) {
+    let m = raw.metadata();
+    info.format = "RAW";
+    if m.width > 0 {
+        (info.width, info.height) = (m.width, m.height);
+    }
+    if let Some(ex) = raw
+        .exif_bytes()
+        .and_then(|e| exif::Reader::new().read_raw(e.to_vec()).ok())
+    {
+        fill_exif(info, &ex);
+    }
+    if !info.exif.iter().any(|(k, _)| *k == "Camera") {
+        let cam = format!("{} {}", m.make, m.model).trim().to_string();
+        if !cam.is_empty() {
+            info.exif.insert(0, ("Camera", cam));
+        }
+    }
+}
+
+/// Fill HUD fields; returns the EXIF orientation (1 when absent).
+fn fill_exif(info: &mut ImageInfo, ex: &exif::Exif) -> u32 {
+    use exif::{In, Tag};
+    let get = |t: Tag| {
+        ex.get_field(t, In::PRIMARY).map(|f| {
+            f.display_value()
+                .with_unit(ex)
+                .to_string()
+                .trim_matches('"')
+                .trim()
+                .to_string()
+        })
+    };
+    let make = get(Tag::Make).unwrap_or_default();
+    let model = get(Tag::Model).unwrap_or_default();
+    let camera = if model.starts_with(&make) {
+        model
+    } else {
+        format!("{make} {model}")
+    };
+    let mut push = |k: &'static str, v: Option<String>| {
+        if let Some(v) = v.filter(|v| !v.is_empty()) {
+            info.exif.push((k, v));
+        }
+    };
+    push("Camera", Some(camera.trim().to_string()));
+    push("Lens", get(Tag::LensModel));
+    push("Shutter", get(Tag::ExposureTime));
+    push("Aperture", get(Tag::FNumber));
+    push("ISO", get(Tag::PhotographicSensitivity));
+    push("Focal length", get(Tag::FocalLength));
+    push("Taken", get(Tag::DateTimeOriginal));
+    if let Some(cs) = ex
+        .get_field(Tag::ColorSpace, In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+    {
+        info.color_space = if cs == 1 {
+            "sRGB".into()
+        } else {
+            "Uncalibrated / Adobe RGB".into()
+        };
+    }
+    ex.get_field(Tag::Orientation, In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .unwrap_or(1)
+}
+
+/// Expand 1/2/3/4-channel u8 samples to RGBA8.
+fn expand(px: Vec<u8>, channels: usize) -> Vec<u8> {
+    match channels {
+        4 => px,
+        3 => px
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        2 => px
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        _ => px.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+    }
+}
+
+fn rgba_to_bgra(px: &mut [u8]) {
+    px.par_chunks_mut(4 * 4096).for_each(|c| {
+        c.as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|p| p.swap(0, 2))
+    });
+}
+
+fn limit_size(d: &mut Decoded, max: u32) {
+    if d.width <= max && d.height <= max {
+        return;
+    }
+    let s = max as f64 / d.width.max(d.height) as f64;
+    let (w, h) = (
+        ((d.width as f64 * s).round() as u32).max(1),
+        ((d.height as f64 * s).round() as u32).max(1),
+    );
+    if let Ok(px) = resize(&d.bgra, d.width, d.height, w, h) {
+        (d.bgra, d.width, d.height) = (px, w, h);
+    }
+}
+
+pub fn resize(px: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Result<Vec<u8>> {
+    use fast_image_resize::{
+        FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image,
+    };
+    let src = Image::from_vec_u8(w, h, px.to_vec(), PixelType::U8x4)?;
+    let mut dst = Image::new(nw, nh, PixelType::U8x4);
+    Resizer::new().resize(
+        &src,
+        &mut dst,
+        &ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3)),
+    )?;
+    Ok(dst.into_vec())
+}
+
+fn orient_in_place(d: &mut Decoded, o: u32) {
+    if (2..=8).contains(&o) {
+        let (px, w, h) = orient(&d.bgra, d.width, d.height, o);
+        (d.bgra, d.width, d.height) = (px, w, h);
+    }
+}
+
+/// Apply EXIF orientation `o` (1..=8) to 4-byte pixels. Also used for user rotate/flip.
+pub fn orient(px: &[u8], w: u32, h: u32, o: u32) -> (Vec<u8>, u32, u32) {
+    let (w, h) = (w as usize, h as usize);
+    let (ow, oh) = if o >= 5 { (h, w) } else { (w, h) };
+    let mut out = vec![0u8; ow * oh * 4];
+    out.par_chunks_mut(ow * 4).enumerate().for_each(|(y, row)| {
+        for x in 0..ow {
+            let (sx, sy) = match o {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                8 => (w - 1 - y, x),
+                _ => (x, y),
+            };
+            let s = (sy * w + sx) * 4;
+            row[x * 4..x * 4 + 4].copy_from_slice(&px[s..s + 4]);
+        }
+    });
+    (out, ow as u32, oh as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orientation_maps_corners() {
+        // 2x1 image: A B
+        let px = [1, 1, 1, 1, 2, 2, 2, 2];
+        let (r, w, h) = orient(&px, 2, 1, 6); // 90° CW -> column A over B
+        assert_eq!((w, h), (1, 2));
+        assert_eq!((r[0], r[4]), (1, 2));
+        let (r, _, _) = orient(&px, 2, 1, 8); // 90° CCW -> B over A
+        assert_eq!((r[0], r[4]), (2, 1));
+        let (r, _, _) = orient(&px, 2, 1, 2);
+        assert_eq!((r[0], r[4]), (2, 1));
+    }
+
+    #[test]
+    fn sniffs_magic() {
+        assert_eq!(sniff(b"\x89PNG\r\n\x1a\n....", "x"), Some(Fmt::Png));
+        assert_eq!(sniff(&[0xFF, 0xD8, 0xFF, 0xE0], "x"), Some(Fmt::Jpeg));
+        assert_eq!(
+            sniff(b"\0\0\0\x18ftypheic\0\0\0\0mif1heic", "x"),
+            Some(Fmt::Heif)
+        );
+        assert_eq!(
+            sniff(b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf", "x"),
+            Some(Fmt::Avif)
+        );
+        assert_eq!(sniff(b"II*\0", "a.dng"), Some(Fmt::Raw));
+    }
+
+    /// CI canary: real files through the real decoders, end to end.
+    #[test]
+    fn decodes_fixtures() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let cfg = config::Config::default();
+        for (name, w, h) in [
+            ("pngsuite-rgb8.png", 32, 32),
+            ("beatles-press-conference.jpg", 0, 0),
+            ("synthetic-gradient-8bit.heic", 64, 32),
+            ("synthetic-gradient-10bit.heic", 64, 32),
+            ("test_static.avif", 0, 0),
+            ("lossy_64x48.jxl", 64, 48),
+            ("fujifilm-finepix-s5000.raf", 0, 0),
+        ] {
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            let d = decode(&bytes, name, Want::Fast, &cfg, None)
+                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert_eq!(d.bgra.len(), (d.width * d.height * 4) as usize, "{name}");
+            assert!(d.width > 0 && d.height > 0, "{name}");
+            if w > 0 {
+                assert_eq!((d.width, d.height), (w, h), "{name}");
+            }
+            // Not a blank frame.
+            assert!(
+                d.bgra.chunks(4).any(|p| p[..3] != d.bgra[..3]),
+                "{name} decoded to a flat image"
+            );
+            let t = thumbnail(&bytes, name, 128).unwrap();
+            assert!(t.width <= 128 && t.height <= 128, "{name}");
+        }
+        let raf = std::fs::read(dir.join("fujifilm-finepix-s5000.raf")).unwrap();
+        let p = decode(&raf, "x.raf", Want::Fast, &cfg, None).unwrap();
+        assert_eq!(p.stage, Stage::RawPreview);
+        let f = decode(&raf, "x.raf", Want::RawFull, &cfg, None).unwrap();
+        assert_eq!(f.stage, Stage::RawFull);
+        assert!(f.width >= p.width);
+    }
+}

@@ -1,0 +1,616 @@
+//! Virtual sources: directories and archives behave identically everywhere in the app.
+
+use crate::config::SortBy;
+use anyhow::{Context as _, Result, anyhow};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaEntry {
+    /// Path relative to the source root (archive-internal path for archives).
+    pub name: String,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+pub trait MediaSource: Send + Sync {
+    fn list_entries(&self) -> Result<Vec<MediaEntry>>;
+    fn read_bytes(&self, entry: &MediaEntry) -> Result<Vec<u8>>;
+    fn source_label(&self) -> String;
+    /// The directory or archive file this source reads.
+    fn location(&self) -> &Path;
+    fn is_archive(&self) -> bool {
+        false
+    }
+    /// Real on-disk file for an entry (only directories have one).
+    fn file_path(&self, _entry: &MediaEntry) -> Option<PathBuf> {
+        None
+    }
+}
+
+const IMAGE_EXTS: &[&str] = &[
+    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "bmp", "tif", "tiff", "ico", "webp", "jxl",
+    "avif", "heic", "heif", "hif", "qoi", "psd", "hdr",
+];
+pub const RAW_EXTS: &[&str] = &[
+    "raf", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "rw2", "orf", "pef",
+    "x3f", "srw", "rwl", "3fr", "fff", "iiq", "mos", "mef", "mrw", "erf", "kdc", "dcr", "raw",
+    "dcs", "ari", "cap", "gpr",
+];
+
+fn ext_of(name: &str) -> String {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+pub fn is_raw_name(name: &str) -> bool {
+    RAW_EXTS.contains(&ext_of(name).as_str())
+}
+
+pub fn is_image_name(name: &str) -> bool {
+    let e = ext_of(name);
+    IMAGE_EXTS.contains(&e.as_str()) || RAW_EXTS.contains(&e.as_str())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveKind {
+    Zip,
+    Tar,
+    TarGz,
+    TarZst,
+    TarXz,
+    SevenZ,
+    #[cfg_attr(not(feature = "unrar"), allow(dead_code))]
+    Rar,
+}
+
+fn archive_kind(path: &Path) -> Option<ArchiveKind> {
+    let n = path.file_name()?.to_str()?.to_ascii_lowercase();
+    let k = if n.ends_with(".zip") || n.ends_with(".cbz") {
+        ArchiveKind::Zip
+    } else if n.ends_with(".tar") || n.ends_with(".cbt") {
+        ArchiveKind::Tar
+    } else if n.ends_with(".tar.gz") || n.ends_with(".tgz") {
+        ArchiveKind::TarGz
+    } else if n.ends_with(".tar.zst") || n.ends_with(".tzst") {
+        ArchiveKind::TarZst
+    } else if n.ends_with(".tar.xz") || n.ends_with(".txz") {
+        ArchiveKind::TarXz
+    } else if n.ends_with(".7z") || n.ends_with(".cb7") {
+        ArchiveKind::SevenZ
+    } else if cfg!(feature = "unrar") && (n.ends_with(".rar") || n.ends_with(".cbr")) {
+        ArchiveKind::Rar
+    } else {
+        return None;
+    };
+    Some(k)
+}
+
+pub fn is_archive_path(path: &Path) -> bool {
+    archive_kind(path).is_some()
+}
+
+pub fn sort_entries(v: &mut [MediaEntry], by: SortBy, descending: bool) {
+    match by {
+        SortBy::Natural => v.sort_by(|a, b| natord::compare_ignore_case(&a.name, &b.name)),
+        SortBy::Name => v.sort_by(|a, b| a.name.cmp(&b.name)),
+        SortBy::Modified => v.sort_by_key(|e| e.modified),
+        SortBy::Size => v.sort_by_key(|e| e.size),
+        SortBy::Random => {
+            // xorshift seeded from the clock: no need for a rand dependency.
+            let mut s = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos() as u64)
+                | 1;
+            for i in (1..v.len()).rev() {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                v.swap(i, (s % (i as u64 + 1)) as usize);
+            }
+        }
+    }
+    if descending {
+        v.reverse();
+    }
+}
+
+// ---------------------------------------------------------------- directories
+
+pub struct DirSource {
+    dir: PathBuf,
+}
+
+impl DirSource {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+}
+
+impl MediaSource for DirSource {
+    fn list_entries(&self) -> Result<Vec<MediaEntry>> {
+        let mut out = Vec::new();
+        for de in std::fs::read_dir(&self.dir)
+            .with_context(|| format!("reading {}", self.dir.display()))?
+        {
+            let Ok(de) = de else { continue };
+            let Ok(name) = de.file_name().into_string() else {
+                continue;
+            };
+            if !is_image_name(&name) {
+                continue;
+            }
+            let Ok(md) = std::fs::metadata(de.path()) else {
+                continue;
+            };
+            if md.is_file() {
+                out.push(MediaEntry {
+                    name,
+                    size: md.len(),
+                    modified: md.modified().ok(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn read_bytes(&self, entry: &MediaEntry) -> Result<Vec<u8>> {
+        let p = self.dir.join(&entry.name);
+        std::fs::read(&p).with_context(|| format!("reading {}", p.display()))
+    }
+
+    fn source_label(&self) -> String {
+        self.dir.file_name().map_or_else(
+            || self.dir.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        )
+    }
+
+    fn location(&self) -> &Path {
+        &self.dir
+    }
+
+    fn file_path(&self, entry: &MediaEntry) -> Option<PathBuf> {
+        Some(self.dir.join(&entry.name))
+    }
+}
+
+// ---------------------------------------------------------------- archives
+
+enum Backend {
+    Zip(Mutex<zip::ZipArchive<BufReader<File>>>),
+    /// Uncompressed tar: entry -> (data offset, size), read by seeking.
+    Tar(Mutex<File>, HashMap<String, (u64, u64)>),
+    /// Compressed tar streams have no random access, so image entries are kept in memory.
+    /// shortcut: holds the whole decompressed image set in RAM; switch to an offset index
+    /// over a seekable zstd/xz frame format if multi-GB compressed tars become common.
+    TarMem(HashMap<String, Vec<u8>>),
+    SevenZ(Box<SevenZ>),
+    #[cfg(feature = "unrar")]
+    Rar,
+}
+
+type PageMap = HashMap<String, Vec<u8>>;
+
+struct SevenZ {
+    archive: sevenz_rust2::Archive,
+    file: Mutex<File>,
+    /// Solid-block cache: the most recently decoded block's image entries.
+    block: Mutex<Option<(usize, PageMap)>>,
+}
+
+pub struct ArchiveSource {
+    path: PathBuf,
+    entries: Vec<MediaEntry>,
+    backend: Backend,
+}
+
+impl ArchiveSource {
+    pub fn open(path: &Path) -> Result<Self> {
+        let kind =
+            archive_kind(path).ok_or_else(|| anyhow!("unsupported archive {}", path.display()))?;
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mtime = file.metadata().ok().and_then(|m| m.modified().ok());
+        let mut entries = Vec::new();
+        let backend = match kind {
+            ArchiveKind::Zip => {
+                let mut z = zip::ZipArchive::new(BufReader::new(file))?;
+                for i in 0..z.len() {
+                    let f = z.by_index_raw(i)?;
+                    let name = f.name()?.into_owned();
+                    if f.is_file() && is_image_name(&name) {
+                        entries.push(MediaEntry {
+                            name,
+                            size: f.size(),
+                            modified: mtime,
+                        });
+                    }
+                }
+                Backend::Zip(Mutex::new(z))
+            }
+            ArchiveKind::Tar => {
+                let mut index = HashMap::new();
+                let mut ar = tar::Archive::new(BufReader::new(file));
+                for e in ar.entries()? {
+                    let e = e?;
+                    let name = e.path()?.to_string_lossy().into_owned();
+                    if e.header().entry_type().is_file() && is_image_name(&name) {
+                        index.insert(name.clone(), (e.raw_file_position(), e.size()));
+                        entries.push(MediaEntry {
+                            name,
+                            size: e.size(),
+                            modified: mtime,
+                        });
+                    }
+                }
+                Backend::Tar(Mutex::new(File::open(path)?), index)
+            }
+            ArchiveKind::TarGz | ArchiveKind::TarZst | ArchiveKind::TarXz => {
+                let r = BufReader::new(file);
+                let stream: Box<dyn Read> = match kind {
+                    ArchiveKind::TarGz => Box::new(flate2::read::MultiGzDecoder::new(r)),
+                    ArchiveKind::TarZst => Box::new(zstd::Decoder::with_buffer(r)?),
+                    _ => Box::new(xz2::read::XzDecoder::new(r)),
+                };
+                let mut map = HashMap::new();
+                let mut ar = tar::Archive::new(stream);
+                for e in ar.entries()? {
+                    let mut e = e?;
+                    let name = e.path()?.to_string_lossy().into_owned();
+                    if e.header().entry_type().is_file() && is_image_name(&name) {
+                        let mut buf = Vec::with_capacity(e.size() as usize);
+                        e.read_to_end(&mut buf)?;
+                        entries.push(MediaEntry {
+                            name: name.clone(),
+                            size: buf.len() as u64,
+                            modified: mtime,
+                        });
+                        map.insert(name, buf);
+                    }
+                }
+                Backend::TarMem(map)
+            }
+            ArchiveKind::SevenZ => {
+                let mut file = file;
+                let archive =
+                    sevenz_rust2::Archive::read(&mut file, &sevenz_rust2::Password::empty())?;
+                for f in &archive.files {
+                    if f.has_stream && !f.is_directory && is_image_name(&f.name) {
+                        entries.push(MediaEntry {
+                            name: f.name.clone(),
+                            size: f.size,
+                            modified: mtime,
+                        });
+                    }
+                }
+                Backend::SevenZ(Box::new(SevenZ {
+                    archive,
+                    file: Mutex::new(file),
+                    block: Mutex::new(None),
+                }))
+            }
+            #[cfg(feature = "unrar")]
+            ArchiveKind::Rar => {
+                for h in unrar::Archive::new(path).open_for_listing()? {
+                    let h = h?;
+                    let name = h.filename.to_string_lossy().into_owned();
+                    if h.is_file() && is_image_name(&name) {
+                        entries.push(MediaEntry {
+                            name,
+                            size: h.unpacked_size,
+                            modified: mtime,
+                        });
+                    }
+                }
+                Backend::Rar
+            }
+            #[cfg(not(feature = "unrar"))]
+            ArchiveKind::Rar => unreachable!("rar is only detected with the unrar feature"),
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            entries,
+            backend,
+        })
+    }
+}
+
+impl MediaSource for ArchiveSource {
+    fn list_entries(&self) -> Result<Vec<MediaEntry>> {
+        Ok(self.entries.clone())
+    }
+
+    fn read_bytes(&self, entry: &MediaEntry) -> Result<Vec<u8>> {
+        match &self.backend {
+            Backend::Zip(z) => {
+                let mut z = z.lock().unwrap_or_else(|e| e.into_inner());
+                let mut f = z.by_name(&entry.name)?;
+                let mut buf = Vec::with_capacity(f.size() as usize);
+                f.read_to_end(&mut buf)?;
+                Ok(buf)
+            }
+            Backend::Tar(file, index) => {
+                let &(off, len) = index
+                    .get(&entry.name)
+                    .ok_or_else(|| anyhow!("missing {}", entry.name))?;
+                let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+                f.seek(SeekFrom::Start(off))?;
+                let mut buf = vec![0; len as usize];
+                f.read_exact(&mut buf)?;
+                Ok(buf)
+            }
+            Backend::TarMem(map) => map
+                .get(&entry.name)
+                .cloned()
+                .ok_or_else(|| anyhow!("missing {}", entry.name)),
+            Backend::SevenZ(s) => s.read(&entry.name),
+            #[cfg(feature = "unrar")]
+            Backend::Rar => {
+                let mut ar = unrar::Archive::new(&self.path).open_for_processing()?;
+                while let Some(h) = ar.read_header()? {
+                    if h.entry().filename.to_string_lossy() == entry.name {
+                        return Ok(h.read()?.0);
+                    }
+                    ar = h.skip()?;
+                }
+                Err(anyhow!("missing {}", entry.name))
+            }
+        }
+    }
+
+    fn source_label(&self) -> String {
+        self.path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    }
+
+    fn location(&self) -> &Path {
+        &self.path
+    }
+
+    fn is_archive(&self) -> bool {
+        true
+    }
+}
+
+impl SevenZ {
+    fn read(&self, name: &str) -> Result<Vec<u8>> {
+        let fi = self
+            .archive
+            .files
+            .iter()
+            .position(|f| f.name == name)
+            .ok_or_else(|| anyhow!("missing {name}"))?;
+        let Some(block) = self
+            .archive
+            .stream_map
+            .file_block_index
+            .get(fi)
+            .copied()
+            .flatten()
+        else {
+            return Ok(Vec::new());
+        };
+        let mut cache = self.block.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((b, map)) = cache.as_ref()
+            && *b == block
+        {
+            return map
+                .get(name)
+                .cloned()
+                .ok_or_else(|| anyhow!("missing {name}"));
+        }
+        // Decode the whole solid block once; later pages from it come from memory.
+        let mut map = HashMap::new();
+        let pw = sevenz_rust2::Password::empty();
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        sevenz_rust2::BlockDecoder::new(1, block, &self.archive, &pw, &mut *file)
+            .for_each_entries(&mut |e, r| {
+                if e.has_stream && is_image_name(e.name()) {
+                    let mut buf = Vec::with_capacity(e.size() as usize);
+                    r.read_to_end(&mut buf)?;
+                    map.insert(e.name().to_string(), buf);
+                } else {
+                    std::io::copy(r, &mut std::io::sink())?;
+                }
+                Ok(true)
+            })?;
+        let out = map
+            .get(name)
+            .cloned()
+            .ok_or_else(|| anyhow!("missing {name}"));
+        *cache = Some((block, map));
+        out
+    }
+}
+
+// ---------------------------------------------------------------- locations
+
+pub struct Opened {
+    pub source: std::sync::Arc<dyn MediaSource>,
+    /// Entry to show first (when an image file was given).
+    pub select: Option<String>,
+}
+
+/// Open an image file (its directory), a directory, or an archive.
+pub fn open_location(path: &Path, include_archives: bool) -> Result<Opened> {
+    let path =
+        std::fs::canonicalize(path).with_context(|| format!("{} not found", path.display()))?;
+    if path.is_dir() {
+        let src = DirSource::new(path.clone());
+        // A folder holding only archives (e.g. a comic series) opens its first archive.
+        if include_archives
+            && src.list_entries()?.is_empty()
+            && let Some(first) = child_containers(&path, include_archives)
+                .into_iter()
+                .find(|p| p.is_file())
+        {
+            return open_location(&first, include_archives);
+        }
+        return Ok(Opened {
+            source: std::sync::Arc::new(src),
+            select: None,
+        });
+    }
+    if is_archive_path(&path) {
+        return Ok(Opened {
+            source: std::sync::Arc::new(ArchiveSource::open(&path)?),
+            select: None,
+        });
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow!("no parent directory"))?
+        .to_path_buf();
+    let select = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    Ok(Opened {
+        source: std::sync::Arc::new(DirSource::new(dir)),
+        select,
+    })
+}
+
+fn has_images(dir: &Path, include_archives: bool) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten().any(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            is_image_name(&n) || (include_archives && is_archive_path(Path::new(&*n)))
+        })
+    })
+}
+
+/// Sub-directories (and archives) of `dir` that hold images, in natural order.
+fn child_containers(dir: &Path, include_archives: bool) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    v.retain(|p| {
+        let hidden = p
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+        !hidden
+            && ((p.is_dir() && has_images(p, include_archives))
+                || (include_archives && p.is_file() && is_archive_path(p)))
+    });
+    v.sort_by(|a, b| natord::compare_ignore_case(&a.to_string_lossy(), &b.to_string_lossy()));
+    v
+}
+
+/// The next (`forward`) or previous sibling folder/archive of `location` that holds images.
+pub fn sibling_container(
+    location: &Path,
+    forward: bool,
+    include_archives: bool,
+) -> Option<PathBuf> {
+    let parent = location.parent()?;
+    let sibs = child_containers(parent, include_archives);
+    let pos = sibs.iter().position(|p| p == location);
+    match (pos, forward) {
+        (Some(i), true) => sibs.get(i + 1).cloned(),
+        (Some(i), false) => i.checked_sub(1).and_then(|j| sibs.get(j).cloned()),
+        (None, true) => sibs.into_iter().find(|p| {
+            natord::compare_ignore_case(&p.to_string_lossy(), &location.to_string_lossy()).is_gt()
+        }),
+        (None, false) => sibs.into_iter().rev().find(|p| {
+            natord::compare_ignore_case(&p.to_string_lossy(), &location.to_string_lossy()).is_lt()
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rapidimg-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn natural_order() {
+        let mut v: Vec<MediaEntry> = ["ch02/001.jpg", "ch01/010.jpg", "ch01/002.jpg"]
+            .iter()
+            .map(|n| MediaEntry {
+                name: n.to_string(),
+                size: 0,
+                modified: None,
+            })
+            .collect();
+        sort_entries(&mut v, SortBy::Natural, false);
+        let names: Vec<_> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["ch01/002.jpg", "ch01/010.jpg", "ch02/001.jpg"]);
+    }
+
+    #[test]
+    fn zip_and_tar_roundtrip() {
+        let d = tmpdir("arch");
+        let zp = d.join("a.cbz");
+        let mut w = zip::ZipWriter::new(File::create(&zp).unwrap());
+        for n in ["ch01/1.png", "ch01/notes.txt", "ch02/1.png"] {
+            w.start_file(n, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(n.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        let s = ArchiveSource::open(&zp).unwrap();
+        let e = s.list_entries().unwrap();
+        assert_eq!(e.len(), 2);
+        assert_eq!(s.read_bytes(&e[1]).unwrap(), b"ch02/1.png");
+
+        for (name, wrap) in [("b.tar", 0), ("b.tar.gz", 1), ("b.tar.zst", 2)] {
+            let tp = d.join(name);
+            let f = File::create(&tp).unwrap();
+            let w: Box<dyn Write> = match wrap {
+                0 => Box::new(f),
+                1 => Box::new(flate2::write::GzEncoder::new(f, Default::default())),
+                _ => Box::new(zstd::Encoder::new(f, 3).unwrap().auto_finish()),
+            };
+            let mut b = tar::Builder::new(w);
+            let data = b"pixels";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            b.append_data(&mut h, "x/01.jpg", &data[..]).unwrap();
+            b.into_inner().unwrap().flush().unwrap();
+            let s = ArchiveSource::open(&tp).unwrap();
+            let e = s.list_entries().unwrap();
+            assert_eq!(s.read_bytes(&e[0]).unwrap(), b"pixels", "{name}");
+        }
+    }
+
+    #[test]
+    fn siblings() {
+        let d = tmpdir("sib");
+        for sub in ["a", "b", "c", "empty"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        for sub in ["a", "c"] {
+            std::fs::write(d.join(sub).join("1.png"), b"").unwrap();
+        }
+        std::fs::write(d.join("b/readme.txt"), b"").unwrap();
+        std::fs::write(d.join("z.cbz"), b"").unwrap();
+        assert_eq!(
+            sibling_container(&d.join("a"), true, false),
+            Some(d.join("c"))
+        );
+        assert_eq!(
+            sibling_container(&d.join("c"), true, true),
+            Some(d.join("z.cbz"))
+        );
+        assert_eq!(
+            sibling_container(&d.join("c"), false, true),
+            Some(d.join("a"))
+        );
+        assert_eq!(sibling_container(&d.join("a"), false, true), None);
+    }
+}
