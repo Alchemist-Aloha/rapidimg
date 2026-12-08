@@ -138,8 +138,13 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v8.0.2
         with: { path: dist, merge-multiple: true }
+      # Release notes: this version's CHANGELOG section.
+      - run: awk '/^(## )?\[/{if(f)exit} /^## \['"${GITHUB_REF_NAME#v}"'\]/{f=1;next} f' CHANGELOG.md > notes.md
       - uses: softprops/action-gh-release@v3.0.5
         with:
+          # Created as a draft: publish it after checking the packages.
+          draft: true
+          body_path: notes.md
           files: |
             dist/**/*.deb
             dist/**/*.AppImage

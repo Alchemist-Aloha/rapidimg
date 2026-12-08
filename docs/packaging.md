@@ -10,7 +10,7 @@ Runs on pushes to `main`, pull requests, `v*` tags and manual dispatch.
 | `deb-appimage` (x86_64) | `ubuntu-26.04` | `.deb`, `.AppImage` |
 | `deb-appimage` (aarch64) | `ubuntu-26.04-arm` | `.deb`, `.AppImage` |
 | `pacman` | `archlinux:base-devel` container | `.pkg.tar.zst` via `makepkg` |
-| `release` (tags only) | `ubuntu-26.04` | GitHub release with every artifact + `PKGBUILD` |
+| `release` (tags only) | `ubuntu-26.04` | **Draft** GitHub release with every artifact + `PKGBUILD`, notes from the tag's `CHANGELOG.md` section; publish it by hand |
 
 Each package job installs or runs **the packaged binary** and runs
 `rapidimg --decode-check` over `tests/fixtures/` (RAF, HEIC 8/10-bit, AVIF, JXL, JPEG, PNG)

@@ -1,35 +1,108 @@
 # rapidimg
 
-Wayland-only, GPU-accelerated image viewer (GPUI + gpui-kit). Spec: [docs/specs.md](docs/specs.md); all docs: [docs/README.md](docs/README.md).
+A fast image viewer for Linux Wayland desktops. Point it at almost any image, or at a zip of
+images, and it just opens.
+
+- **Opens nearly everything.** Everyday photos and web images, modern formats like AVIF, HEIC and
+  JPEG XL, animations, Photoshop files, and the RAW files from about 40 camera models.
+- **Reads zip files and comics directly.** Open a `.zip` or `.cbz` and page through the images
+  inside. Nothing is extracted to disk. tar and 7z work too.
+- **Instant.** The first image starts decoding while the window is still opening, the next and
+  previous images load in the background, and it draws with your GPU.
+- **Stays out of the way.** The image fills the window. File info, a thumbnail grid and settings
+  appear only when you ask for them.
+
+## What it opens
+
+| Kind | Formats |
+| --- | --- |
+| Photos and web images | JPEG, PNG, WebP, GIF, BMP, TIFF, ICO |
+| Modern formats | AVIF, HEIC/HEIF (including iPhone photos and 10-bit), JPEG XL |
+| Animations | GIF, animated PNG, animated WebP |
+| Camera RAW | About 40 formats: `.cr2` `.cr3` `.nef` `.arw` `.raf` `.dng` `.rw2` `.orf` `.pef` and more |
+| Other | Photoshop PSD, QOI, Radiance HDR |
+| Archives | `.zip` `.cbz`, `.7z` `.cb7`, `.tar` `.tar.gz` `.tar.zst` `.tar.xz`; `.rar` `.cbr` with an optional build feature |
+
+Camera RAW files show the camera's built-in preview immediately. The full-quality version
+replaces it after you stay on the photo for a moment.
+
+## Getting started
 
 ```sh
-rapidimg photo.jpg          # opens photo first, then scans its folder
-rapidimg ~/Pictures         # gallery grid
-rapidimg comic.cbz          # archive, read in memory
-rapidimg --gallery <path>
+rapidimg photo.jpg      # show the photo, then browse the rest of its folder
+rapidimg comic.cbz      # page through a zip or comic, no extracting
+rapidimg ~/Pictures     # open a folder as a thumbnail grid
 ```
 
-Formats: JPEG, PNG/APNG, WebP, JPEG XL, AVIF, HEIF/HEIC (8/10-bit), QOI, PSD, Radiance HDR,
-GIF, BMP, TIFF, ICO, and ~40 camera RAW formats (embedded preview first, full development after
-`raw.decode_delay_ms`). Archives: zip/cbz, tar(.gz/.zst/.xz), 7z/cb7, rar/cbr (`--features unrar`).
+rapidimg appears in your file manager's "Open With" list for images and archives. It doesn't
+make itself the default for zip files, so your archive tool keeps them unless you choose
+otherwise.
 
-Config: `~/.config/rapidimg/rapidimg.toml`, reloaded live. Open the settings page with `Ctrl+,`
-to set the default size, wheel, folder-end and sort behavior, the info overlay (`i`) trigger,
-the color scheme (Noctalia, KDE, GNOME or built-ins such as Dracula, Tokyo Night and GitHub)
-and the key bindings. See [docs/configuration.md](docs/configuration.md).
+When you reach the end of a folder, rapidimg moves on to the next folder automatically. Zip
+files sitting next to your folders count as folders, so a shelf of comics reads straight
+through. You can change this on the settings page.
 
-Default theme: Noctalia `palettes/<Name>.json` (v5) or `colorschemes/` (v4). With a wallpaper-generated
-theme, register `packaging/noctalia/colors.toml` as a Noctalia user template writing to
-`~/.config/rapidimg/colors.toml`; rapidimg also reads Luciole's template output. Changes repaint live.
+## Keys
 
-## Build
+| Key | Does |
+| --- | --- |
+| `→` `←` (or `l` `h`, Space, Backspace) | Next / previous image |
+| `]` `[` | Next / previous folder or archive |
+| `+` `-`, mouse wheel | Zoom (the wheel zooms toward the cursor) |
+| `f` / `1` | Fit to window / 100%. Double-click switches between them |
+| Drag | Pan |
+| `r` / `Shift+R`, `x` / `y` | Rotate, flip |
+| `g` or `Tab`, middle-click | Thumbnail grid |
+| `i` | Image info: file name, position in the folder, size and camera details |
+| `Ctrl+P` | Jump to a file by typing part of its name |
+| `Delete` / `u` | Move to trash / undo |
+| `F11` | Fullscreen |
+| `Ctrl+,` | Settings |
+| `q` or `Esc` | Quit |
 
-Needs Rust 1.100.1 (pinned in `rust-toolchain.toml`), `nasm` (AV1 SIMD in rav1d) and a C
-compiler (the vendored, statically linked libwebp; `--no-default-features` for pure-Rust WebP).
+## Settings
+
+Press `Ctrl+,` to choose:
+
+- **How images first appear:** fit to window, fit width, fit height, fill or 100%.
+- **The mouse wheel:** zoom, or next and previous image.
+- **The end of a folder:** go to the next folder, start the folder over, or stop.
+- **Sort order:** name, modified or created date, size, or random, each ascending or descending.
+- **The info panel:** toggle it with `i`, show it on mouse movement, or show it only while `i`
+  is held.
+- **Colors:** your Noctalia, KDE or GNOME theme, or a built-in scheme such as Dracula, Tokyo Night,
+  GitHub, Nord, Gruvbox, Catppuccin, Solarized, One or Rosé Pine.
+- **Any key binding.**
+
+Changes apply immediately and are saved to `~/.config/rapidimg/rapidimg.toml`. You can also edit
+that file by hand; rapidimg picks up the changes while it is running. Every option is listed in
+[docs/configuration.md](docs/configuration.md).
+
+## Install
+
+Release builds for Arch Linux (pacman), Debian/Ubuntu (`.deb`) and a portable AppImage are
+attached to each [GitHub release](https://github.com/Alchemist-Aloha/rapidimg/releases).
+
+rapidimg needs a Wayland desktop (GNOME, KDE Plasma, Sway, Hyprland, niri and others) and a GPU
+with Vulkan drivers. It does not run on X11.
+
+### Build from source
+
+You need Rust 1.100.1 (installed automatically through `rust-toolchain.toml`), `nasm`, a C
+compiler, and the Wayland, Vulkan, xkbcommon and fontconfig development libraries.
 
 ```sh
-cargo build --release
-cargo test            # includes the real-file decode canary in tests/fixtures
-cargo deb             # Debian package
-packaging/appimage.sh # AppImage
+cargo build --release          # binary at target/release/rapidimg
+cargo build --release --features unrar   # also open .rar / .cbr
+cargo test
+cargo deb                      # Debian package
+packaging/appimage.sh          # AppImage
 ```
+
+## More
+
+- [docs/configuration.md](docs/configuration.md): every setting, key binding and environment
+  variable.
+- [docs/benchmarks.md](docs/benchmarks.md): start-up and decode times compared with other
+  viewers.
+- [docs/README.md](docs/README.md): developer docs (architecture, packaging, design decisions).

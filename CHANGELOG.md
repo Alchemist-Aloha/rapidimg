@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format:
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-08
+
 ### Changed
 
 - Opening an image or archive now shows the first image (or an error) in the first window
@@ -52,3 +54,6 @@ All notable changes to this project are documented here. Format:
 - Configurable keybindings and `rapidimg.toml` (renamed from `config.toml`).
 - `--decode-check` headless canary; `log`/`env_logger` logging (`RUST_LOG`).
 - Packaging: PKGBUILD, `.deb`, AppImage; GitHub Actions building and verifying all three.
+
+[Unreleased]: https://github.com/Alchemist-Aloha/rapidimg/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Alchemist-Aloha/rapidimg/releases/tag/v0.1.0
