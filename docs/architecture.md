@@ -12,9 +12,9 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 | `source.rs` | `MediaSource` trait, `DirSource`, `ArchiveSource`, sorting, sibling-folder lookup | `config` |
 | `decode.rs` | Magic-byte sniffing, per-format decoders, EXIF, orientation, resize, animation frames | `config`, `source` |
 | `cache.rs` | `ByteLru`: byte-bounded LRU with pinning, returns evicted values | — |
-| `palette.rs` | Noctalia palette discovery/parsing, Material 3 role mapping, gpui-kit theme push | `config` |
-| `keys.rs` | Actions (`actions!`), default keymap, `[keys]` overrides, key contexts | `config` |
-| `config.rs` | `config.toml` schema with defaults | — |
+| `palette.rs` | Color schemes (Noctalia, KDE `kdeglobals`, GNOME, built-ins), Material 3 role mapping, gpui-kit theme push | `config` |
+| `keys.rs` | Actions (`actions!`), default keymap, `[keys]` overrides, key contexts, rebinding | `config` |
+| `config.rs` | `rapidimg.toml` schema with defaults, `read`, comment-preserving `write` (`toml_edit`) | — |
 
 ## Threads and data flow
 
@@ -41,6 +41,25 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
   bails if the user has moved on. Full RAW developments also carry a `flashraw::CancelToken`
   that `set_index` cancels.
 - **Small UI-thread work** (rotate/flip re-layout of pixels) uses `cx.background_spawn`.
+- **Watcher thread (`notify`):** one watcher covers `~/.config/rapidimg/` (config and
+  `colors.toml`), Noctalia, Luciole and, for the KDE scheme, `~/.config` itself (only
+  `kdeglobals` counts). A change to `rapidimg.toml` is parsed *on the watcher thread* and sent
+  as `Msg::Config`; other changes send `Msg::Theme`. `arm_watcher` rebuilds it when the theme
+  section changes.
+- **Settings writes:** the settings page applies the new `Config` immediately, then a pool
+  job runs `config::write` (read, edit with `toml_edit`, write a temp file, rename) under a
+  process-wide mutex and replies with `Msg::Saved`. The watcher then delivers an equal config,
+  which `apply_config` ignores.
+- **Portal accent:** a GPUI task reads the xdg-desktop-portal accent color through `ashpd`
+  (already built by GPUI) and follows changes. It only feeds the GNOME scheme.
+
+| `Msg` | Sent by | Effect |
+| --- | --- | --- |
+| `Opened` / `OpenFailed` / `Rescan` | open/rescan jobs, folder watcher | new listing |
+| `Image` / `Thumb` | decode jobs | cache + display |
+| `Theme` | watcher | `reload_theme` |
+| `Config(Result)` | watcher | `apply_config` (or one error toast) |
+| `Saved(Option<err>)` | settings write job | re-arm watcher after first save, or error toast |
 
 ## Decode pipeline (`decode.rs`)
 
@@ -78,15 +97,23 @@ frees their GPU atlas space. Gallery thumbnails use a separate 128 MiB `ByteLru<
 - Overlays (bottom pill, EXIF card, toast, edge pill, palette) are plain `div`s styled from
   the `Palette` global; gpui-kit's `Theme` is updated too so kit components match.
 - Gallery: `uniform_list` of rows; visible rows request thumbnails lazily.
-- Key contexts: `RapidImg` normally, `RapidImgPalette` while the jump palette is open so typed
-  characters reach `on_key_down` instead of triggering bindings.
+- Key contexts on the root: `RapidImg` normally, `RapidImgPalette` while the jump palette is
+  open, `RapidImgSettings` on the settings page (only Escape/Ctrl+, bound), and
+  `RapidImgCapture` (nothing bound) while a rebind waits, so the keystroke reaches
+  `on_key_down`. `keys::bind` clears and rebuilds the whole keymap on config changes.
+- Info overlay visibility: `show_info` (key toggle/pin), `info_mouse` (hide-timer task for the
+  mouse trigger), `info_held` (set by the action, cleared by `on_key_up` of the bound key).
+- View size: `ViewMode::Preset(DisplaySize)` is recomputed from the window every frame;
+  `ViewMode::Zoom` is a fixed device-pixel ratio after the user zooms.
 
 ## Theme
 
-`palette::load` tries, in order: Noctalia `palettes/<Name>.json` (v5), `colorschemes/` (v4),
-`~/.config/rapidimg/colors.toml` (Noctalia template output), Luciole's `colors.toml`, built-in.
-`notify` watchers and `observe_window_appearance` (xdg-desktop-portal color-scheme) trigger
-reloads; `palette::apply` sets the global and repaints.
+`palette::resolve` dispatches on `theme.source`. For `noctalia`/`custom` it tries, in order:
+Noctalia `palettes/<Name>.json` (v5), `colorschemes/` (v4), `~/.config/rapidimg/colors.toml`
+(Noctalia template output), Luciole's `colors.toml`, built-in. `kde` parses `kdeglobals`;
+`gnome` uses libadwaita colors plus the portal accent; built-ins are 9-role tables. The
+watcher, `observe_window_appearance` (portal color-scheme) and accent changes trigger reloads;
+`palette::apply` sets the global and repaints.
 
 ## Invariants
 
@@ -98,3 +125,5 @@ reloads; `palette::apply` sets the global and repaints.
   rescan can reorder entries while a job is in flight. Index-keyed thumbnails are dropped
   whenever the listing changes.
 - Theme reloads repaint (and log) only when the resolved palette actually changed.
+- `Viewer::cfg` is replaced only through `apply_config`, which no-ops on an equal config and
+  redoes only what changed (keymap, listing sort, watcher + theme, view mode, overlay state).

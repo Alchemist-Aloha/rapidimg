@@ -1,4 +1,5 @@
-//! Noctalia palette discovery and Material 3 role mapping.
+//! Color schemes and Material 3 role mapping: Noctalia palettes (default), the KDE color
+//! scheme (`kdeglobals`), GNOME/libadwaita with the portal accent color, and built-in schemes.
 
 use crate::config::{self, ThemeMode};
 use gpui_kit::Hsla;
@@ -116,13 +117,267 @@ pub fn noctalia_dir(cfg: &config::Theme) -> PathBuf {
     dirs::config_dir().unwrap_or_default().join("noctalia")
 }
 
-/// Files whose changes should repaint the theme.
-pub fn watch_paths(cfg: &config::Theme) -> Vec<PathBuf> {
-    vec![
-        noctalia_dir(cfg),
-        config::config_dir(),
-        dirs::config_dir().unwrap_or_default().join("luciole"),
+/// Directories whose changes should repaint the theme (watched recursively), plus the KDE
+/// config root when that scheme is active (watched flat; only `kdeglobals` matters there).
+pub fn watch_paths(cfg: &config::Theme) -> Vec<(PathBuf, bool)> {
+    let mut v = vec![
+        (noctalia_dir(cfg), true),
+        (config::config_dir(), true),
+        (dirs::config_dir().unwrap_or_default().join("luciole"), true),
+    ];
+    if cfg.source == "kde" {
+        v.push((dirs::config_dir().unwrap_or_default(), false));
+    }
+    v
+}
+
+/// Every selectable `theme.source`: (config value, label shown in settings).
+pub const SCHEMES: &[(&str, &str)] = &[
+    ("noctalia", "Noctalia (system)"),
+    ("kde", "KDE"),
+    ("gnome", "GNOME"),
+    ("custom", "Custom colors.toml"),
+    ("dracula", "Dracula"),
+    ("tokyo_night", "Tokyo Night"),
+    ("github", "GitHub"),
+    ("nord", "Nord"),
+    ("gruvbox", "Gruvbox"),
+    ("catppuccin", "Catppuccin"),
+    ("solarized", "Solarized"),
+    ("one", "One Dark / Light"),
+    ("rose_pine", "Rosé Pine"),
+];
+
+/// surface, surface_container, outline_variant, on_surface, on_surface_variant, primary,
+/// on_primary, hover, error.
+type Roles = [u32; 9];
+
+/// Built-in schemes: (name, dark, light). A scheme without a light variant is always dark.
+const BUILTIN: &[(&str, Roles, Option<Roles>)] = &[
+    (
+        "dracula",
+        [
+            0x282a36, 0x21222c, 0x44475a, 0xf8f8f2, 0xa9acc6, 0xbd93f9, 0x282a36, 0x44475a,
+            0xff5555,
+        ],
+        None,
+    ),
+    (
+        "tokyo_night",
+        [
+            0x1a1b26, 0x24283b, 0x414868, 0xc0caf5, 0xa9b1d6, 0x7aa2f7, 0x1a1b26, 0x292e42,
+            0xf7768e,
+        ],
+        Some([
+            0xe1e2e7, 0xd0d5e3, 0xa8aecb, 0x3760bf, 0x6172b0, 0x2e7de9, 0xffffff, 0xc4c8da,
+            0xf52a65,
+        ]),
+    ),
+    (
+        "github",
+        [
+            0x0d1117, 0x161b22, 0x30363d, 0xe6edf3, 0x9198a1, 0x58a6ff, 0x0d1117, 0x21262d,
+            0xf85149,
+        ],
+        Some([
+            0xffffff, 0xf6f8fa, 0xd0d7de, 0x1f2328, 0x59636e, 0x0969da, 0xffffff, 0xeaeef2,
+            0xcf222e,
+        ]),
+    ),
+    (
+        "nord",
+        [
+            0x2e3440, 0x3b4252, 0x4c566a, 0xeceff4, 0xd8dee9, 0x88c0d0, 0x2e3440, 0x434c5e,
+            0xbf616a,
+        ],
+        Some([
+            0xeceff4, 0xe5e9f0, 0xd8dee9, 0x2e3440, 0x4c566a, 0x5e81ac, 0xeceff4, 0xd8dee9,
+            0xbf616a,
+        ]),
+    ),
+    (
+        "gruvbox",
+        [
+            0x282828, 0x3c3836, 0x504945, 0xebdbb2, 0xa89984, 0x83a598, 0x282828, 0x504945,
+            0xfb4934,
+        ],
+        Some([
+            0xfbf1c7, 0xebdbb2, 0xd5c4a1, 0x3c3836, 0x7c6f64, 0x076678, 0xfbf1c7, 0xd5c4a1,
+            0x9d0006,
+        ]),
+    ),
+    (
+        "catppuccin",
+        [
+            0x1e1e2e, 0x313244, 0x45475a, 0xcdd6f4, 0xa6adc8, 0xcba6f7, 0x1e1e2e, 0x45475a,
+            0xf38ba8,
+        ],
+        Some([
+            0xeff1f5, 0xe6e9ef, 0xccd0da, 0x4c4f69, 0x6c6f85, 0x8839ef, 0xeff1f5, 0xccd0da,
+            0xd20f39,
+        ]),
+    ),
+    (
+        "solarized",
+        [
+            0x002b36, 0x073642, 0x586e75, 0x93a1a1, 0x839496, 0x268bd2, 0xfdf6e3, 0x0a4555,
+            0xdc322f,
+        ],
+        Some([
+            0xfdf6e3, 0xeee8d5, 0x93a1a1, 0x586e75, 0x657b83, 0x268bd2, 0xfdf6e3, 0xe4ddc8,
+            0xdc322f,
+        ]),
+    ),
+    (
+        "one",
+        [
+            0x282c34, 0x21252b, 0x3e4451, 0xabb2bf, 0x7f848e, 0x61afef, 0x282c34, 0x2c313a,
+            0xe06c75,
+        ],
+        Some([
+            0xfafafa, 0xf0f0f1, 0xd4d4d5, 0x383a42, 0x696c77, 0x4078f2, 0xffffff, 0xe5e5e6,
+            0xe45649,
+        ]),
+    ),
+    (
+        "rose_pine",
+        [
+            0x191724, 0x1f1d2e, 0x403d52, 0xe0def4, 0x908caa, 0xc4a7e7, 0x191724, 0x26233a,
+            0xeb6f92,
+        ],
+        Some([
+            0xfaf4ed, 0xfffaf3, 0xdfdad9, 0x575279, 0x797593, 0x907aa9, 0xfaf4ed, 0xf2e9e1,
+            0xb4637a,
+        ]),
+    ),
+];
+
+/// libadwaita 1.6 window colors; `primary` is replaced by the portal accent when known.
+const GNOME: (Roles, Roles) = (
+    [
+        0x222226, 0x2e2e32, 0x3d3d42, 0xffffff, 0xc0c0c2, 0x3584e4, 0xffffff, 0x3a3a3e, 0xff7b63,
+    ],
+    [
+        0xfafafb, 0xffffff, 0xd8d8dc, 0x323234, 0x6f6f73, 0x3584e4, 0xffffff, 0xe8e8eb, 0xe01b24,
+    ],
+);
+
+fn from_roles(r: &Roles) -> Palette {
+    let h = |c: u32| Hsla::from(gpui_kit::rgb(c));
+    Palette {
+        surface: h(r[0]),
+        surface_container: h(r[1]),
+        outline_variant: h(r[2]),
+        shadow: h(0x000000),
+        on_surface: h(r[3]),
+        on_surface_variant: h(r[4]),
+        primary: h(r[5]),
+        on_primary: h(r[6]),
+        hover: h(r[7]),
+        on_hover: h(r[3]),
+        error: h(r[8]),
+    }
+}
+
+fn rgb_u32([r, g, b]: [u8; 3]) -> u32 {
+    (r as u32) << 16 | (g as u32) << 8 | b as u32
+}
+
+fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
+}
+
+/// Parse a KDE color scheme (`kdeglobals`). Returns the palette and whether it is dark.
+fn parse_kde(text: &str) -> Option<(Palette, bool)> {
+    let mut section = "";
+    let mut colors: std::collections::HashMap<(String, String), [u8; 3]> = Default::default();
+    for line in text.lines().map(str::trim) {
+        if let Some(s) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = s;
+        } else if let Some((k, v)) = line.split_once('=')
+            && section.starts_with("Colors:")
+        {
+            let c: Vec<u8> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if c.len() >= 3 {
+                colors.insert(
+                    (section.to_string(), k.trim().to_string()),
+                    [c[0], c[1], c[2]],
+                );
+            }
+        }
+    }
+    let get = |s: &str, k: &str| colors.get(&(format!("Colors:{s}"), k.to_string())).copied();
+    let bg = get("Window", "BackgroundNormal")?;
+    let fg = get("Window", "ForegroundNormal")?;
+    let lum = 0.2126 * bg[0] as f32 + 0.7152 * bg[1] as f32 + 0.0722 * bg[2] as f32;
+    let dark = lum < 128.;
+    let roles: Roles = [
+        bg,
+        get("Button", "BackgroundNormal").unwrap_or(mix(bg, fg, 0.06)),
+        mix(bg, fg, 0.2),
+        fg,
+        get("Window", "ForegroundInactive").unwrap_or(mix(fg, bg, 0.3)),
+        get("Selection", "BackgroundNormal").unwrap_or([0x3d, 0xae, 0xe9]),
+        get("Selection", "ForegroundNormal").unwrap_or([0xff, 0xff, 0xff]),
+        mix(bg, fg, 0.12),
+        get("Window", "ForegroundNegative").unwrap_or([0xda, 0x44, 0x53]),
     ]
+    .map(rgb_u32);
+    Some((from_roles(&roles), dark))
+}
+
+fn kde_palette() -> Option<(Palette, bool)> {
+    let path = dirs::config_dir()?.join("kdeglobals");
+    let text = std::fs::read_to_string(&path)
+        .inspect_err(|e| log::warn!("KDE scheme unavailable ({}): {e}", path.display()))
+        .ok()?;
+    let p = parse_kde(&text);
+    if p.is_none() {
+        log::warn!("{} has no [Colors:Window] scheme", path.display());
+    }
+    p
+}
+
+/// Resolve the active scheme to a palette and whether it is dark. `accent` is the portal accent
+/// color (used by the GNOME scheme). Reads small files; cheap enough for theme events.
+pub fn resolve(cfg: &config::Theme, system_dark: bool, accent: Option<Hsla>) -> (Palette, bool) {
+    let want_dark = |auto: bool| match cfg.mode {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::Auto => auto,
+    };
+    match cfg.source.as_str() {
+        "noctalia" | "custom" => {
+            let dark = resolve_dark(cfg, system_dark);
+            (load(cfg, dark), dark)
+        }
+        "kde" => kde_palette().unwrap_or_else(|| {
+            let dark = want_dark(system_dark);
+            (Palette::fallback(dark), dark)
+        }),
+        "gnome" => {
+            let dark = want_dark(system_dark);
+            let mut p = from_roles(if dark { &GNOME.0 } else { &GNOME.1 });
+            if let Some(a) = accent {
+                p.primary = a;
+            }
+            (p, dark)
+        }
+        name => match BUILTIN.iter().find(|b| b.0 == name) {
+            Some((_, d, l)) => {
+                let dark = want_dark(system_dark) || l.is_none();
+                (
+                    from_roles(if dark { d } else { l.as_ref().unwrap_or(d) }),
+                    dark,
+                )
+            }
+            None => {
+                log::warn!("unknown theme.source {name:?}; using Noctalia");
+                let dark = resolve_dark(cfg, system_dark);
+                (load(cfg, dark), dark)
+            }
+        },
+    }
 }
 
 fn parse_json(text: &str, dark: bool) -> Option<Palette> {
@@ -153,7 +408,7 @@ fn active_palette_name(dir: &Path) -> Option<String> {
         .find_map(|k| theme.get(*k).and_then(|v| v.as_str()).map(str::to_string))
 }
 
-pub fn noctalia_dark_hint(cfg: &config::Theme) -> Option<bool> {
+fn noctalia_dark_hint(cfg: &config::Theme) -> Option<bool> {
     let text = std::fs::read_to_string(noctalia_dir(cfg).join("config.toml")).ok()?;
     let t: toml::Table = toml::from_str(&text).ok()?;
     match t.get("theme")?.get("mode")?.as_str()? {
@@ -165,7 +420,7 @@ pub fn noctalia_dark_hint(cfg: &config::Theme) -> Option<bool> {
 
 /// Resolve the palette: Noctalia `palettes/<Name>.json` (v5), legacy `colorschemes/`, then a
 /// Noctalia template output (`~/.config/rapidimg/colors.toml`, or Luciole's), then built-ins.
-pub fn load(cfg: &config::Theme, dark: bool) -> Palette {
+fn load(cfg: &config::Theme, dark: bool) -> Palette {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if cfg.source == "noctalia" {
         let dir = noctalia_dir(cfg);
@@ -216,7 +471,7 @@ pub fn load(cfg: &config::Theme, dark: bool) -> Palette {
     Palette::fallback(dark)
 }
 
-pub fn resolve_dark(cfg: &config::Theme, system_dark: bool) -> bool {
+fn resolve_dark(cfg: &config::Theme, system_dark: bool) -> bool {
     match cfg.mode {
         ThemeMode::Dark => true,
         ThemeMode::Light => false,
@@ -267,5 +522,25 @@ mod tests {
             hex("#191724").unwrap()
         );
         assert_eq!(camel("on_surface_variant"), "mOnSurfaceVariant");
+    }
+
+    #[test]
+    fn kde_and_builtins() {
+        let kde = "[Colors:Window]\nBackgroundNormal=32,35,38\nForegroundNormal=252,252,252\n\
+                   [Colors:Selection]\nBackgroundNormal=61,174,233\n";
+        let (p, dark) = parse_kde(kde).unwrap();
+        assert!(dark);
+        assert_eq!(p.primary, hex("#3daee9").unwrap());
+        assert!(parse_kde("[General]\nName=x\n").is_none());
+        // Every listed scheme resolves without falling back to Noctalia.
+        for (name, _) in SCHEMES.iter().skip(4) {
+            assert!(BUILTIN.iter().any(|b| b.0 == *name), "{name}");
+        }
+        let cfg = config::Theme {
+            source: "dracula".into(),
+            mode: ThemeMode::Light,
+            ..Default::default()
+        };
+        assert!(resolve(&cfg, false, None).1, "dracula has no light variant");
     }
 }

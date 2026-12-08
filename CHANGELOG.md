@@ -8,6 +8,18 @@ All notable changes to this project are documented here. Format:
 
 ### Added
 
+- Settings page (`Ctrl+,`): default display size, mouse wheel, folder-end behavior, sort key
+  and order, info overlay trigger, color scheme and mode, and click-to-rebind key bindings.
+  Changes apply at once and are saved to `rapidimg.toml` with your comments kept.
+- Live config: editing `~/.config/rapidimg/rapidimg.toml` applies without a restart; an
+  invalid file is reported once and ignored.
+- `view.default_size`: `shrink`, `fit`, `fit_width`, `fit_height`, `fill`, `actual`.
+- Info overlay shows the file name, the folder position (`14 of 128`), image count, total size,
+  sort order and modified time, plus image and EXIF details. `overlay.trigger` can show it on
+  mouse movement or only while `i` is held.
+- `created` sort order (file birth time).
+- Color schemes: KDE (`kdeglobals`), GNOME (libadwaita and the portal accent color), and
+  built-in Dracula, Tokyo Night, GitHub, Nord, Gruvbox, Catppuccin, Solarized, One and Rosé Pine.
 - Wayland-only GPUI + gpui-kit viewer: fit/zoom-to-cursor/pan, rotate/flip, fullscreen,
   floating bottom pill with RAW status, EXIF card, gallery grid, Ctrl+P jump palette,
   trash with undo.
@@ -18,6 +30,6 @@ All notable changes to this project are documented here. Format:
 - Prefetch on a dedicated decode pool, cancellation, byte-bounded texture cache.
 - Folder boundary modes and sibling-folder jumps.
 - Noctalia palette integration with live reload and portal dark/light.
-- Configurable keybindings and `config.toml`.
+- Configurable keybindings and `rapidimg.toml` (renamed from `config.toml`).
 - `--decode-check` headless canary; `log`/`env_logger` logging (`RUST_LOG`).
 - Packaging: PKGBUILD, `.deb`, AppImage; GitHub Actions building and verifying all three.

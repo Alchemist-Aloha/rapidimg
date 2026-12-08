@@ -48,3 +48,36 @@ by accident.
 
 `.tar.gz/.zst/.xz` have no random access; entries are decompressed once on open. Fine for
 comics; revisit for multi-GB archives (seekable zstd/xz frames).
+
+## 2026-12-08: config file renamed to `rapidimg.toml`
+
+Requested by the user. `config.toml` is no longer read. The project is unreleased, so there
+is no migration path.
+
+## 2026-12-08: settings page writes single keys with `toml_edit`
+
+Serializing the whole `Config` would erase user comments and write every default.
+`toml_edit` (already in the dependency tree) edits only the changed key. Writes go to a temp
+file and are renamed, so the watcher never reads a half-written file.
+
+## 2026-12-08: GNOME scheme = libadwaita palette + portal accent
+
+GNOME exposes no full color scheme, only dark/light and an accent color. rapidimg uses
+libadwaita's window colors and reads the accent through `ashpd`, which GPUI already builds,
+instead of spawning `gsettings`.
+
+## 2026-12-08: rebinding on the settings page replaces an action's keys
+
+One click = one key keeps the page simple. Multiple keys per action, chords and binding
+Escape still need the file. A shortcut: Escape always cancels capture.
+
+## 2026-12-08: `keys::bind` clears the whole keymap
+
+GPUI has no per-binding removal, so a config change calls `clear_key_bindings` and rebinds
+everything. That also drops gpui-kit's component bindings, which rapidimg doesn't use (no kit
+text inputs or menus). Revisit if kit inputs are added.
+
+## 2026-12-08: `fit_width` centers instead of top-aligning
+
+All preset sizes center the image so zoom-to-cursor math stays one formula. Long webtoon
+pages open mid-page. Top alignment is a possible follow-up.

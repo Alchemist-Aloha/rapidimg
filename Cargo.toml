@@ -17,6 +17,9 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
+toml_edit = "0.25"
+# Already built by GPUI for the portal; used for the GNOME accent color.
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
 dirs = "7"
 rayon = "1.12"
 lru = "0.19"

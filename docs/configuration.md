@@ -1,18 +1,28 @@
 # Configuration
 
-File: `$XDG_CONFIG_HOME/rapidimg/config.toml` (usually `~/.config/rapidimg/config.toml`).
-Every key is optional. An invalid file is logged and ignored (defaults apply).
+File: `$XDG_CONFIG_HOME/rapidimg/rapidimg.toml` (usually `~/.config/rapidimg/rapidimg.toml`).
+Every key is optional.
+
+- **Live reload:** the file is watched. Saving it applies the change without a restart, except
+  `performance.*`, `general.start_fullscreen` and `general.borderless`, which need a restart.
+- **Invalid file:** at startup it is logged and defaults apply. While running it is logged and
+  toasted once, and the current settings stay.
+- **Settings page (`Ctrl+,`):** edits the common keys and writes them back to this file. It
+  changes only those keys and keeps your comments.
 
 ## Reference
 
 | Key | Default | Values / meaning |
 | --- | --- | --- |
 | `general.start_fullscreen` | `false` | Open fullscreen |
-| `general.sort_by` | `"natural"` | `natural`, `name`, `modified`, `size`, `random` |
+| `general.sort_by` | `"natural"` | `natural`, `name`, `modified`, `created` (birth time; mtime where unavailable, e.g. archives), `size`, `random` |
 | `general.sort_descending` | `false` | Reverse the order |
 | `general.include_archives` | `true` | Archives count as sibling folders; a folder holding only archives opens the first |
 | `general.borderless` | `false` | Request no decorations (tiling compositors) |
-| `navigation.folder_boundary` | `"next_folder"` | At first/last image: `stop`, `wrap`, `next_folder` |
+| `view.default_size` | `"shrink"` | Size of each new image: `shrink` (fit, never upscale), `fit`, `fit_width`, `fit_height`, `fill` (cover), `actual` (100%) |
+| `overlay.trigger` | `"toggle"` | Info overlay: `toggle` (key on/off), `mouse` (on movement; key pins), `hold` (while key held) |
+| `overlay.hide_delay_ms` | `2500` | `mouse` trigger: idle time before hiding |
+| `navigation.folder_boundary` | `"next_folder"` | At first/last image: `stop`, `wrap` (repeat folder), `next_folder` |
 | `navigation.scroll_action` | `"zoom"` | Wheel: `zoom` (to cursor) or `navigate`; `Ctrl`+wheel always zooms |
 | `navigation.prefetch_ahead` | `2` | Images decoded ahead |
 | `navigation.prefetch_behind` | `1` | Images decoded behind |
@@ -25,8 +35,8 @@ Every key is optional. An invalid file is logged and ignored (defaults apply).
 | `raw.color_space` | `"srgb"` | `srgb`, `display_p3` |
 | `raw.auto_decode_on_zoom` | `true` | Develop the full RAW at once when zooming past 100% |
 | `heif.prefer_10bit` | `true` | Decode 10-bit HEIF at 16 bits and round to 8 (instead of in-decoder truncation) |
-| `theme.source` | `"noctalia"` | `noctalia` or `custom` (only `~/.config/rapidimg/colors.toml`) |
-| `theme.mode` | `"auto"` | `auto` (Noctalia mode, then portal color-scheme), `dark`, `light` |
+| `theme.source` | `"noctalia"` | Color scheme, see [Color schemes](#color-schemes) |
+| `theme.mode` | `"auto"` | `auto` (scheme's own mode, then portal color-scheme), `dark`, `light` |
 | `theme.noctalia_config_dir` | `""` | Override; else `$NOCTALIA_CONFIG_HOME`, else `~/.config/noctalia` |
 | `theme.canvas_background` | `"surface"` | `surface`, `pure_black`, `checkerboard` (fullscreen is always black) |
 
@@ -46,24 +56,39 @@ trash = []            # unbind
 | `first` / `last` | `home` `g g` / `end` `shift-g` | |
 | `next_folder` / `prev_folder` | `]` `shift-right` / `[` `shift-left` | Ignores `folder_boundary` |
 | `zoom_in` / `zoom_out` | `+` `=` / `-` `_` | |
-| `fit` / `actual` | `f` / `1` `0` | Double-click toggles 100% |
+| `fit` / `actual` | `f` / `1` `0` | Double-click toggles 100% ↔ `view.default_size` |
 | `pan_left` `pan_right` `pan_up` `pan_down` | `a` `d` `w` `s`, `ctrl-arrows` | Left-drag pans |
 | `rotate_cw` / `rotate_ccw` | `r` / `shift-r` | |
 | `flip_h` / `flip_v` | `x` / `y` | |
 | `toggle_raw` | `shift-e` | Embedded preview ↔ full development |
 | `toggle_gallery` | `g` `tab` | Middle-click too |
-| `toggle_info` / `toggle_pill` | `i` / `b` | |
+| `toggle_info` / `toggle_pill` | `i` / `b` | Info overlay behaviour follows `overlay.trigger` |
+| `settings` | `ctrl-,` | Settings page; `escape` or `ctrl-,` closes it |
 | `fullscreen` | `f11` | |
 | `trash` / `undo` | `delete` / `ctrl-z` `u` | Directories only; undo restores from the trash |
 | `palette` | `ctrl-p` | Fuzzy jump to a file |
 | `move_up` / `move_down` | `up` `k` / `down` `j` | Gallery rows, palette results |
 | `confirm` | `enter` | Open gallery selection / palette result |
-| `escape` | `escape` | Close palette → leave gallery → quit |
+| `escape` | `escape` | Close settings/palette → leave gallery → quit |
 | `quit` | `q` | |
 
 `g` is both a binding and the start of `g g`: GPUI waits briefly for the second key.
 
-## Theme from Noctalia
+On the settings page, click a binding and press the new key to replace that action's keys
+(written as `[keys] <action> = ["<key>"]`). **Reset** removes the override. To give an action
+several keys, edit the file.
+
+## Color schemes
+
+| `theme.source` | Colors from |
+| --- | --- |
+| `noctalia` | Noctalia's active palette (below); the default |
+| `kde` | `$XDG_CONFIG_HOME/kdeglobals` (the active Plasma color scheme); dark/light follows its window background |
+| `gnome` | libadwaita colors, light or dark per `theme.mode`, accent from the portal (`accent-color`) |
+| `custom` | Only `~/.config/rapidimg/colors.toml` |
+| `dracula`, `tokyo_night`, `github`, `nord`, `gruvbox`, `catppuccin`, `solarized`, `one`, `rose_pine` | Built in; dark or light variant per `theme.mode` (Dracula is dark only) |
+
+## Noctalia palettes
 
 - Named palettes: `palettes/<Name>.json` (v5, `dark`/`light` objects with snake_case roles)
   or `colorschemes/<Name>/<Name>.json` (v4, `mPrimary`-style keys).

@@ -15,6 +15,8 @@ pub struct MediaEntry {
     pub name: String,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// Birth time where the filesystem reports it (directories only).
+    pub created: Option<SystemTime>,
 }
 
 pub trait MediaSource: Send + Sync {
@@ -102,6 +104,8 @@ pub fn sort_entries(v: &mut [MediaEntry], by: SortBy, descending: bool) {
         SortBy::Natural => v.sort_by(|a, b| natord::compare_ignore_case(&a.name, &b.name)),
         SortBy::Name => v.sort_by(|a, b| a.name.cmp(&b.name)),
         SortBy::Modified => v.sort_by_key(|e| e.modified),
+        // Archives and filesystems without birth time fall back to mtime.
+        SortBy::Created => v.sort_by_key(|e| e.created.or(e.modified)),
         SortBy::Size => v.sort_by_key(|e| e.size),
         SortBy::Random => {
             // xorshift seeded from the clock: no need for a rand dependency.
@@ -155,6 +159,7 @@ impl MediaSource for DirSource {
                     name,
                     size: md.len(),
                     modified: md.modified().ok(),
+                    created: md.created().ok(),
                 });
             }
         }
@@ -230,6 +235,7 @@ impl ArchiveSource {
                             name,
                             size: f.size(),
                             modified: mtime,
+                            created: None,
                         });
                     }
                 }
@@ -247,6 +253,7 @@ impl ArchiveSource {
                             name,
                             size: e.size(),
                             modified: mtime,
+                            created: None,
                         });
                     }
                 }
@@ -271,6 +278,7 @@ impl ArchiveSource {
                             name: name.clone(),
                             size: buf.len() as u64,
                             modified: mtime,
+                            created: None,
                         });
                         map.insert(name, buf);
                     }
@@ -287,6 +295,7 @@ impl ArchiveSource {
                             name: f.name.clone(),
                             size: f.size,
                             modified: mtime,
+                            created: None,
                         });
                     }
                 }
@@ -306,6 +315,7 @@ impl ArchiveSource {
                             name,
                             size: h.unpacked_size,
                             modified: mtime,
+                            created: None,
                         });
                     }
                 }
@@ -544,6 +554,7 @@ mod tests {
                 name: n.to_string(),
                 size: 0,
                 modified: None,
+                created: None,
             })
             .collect();
         sort_entries(&mut v, SortBy::Natural, false);

@@ -13,10 +13,12 @@ Formats: JPEG, PNG/APNG, WebP, JPEG XL, AVIF, HEIF/HEIC (8/10-bit), QOI, PSD, Ra
 GIF, BMP, TIFF, ICO, and ~40 camera RAW formats (embedded preview first, full development after
 `raw.decode_delay_ms`). Archives: zip/cbz, tar(.gz/.zst/.xz), 7z/cb7, rar/cbr (`--features unrar`).
 
-Config: `~/.config/rapidimg/config.toml` (all keys in the spec, plus `[keys]` overrides such as
-`next = ["n", "right"]` and `general.borderless = true`).
+Config: `~/.config/rapidimg/rapidimg.toml`, reloaded live. Open the settings page with `Ctrl+,`
+to set the default size, wheel, folder-end and sort behavior, the info overlay (`i`) trigger,
+the color scheme (Noctalia, KDE, GNOME or built-ins such as Dracula, Tokyo Night and GitHub)
+and the key bindings. See [docs/configuration.md](docs/configuration.md).
 
-Theme: Noctalia `palettes/<Name>.json` (v5) or `colorschemes/` (v4). With a wallpaper-generated
+Default theme: Noctalia `palettes/<Name>.json` (v5) or `colorschemes/` (v4). With a wallpaper-generated
 theme, register `packaging/noctalia/colors.toml` as a Noctalia user template writing to
 `~/.config/rapidimg/colors.toml`; rapidimg also reads Luciole's template output. Changes repaint live.
 

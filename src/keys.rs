@@ -1,4 +1,5 @@
-//! Default keybindings, overridable per action from `[keys]` in config.toml.
+//! Default keybindings, overridable per action from `[keys]` in rapidimg.toml. [`bind`] can run
+//! again after a config reload or a rebind on the settings page.
 
 use crate::config::Config;
 use gpui_kit::{Action, App, KeyBinding, actions};
@@ -38,12 +39,16 @@ actions!(
         MoveUp,
         MoveDown,
         Confirm,
-        PaletteBackspace
+        PaletteBackspace,
+        OpenSettings
     ]
 );
 
 pub const CONTEXT: &str = "RapidImg";
 pub const PALETTE_CONTEXT: &str = "RapidImgPalette";
+pub const SETTINGS_CONTEXT: &str = "RapidImgSettings";
+/// Bound to nothing, so the next key reaches the settings page's key-down listener.
+pub const CAPTURE_CONTEXT: &str = "RapidImgCapture";
 
 fn defaults() -> Vec<(&'static str, Box<dyn Action>, &'static [&'static str])> {
     vec![
@@ -90,10 +95,30 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, &'static [&'static str])> {
         ("move_up", Box::new(MoveUp), &["up", "k"]),
         ("move_down", Box::new(MoveDown), &["down", "j"]),
         ("confirm", Box::new(Confirm), &["enter"]),
+        ("settings", Box::new(OpenSettings), &["ctrl-,"]),
     ]
 }
 
+/// Action names and their default keystrokes, in display order (for the settings page).
+pub fn default_keys() -> Vec<(&'static str, &'static [&'static str])> {
+    defaults().into_iter().map(|(n, _, k)| (n, k)).collect()
+}
+
+/// The keystrokes `name` is bound to under `cfg`.
+pub fn keys_for<'a>(cfg: &'a Config, name: &str) -> Vec<&'a str> {
+    match cfg.keys.get(name) {
+        Some(custom) => custom.iter().map(String::as_str).collect(),
+        None => default_keys()
+            .into_iter()
+            .find(|d| d.0 == name)
+            .map_or_else(Vec::new, |d| d.1.to_vec()),
+    }
+}
+
+/// Replace all keybindings with the defaults plus `cfg.keys` overrides.
 pub fn bind(cfg: &Config, cx: &mut App) {
+    // Also drops gpui-kit's component bindings; rapidimg uses no kit text inputs or menus.
+    cx.clear_key_bindings();
     let ctx = |s: &str| {
         gpui_kit::KeyBindingContextPredicate::parse(s)
             .inspect_err(|e| log::error!("invalid key context {s:?}: {e}"))
@@ -132,6 +157,10 @@ pub fn bind(cfg: &Config, cx: &mut App) {
         ("ctrl-p", Box::new(Escape)),
     ] {
         push(k, a, PALETTE_CONTEXT, cx);
+    }
+    // The settings page is mouse-driven; only closing it is a key.
+    for k in ["escape", "ctrl-,"] {
+        push(k, Box::new(Escape), SETTINGS_CONTEXT, cx);
     }
     cx.bind_keys(bindings);
 }

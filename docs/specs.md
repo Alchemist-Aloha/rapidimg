@@ -69,7 +69,7 @@ pub trait MediaSource: Send + Sync {
 ### 2.1 Directory Source (`DirSource`)
 
 * **Auto-Load Directory:** Launching `rapidimg /path/to/photo.jpg` immediately decodes `photo.jpg` first (priority decode) while asynchronously scanning `/path/to/` for all supported image files.
-* **Sorting:** Natural alphanumeric sort (`natord`) by default; configurable to `name`, `modified`, `size`, or `random`.
+* **Sorting:** Natural alphanumeric sort (`natord`) by default; configurable to `name`, `modified`, `created` (birth time, falling back to modified where the filesystem or archive has none), `size`, or `random`, each ascending or descending.
 * **Live Watch (Optional):** `notify` watcher to handle added or deleted files in the current directory without crashing.
 
 ### 2.2 Archive Source (`ArchiveSource`)
@@ -86,11 +86,11 @@ pub trait MediaSource: Send + Sync {
 
 ### 2.3 Folder Navigation (Configurable)
 
-When the user reaches the first or last image in a directory, behavior is controlled by `navigation.folder_boundary` in `config.toml`:
+When the user reaches the first or last image in a directory, behavior is controlled by `navigation.folder_boundary` in `rapidimg.toml` (or the settings page):
 
 * `stop`: Halt at the first/last image (shows a subtle Material 3 edge pill indicator).
-* `wrap`: Loop back to the start/end of the current directory.
-* `next_folder`: Automatically advance to the next (or previous) sibling directory that contains at least one supported image (or archive, if `include_archives = true`).
+* `wrap`: Repeat the current folder: loop back to the start/end of the current directory.
+* `next_folder` (default): Automatically advance to the next (or previous) sibling directory that contains at least one supported image (or archive, if `include_archives = true`).
 * **Explicit Folder Jump:** Dedicated keybinds (`]` / `[` or `Shift+Right` / `Shift+Left`) always jump directly to the next or previous sibling folder regardless of boundary mode.
 
 ---
@@ -99,7 +99,16 @@ When the user reaches the first or last image in a directory, behavior is contro
 
 Following Luciole's restraint, the image owns 100% of the viewport, and UI chrome only appears on demand or as lightweight floating pills.
 
-### 3.1 Noctalia Palette Integration
+### 3.1 Color Schemes & Noctalia Palette Integration
+
+`theme.source` selects the color scheme. All schemes map to the same Material 3 roles below and repaint live.
+
+* `noctalia` (default): the system Noctalia palette, as described in this section.
+* `kde`: the active KDE color scheme from `$XDG_CONFIG_HOME/kdeglobals` (`[Colors:Window]`, `[Colors:Button]`, `[Colors:Selection]`); dark or light follows the scheme's window background. Watched live.
+* `gnome`: libadwaita window colors in the light or dark variant, with `primary` taken from the xdg-desktop-portal accent color (`org.freedesktop.appearance accent-color`, followed live; libadwaita blue when unset).
+* `custom`: only `~/.config/rapidimg/colors.toml`.
+* Built-in schemes: `dracula`, `tokyo_night`, `github`, `nord`, `gruvbox`, `catppuccin`, `solarized`, `one`, `rose_pine`. Each has dark and light variants (Dracula is dark only) chosen by `theme.mode`.
+
 
 * **Palette Discovery:** Reads Noctalia's active theme config (honoring `$NOCTALIA_CONFIG_HOME`, falling back to `~/.config/noctalia/`) and loads the active palette JSON from `palettes/<Name>.json` (v5 format) with fallback support for legacy v4 `colorschemes/` paths.
 * **Role Mapping:** Maps Noctalia's Material 3 `snake_case` roles directly into `gpui-kit` theme tokens (with fallback parsing for `mPrimary`-style camelCase keys):
@@ -117,15 +126,41 @@ Following Luciole's restraint, the image owns 100% of the viewport, and UI chrom
 
 * **Canvas View (Default):** Full-bleed image surface. Zero permanent toolbars or window chrome.
 * **Floating Bottom Pill (Auto-Hide):** Appears on mouse movement near the bottom edge or via toggle (`b`). Displays filename, index (`14 / 128`), zoom percentage, an archive badge when inside an archive, and a `RAW (Preview)` badge that transitions to `RAW` once the full `flashraw` demosaic lands. Uses Material 3 full-pill radius (`9999px`) and 12 to 16px padding.
-* **EXIF / Info Overlay (`i`):** Minimal floating M3 card in the top-left corner showing resolution, format, file size, color space, and key EXIF tags (camera, lens, shutter, ISO, aperture).
+* **Info Overlay (`i`):** Floating M3 card in the top-left corner with three groups:
+  * File: the file name and the folder or archive label.
+  * Folder: the position (`14 of 128 (10%)`), total number of images, total size, sort order, and the file's modified time.
+  * Image (canvas view only): resolution, format, file size, color space, and EXIF tags (camera, lens, shutter, aperture, ISO, focal length, date taken).
+  * `overlay.trigger` sets when it shows:
+    * `toggle` (default): the key turns it on and off.
+    * `mouse`: it appears on mouse movement and hides after `overlay.hide_delay_ms` idle; the key pins it.
+    * `hold`: it shows only while the key is held down.
+* **Default Display Size:** `view.default_size` sets how each newly shown image is sized:
+  * `shrink` (default): fit to the window, never upscale.
+  * `fit`, `fit_width`, `fit_height`.
+  * `fill`: cover the window.
+  * `actual`: 100%.
+  Fit (`f`), 100% (`1`) and zoom keys override it for the current image; double-click toggles between 100% and the default.
 * **Gallery / Thumbnail Grid (`g` or `Tab`):** Virtualized GPU-accelerated grid view (using `gpui-kit` virtual list/grid primitives) with `fast_image_resize` thumbnails. Supports keyboard navigation (`hjkl`/arrows) and instant jump back to canvas view.
 * **Command / Jump Palette (`Ctrl+P`):** Fuzzy-find any filename inside the current folder or archive.
+
+### 3.3 Settings Page (`Ctrl+,`)
+
+A scrollable M3 card over a dimmed canvas. It is mouse-driven; `Escape`, `Ctrl+,` or a click outside it closes it. Every change applies at once and is written to `rapidimg.toml`, preserving the user's comments and unrelated keys.
+
+* **Viewing:** default display size, mouse wheel (zoom / next-previous), folder-end behavior (go to next folder / repeat this folder / stop), sort key (natural name, name, modified, created, size, random) and order (ascending / descending).
+* **Info overlay:** trigger (toggle with key / on mouse movement / while key is held).
+* **Appearance:** color scheme (Noctalia, KDE, GNOME, custom, built-ins) and mode (follow system / dark / light).
+* **Key bindings:** every action with its current keys. Click one and press the new key to rebind it (`Escape` cancels). Reset restores the defaults.
+
+### 3.4 Live Configuration
+
+`~/.config/rapidimg/rapidimg.toml` is watched. Saving it from any editor applies the new settings without a restart: keybindings, sorting, theme, default size, overlay and navigation. An invalid file is reported once (log and toast) and the current settings stay. `performance.*`, `general.start_fullscreen` and `general.borderless` take effect on the next start.
 
 ---
 
 ## 4. Controls & Keybindings
 
-All keybindings are overridable in `~/.config/rapidimg/config.toml`.
+All keybindings are overridable in `~/.config/rapidimg/rapidimg.toml` or on the settings page.
 
 | Action | Default Key(s) | Mouse / Gesture |
 | --- | --- | --- |
@@ -133,13 +168,14 @@ All keybindings are overridable in `~/.config/rapidimg/config.toml`.
 | First / Last Image | `Home` / `End`, `g g` / `G` | None |
 | Next / Previous Folder | `]` / `[`, `Shift+Right` / `Shift+Left` | None |
 | Zoom In / Out | `+` / `-`, `=` / `_` | `Ctrl + Scroll` (zoom to cursor) |
-| Fit to Window / 100% | `f` / `1` (or `0`) | Double-click toggle |
+| Fit to Window / 100% | `f` / `1` (or `0`) | Double-click toggles 100% ↔ default size |
 | Pan Image | `w`/`a`/`s`/`d` or `Ctrl+Arrows` | Left-click drag |
 | Rotate CW / CCW | `r` / `Shift+r` | None |
 | Flip Horizontal / Vertical | `x` / `y` | None |
 | Toggle RAW Preview / Full | `Shift+E` | None |
 | Toggle Gallery Grid | `g` or `Tab` | Middle-click |
-| Toggle Info / EXIF HUD | `i` | None |
+| Info Overlay (toggle, or hold, per `overlay.trigger`) | `i` | Mouse movement (`overlay.trigger = "mouse"`) |
+| Settings Page | `Ctrl+,` | None |
 | Toggle Bottom Pill | `b` | None |
 | Fullscreen | `F11` | None |
 | Move to Trash | `Delete` (with M3 undo toast) | None |
@@ -147,14 +183,21 @@ All keybindings are overridable in `~/.config/rapidimg/config.toml`.
 
 ---
 
-## 5. Configuration (`~/.config/rapidimg/config.toml`)
+## 5. Configuration (`~/.config/rapidimg/rapidimg.toml`)
 
 ```toml
 [general]
 start_fullscreen = false
-sort_by = "natural"           # natural | name | modified | size | random
+sort_by = "natural"           # natural | name | modified | created | size | random
 sort_descending = false
 include_archives = true       # treat archives as navigable entries
+
+[view]
+default_size = "shrink"       # shrink | fit | fit_width | fit_height | fill | actual
+
+[overlay]
+trigger = "toggle"            # toggle | mouse | hold
+hide_delay_ms = 2500          # mouse trigger: hide after this long without movement
 
 [navigation]
 folder_boundary = "next_folder"  # stop | wrap | next_folder
@@ -178,10 +221,14 @@ auto_decode_on_zoom = true    # trigger full RAW decode immediately if zoomed pa
 prefer_10bit = true           # decode 10-bit pipeline before tone/display mapping
 
 [theme]
-source = "noctalia"           # noctalia | custom
+source = "noctalia"           # noctalia | kde | gnome | custom | dracula | tokyo_night | github
+                              # | nord | gruvbox | catppuccin | solarized | one | rose_pine
 mode = "auto"                 # auto | dark | light
 noctalia_config_dir = ""      # empty = auto-detect XDG_CONFIG_HOME/noctalia
 canvas_background = "surface" # surface | pure_black | checkerboard
+
+[keys]                        # action = [keystrokes]; replaces that action's defaults
+# next = ["n", "right"]
 
 ```
 

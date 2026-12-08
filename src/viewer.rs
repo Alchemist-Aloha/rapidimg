@@ -1,14 +1,17 @@
 //! The single GPUI view: navigation state, the decode/prefetch scheduler, the texture cache,
-//! and rendering of the canvas, gallery grid and Material 3 overlays.
+//! and rendering of the canvas, gallery grid, settings page and Material 3 overlays.
 //!
 //! Threading: decodes run on the dedicated rayon pool and report back through an unbounded
 //! channel drained on the UI thread (`Msg`). Every job carries the source `epoch`, so results
 //! from a folder the user already left are dropped. See `docs/architecture.md`.
 
 use crate::cache::{ByteLru, Weigh};
-use crate::config::{Boundary, CanvasBg, Config, RawMode, ScrollAction};
+use crate::config::{
+    self, Boundary, CanvasBg, Config, DisplaySize, Edit, OverlayTrigger, RawMode, ScrollAction,
+    SortBy, ThemeMode,
+};
 use crate::decode::{self, ImageInfo, Stage, Want};
-use crate::keys::*;
+use crate::keys::{self, *};
 use crate::palette::{self, Palette};
 use crate::source::{self, DirSource, MediaEntry, MediaSource};
 use futures::StreamExt;
@@ -20,7 +23,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const THUMB: u32 = 256;
 const CELL: f32 = 180.;
@@ -77,6 +80,10 @@ enum Msg {
         epoch: u64,
     },
     Theme,
+    /// `rapidimg.toml` changed on disk (read on the watcher thread).
+    Config(Result<Config, String>),
+    /// A settings-page write finished.
+    Saved(Option<String>),
 }
 
 #[derive(Clone)]
@@ -88,9 +95,8 @@ enum At {
 
 #[derive(Clone, Copy, PartialEq)]
 enum ViewMode {
-    /// Shrink to fit, never upscale.
-    Auto,
-    Fit,
+    /// Recomputed from the window size on every frame.
+    Preset(DisplaySize),
     /// Device pixels per image pixel.
     Zoom(f32),
 }
@@ -111,6 +117,12 @@ struct Toast {
 struct PaletteState {
     query: String,
     sel: usize,
+}
+
+struct SettingsState {
+    /// Action whose next keystroke becomes its binding.
+    capture: Option<&'static str>,
+    scroll: ScrollHandle,
 }
 
 pub struct Viewer {
@@ -153,7 +165,19 @@ pub struct Viewer {
     gallery: bool,
     gallery_scroll: UniformListScrollHandle,
     gallery_cols: usize,
+    /// Info overlay pinned by the key (toggle and mouse triggers).
     show_info: bool,
+    /// Hold trigger: the key is down.
+    info_held: bool,
+    /// Mouse trigger: shown until this hide timer fires.
+    info_mouse: Option<Task<()>>,
+    settings: Option<SettingsState>,
+    /// Portal accent color, used by the GNOME scheme.
+    accent: Option<Hsla>,
+    /// The watcher covers `rapidimg.toml` (its directory existed when armed).
+    watching_config: bool,
+    /// Last parse error of `rapidimg.toml`; one save fires several events, report it once.
+    config_err: Option<String>,
     pill_pinned: bool,
     pill_hover: bool,
     drag: Option<(Point<Pixels>, Point<Pixels>)>,
@@ -165,6 +189,7 @@ pub struct Viewer {
     _dir_watcher: Option<notify::RecommendedWatcher>,
     _theme_watcher: Option<notify::RecommendedWatcher>,
     _appearance: Option<Subscription>,
+    _accent: Task<()>,
 }
 
 impl Viewer {
@@ -176,6 +201,7 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let default_size = cfg.view.default_size;
         let cfg = Arc::new(cfg);
         let pool = Arc::new(pool);
         let (tx, mut rx) = unbounded::<Msg>();
@@ -191,28 +217,46 @@ impl Viewer {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
-        // Theme: Noctalia palette + live reload + portal color-scheme.
-        let theme_watcher = {
-            let tx = tx.clone();
-            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                if res.is_ok_and(|e| !e.kind.is_access()) {
-                    let _ = tx.unbounded_send(Msg::Theme);
-                }
-            })
-            .inspect_err(|e| log::warn!("theme live reload disabled: {e}"))
-            .ok()
-            .map(|mut w| {
-                use notify::Watcher;
-                for p in palette::watch_paths(&cfg.theme) {
-                    // Missing dirs (no Noctalia, no Luciole) are normal; just skip them.
-                    if let Err(e) = w.watch(&p, notify::RecursiveMode::Recursive) {
-                        log::debug!("not watching {}: {e}", p.display());
+        let appearance = cx.observe_window_appearance(window, |v, _, cx| v.reload_theme(cx));
+        // The portal accent (GNOME scheme): read once, then follow changes.
+        let accent = cx.spawn(async move |this, cx| {
+            use ashpd::desktop::settings::Settings;
+            let settings = match Settings::new().await {
+                Ok(s) => s,
+                Err(e) => return log::debug!("no settings portal: {e}"),
+            };
+            let set = |c: ashpd::desktop::Color, cx: &mut AsyncApp| {
+                let rgb = [c.red(), c.green(), c.blue()];
+                // Out-of-range components mean "no accent set".
+                let accent = rgb.iter().all(|v| (0.0..=1.0).contains(v)).then(|| {
+                    Hsla::from(Rgba {
+                        r: rgb[0] as f32,
+                        g: rgb[1] as f32,
+                        b: rgb[2] as f32,
+                        a: 1.,
+                    })
+                });
+                this.update(cx, |v, cx| {
+                    if v.accent != accent {
+                        v.accent = accent;
+                        v.reload_theme(cx);
+                    }
+                })
+                .is_ok()
+            };
+            match settings.accent_color().await {
+                Ok(c) if !set(c, cx) => return,
+                Ok(_) => {}
+                Err(e) => log::debug!("no portal accent color: {e}"),
+            }
+            if let Ok(mut changes) = settings.receive_accent_color_changed().await {
+                while let Some(c) = changes.next().await {
+                    if !set(c, cx) {
+                        break;
                     }
                 }
-                w
-            })
-        };
-        let appearance = cx.observe_window_appearance(window, |v, _, cx| v.reload_theme(cx));
+            }
+        });
 
         let mut this = Self {
             cache: ByteLru::new(cfg.performance.cache_limit_mb * 1024 * 1024),
@@ -236,7 +280,7 @@ impl Viewer {
             raw_timer: None,
             raw_prefer_preview: false,
             shown: None,
-            mode: ViewMode::Auto,
+            mode: ViewMode::Preset(default_size),
             pan: Point::default(),
             rot: 0,
             flip_h: false,
@@ -249,6 +293,12 @@ impl Viewer {
             gallery_scroll: UniformListScrollHandle::new(),
             gallery_cols: 6,
             show_info: false,
+            info_held: false,
+            info_mouse: None,
+            settings: None,
+            accent: None,
+            watching_config: false,
+            config_err: None,
             pill_pinned: false,
             pill_hover: false,
             drag: None,
@@ -257,9 +307,11 @@ impl Viewer {
             toast: None,
             edge: None,
             _dir_watcher: None,
-            _theme_watcher: theme_watcher,
+            _theme_watcher: None,
             _appearance: Some(appearance),
+            _accent: accent,
         };
+        this.arm_watcher();
         this.reload_theme(cx);
         this.open(path, None, cx);
         this
@@ -308,7 +360,8 @@ impl Viewer {
             self.entries = vec![MediaEntry {
                 name: name.clone(),
                 size: md.as_ref().map_or(0, |m| m.len()),
-                modified: md.and_then(|m| m.modified().ok()),
+                modified: md.as_ref().and_then(|m| m.modified().ok()),
+                created: md.and_then(|m| m.created().ok()),
             }];
             self.set_index(0, cx);
             at = At::Name(name);
@@ -399,6 +452,111 @@ impl Viewer {
                     .ok()
                     .map(|_| w)
             });
+    }
+
+    /// (Re)build the watcher for `rapidimg.toml` and the active color scheme's files.
+    fn arm_watcher(&mut self) {
+        let tx = self.tx.clone();
+        let cfg_root = dirs::config_dir().unwrap_or_default();
+        let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(e) = res else { return };
+            if e.kind.is_access() {
+                return;
+            }
+            let named = |n: &str| {
+                e.paths
+                    .iter()
+                    .any(|p| p.file_name().is_some_and(|f| f == n))
+            };
+            if named(config::FILE_NAME) {
+                // Read here, on the watcher thread, so the UI thread does no file I/O.
+                let cfg = Config::read().map_err(|e| format!("{e:#}"));
+                let _ = tx.unbounded_send(Msg::Config(cfg));
+            } else if named("kdeglobals")
+                || e.paths
+                    .iter()
+                    .any(|p| p.parent() != Some(cfg_root.as_path()))
+            {
+                // Other files directly in ~/.config only matter for the KDE scheme.
+                let _ = tx.unbounded_send(Msg::Theme);
+            }
+        });
+        self._theme_watcher = watcher
+            .inspect_err(|e| log::warn!("config and theme live reload disabled: {e}"))
+            .ok()
+            .map(|mut w| {
+                use notify::Watcher;
+                self.watching_config = false;
+                for (p, recursive) in palette::watch_paths(&self.cfg.theme) {
+                    let mode = if recursive {
+                        notify::RecursiveMode::Recursive
+                    } else {
+                        notify::RecursiveMode::NonRecursive
+                    };
+                    // Missing dirs (no Noctalia, no Luciole, no config yet) are normal.
+                    match w.watch(&p, mode) {
+                        Ok(()) => self.watching_config |= p == config::config_dir(),
+                        Err(e) => log::debug!("not watching {}: {e}", p.display()),
+                    }
+                }
+                w
+            });
+    }
+
+    /// Switch to a new configuration (file reload or settings page). Only what changed is redone.
+    fn apply_config(&mut self, new: Config, cx: &mut Context<Self>) {
+        if *self.cfg == new {
+            return;
+        }
+        let old = std::mem::replace(&mut self.cfg, Arc::new(new));
+        let c = self.cfg.clone();
+        if old.keys != c.keys {
+            keys::bind(&c, cx);
+        }
+        if (
+            old.general.sort_by,
+            old.general.sort_descending,
+            old.general.include_archives,
+        ) != (
+            c.general.sort_by,
+            c.general.sort_descending,
+            c.general.include_archives,
+        ) {
+            self.rescan();
+        }
+        if old.theme != c.theme {
+            self.arm_watcher();
+            self.reload_theme(cx);
+        }
+        if old.view != c.view {
+            self.mode = ViewMode::Preset(c.view.default_size);
+            self.pan = Point::default();
+        }
+        if old.overlay.trigger != c.overlay.trigger {
+            self.info_held = false;
+            self.info_mouse = None;
+        }
+        if old.performance != c.performance
+            || (old.general.start_fullscreen, old.general.borderless)
+                != (c.general.start_fullscreen, c.general.borderless)
+        {
+            log::info!("performance and window settings take effect after a restart");
+        }
+        log::info!("configuration applied");
+        cx.notify();
+    }
+
+    /// Settings page: apply `update` now and write `edits` to `rapidimg.toml` on the pool.
+    fn save(&mut self, edits: Vec<Edit>, update: impl FnOnce(&mut Config), cx: &mut Context<Self>) {
+        // The config is shared with pool jobs through the Arc; a change needs a new value.
+        let mut new = (*self.cfg).clone();
+        update(&mut new);
+        self.apply_config(new, cx);
+        let tx = self.tx.clone();
+        self.pool.spawn(move || {
+            let err = config::write(&edits).err().map(|e| format!("{e:#}"));
+            let _ = tx.unbounded_send(Msg::Saved(err));
+        });
     }
 
     // ------------------------------------------------------------ loading
@@ -499,6 +657,29 @@ impl Viewer {
             }
             Msg::Rescan { epoch } if epoch == self.epoch => self.rescan(),
             Msg::Theme => self.reload_theme(cx),
+            Msg::Config(Ok(c)) => {
+                self.config_err = None;
+                self.apply_config(c, cx)
+            }
+            Msg::Config(Err(e)) if self.config_err.as_ref() != Some(&e) => {
+                log::error!("keeping current settings: {e}");
+                self.toast(
+                    format!("{} is invalid; settings unchanged", config::FILE_NAME),
+                    None,
+                    cx,
+                );
+                self.config_err = Some(e);
+            }
+            Msg::Saved(None) => {
+                // First save created the directory: start watching it for outside edits.
+                if !self.watching_config {
+                    self.arm_watcher();
+                }
+            }
+            Msg::Saved(Some(e)) => {
+                log::error!("saving settings failed: {e}");
+                self.toast("Couldn't save settings".into(), None, cx);
+            }
             _ => {}
         }
         cx.notify();
@@ -693,7 +874,7 @@ impl Viewer {
                     ViewMode::Zoom(z * old_w as f32 / tex.img.size(0).width.0.max(1) as f32);
             }
         } else {
-            self.mode = ViewMode::Auto;
+            self.mode = ViewMode::Preset(self.cfg.view.default_size);
             self.pan = Point::default();
             (self.rot, self.flip_h, self.flip_v) = (0, false, false);
             self.transform_task = None;
@@ -927,11 +1108,15 @@ impl Viewer {
         let sz = s.view.size(0);
         let vp = window.viewport_size();
         let sf = window.scale_factor();
-        let fit = (f32::from(vp.width) * sf / sz.width.0.max(1) as f32)
-            .min(f32::from(vp.height) * sf / sz.height.0.max(1) as f32);
+        let fw = f32::from(vp.width) * sf / sz.width.0.max(1) as f32;
+        let fh = f32::from(vp.height) * sf / sz.height.0.max(1) as f32;
         match self.mode {
-            ViewMode::Auto => fit.min(1.),
-            ViewMode::Fit => fit,
+            ViewMode::Preset(DisplaySize::Shrink) => fw.min(fh).min(1.),
+            ViewMode::Preset(DisplaySize::Fit) => fw.min(fh),
+            ViewMode::Preset(DisplaySize::FitWidth) => fw,
+            ViewMode::Preset(DisplaySize::FitHeight) => fh,
+            ViewMode::Preset(DisplaySize::Fill) => fw.max(fh),
+            ViewMode::Preset(DisplaySize::Actual) => 1.,
             ViewMode::Zoom(z) => z,
         }
     }
@@ -1006,7 +1191,7 @@ impl Viewer {
         self.zoom_at(0.8, None, w, cx);
     }
     fn on_fit(&mut self, _: &Fit, _: &mut Window, cx: &mut Context<Self>) {
-        self.mode = ViewMode::Fit;
+        self.mode = ViewMode::Preset(DisplaySize::Fit);
         self.pan = Point::default();
         cx.notify();
     }
@@ -1084,7 +1269,41 @@ impl Viewer {
         self.set_index(self.index, cx);
     }
     fn on_toggle_info(&mut self, _: &ToggleInfo, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_info = !self.show_info;
+        match self.cfg.overlay.trigger {
+            // Key repeat re-fires this while held; the key-up listener clears it.
+            OverlayTrigger::Hold => self.info_held = true,
+            OverlayTrigger::Toggle | OverlayTrigger::Mouse => self.show_info = !self.show_info,
+        }
+        cx.notify();
+    }
+    fn info_visible(&self) -> bool {
+        match self.cfg.overlay.trigger {
+            OverlayTrigger::Toggle => self.show_info,
+            OverlayTrigger::Mouse => self.show_info || self.info_mouse.is_some(),
+            OverlayTrigger::Hold => self.info_held,
+        }
+    }
+    /// Mouse trigger: show the overlay and restart its hide timer.
+    fn poke_info(&mut self, cx: &mut Context<Self>) {
+        let delay = Duration::from_millis(self.cfg.overlay.hide_delay_ms);
+        let was = self.info_mouse.is_some();
+        self.info_mouse = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |v, cx| {
+                v.info_mouse = None;
+                cx.notify();
+            });
+        }));
+        if !was {
+            cx.notify();
+        }
+    }
+    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
+        self.settings = Some(SettingsState {
+            capture: None,
+            scroll: ScrollHandle::new(),
+        });
         cx.notify();
     }
     fn on_toggle_pill(&mut self, _: &TogglePill, _: &mut Window, cx: &mut Context<Self>) {
@@ -1157,7 +1376,7 @@ impl Viewer {
         cx.quit();
     }
     fn on_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.take().is_some() {
+        if self.settings.take().is_some() || self.palette.take().is_some() {
             cx.notify();
         } else if self.gallery {
             self.set_gallery(false, cx);
@@ -1235,8 +1454,7 @@ impl Viewer {
             cx.window_appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let dark = palette::resolve_dark(&self.cfg.theme, system_dark);
-        let p = palette::load(&self.cfg.theme, dark);
+        let (p, dark) = palette::resolve(&self.cfg.theme, system_dark, self.accent);
         // Appearance and file-watch events repeat; only repaint and log on a real change.
         if cx.try_global::<Palette>() == Some(&p) {
             return;
@@ -1342,6 +1560,115 @@ fn human_size(b: u64) -> String {
         b if b >= 1 << 10 => format!("{:.0} KB", b as f64 / 1024.),
         b => format!("{b} B"),
     }
+}
+
+/// Sort choices with their display names (settings page and info overlay).
+const SORTS: &[(SortBy, &str)] = &[
+    (SortBy::Natural, "Name (natural)"),
+    (SortBy::Name, "Name"),
+    (SortBy::Modified, "Modified"),
+    (SortBy::Created, "Created"),
+    (SortBy::Size, "Size"),
+    (SortBy::Random, "Random"),
+];
+
+const SIZES: &[(DisplaySize, &str)] = &[
+    (DisplaySize::Shrink, "Fit (no upscale)"),
+    (DisplaySize::Fit, "Fit"),
+    (DisplaySize::FitWidth, "Fit width"),
+    (DisplaySize::FitHeight, "Fit height"),
+    (DisplaySize::Fill, "Fill"),
+    (DisplaySize::Actual, "100%"),
+];
+
+/// `toggle_info` -> `Toggle info`
+fn action_label(name: &str) -> String {
+    let s = name.replace('_', " ");
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// Whether a released key is the last key of one of these bindings (`ctrl-i`, `g g`, `i`).
+fn is_bound(bindings: &[&str], key: &str) -> bool {
+    bindings.iter().any(|b| {
+        let last = b.split_whitespace().last().unwrap_or("");
+        // `shift--` ends in the `-` key itself.
+        let k = match last.rsplit_once('-') {
+            Some((_, "")) => "-",
+            Some((_, k)) => k,
+            None => last,
+        };
+        k == key
+    })
+}
+
+/// `2026-12-08 20:27 UTC`, without a date-time dependency.
+fn utc_minutes(t: SystemTime) -> String {
+    let secs = t
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y}-{m:02}-{d:02} {:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
+fn chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+    p: &Palette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py_1()
+        .rounded_full()
+        .border_1()
+        .cursor_pointer()
+        .when(on, |d| {
+            d.bg(p.primary)
+                .border_color(p.primary)
+                .text_color(p.on_primary)
+        })
+        .when(!on, |d| {
+            d.border_color(p.outline_variant).hover(|s| s.bg(p.hover))
+        })
+        .child(label.into())
+}
+
+fn settings_heading(t: &str, p: &Palette) -> Div {
+    div()
+        .pt_2()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.primary)
+        .child(t.to_string())
+}
+
+fn settings_row(title: &str, p: &Palette) -> Div {
+    h_flex().gap_4().items_start().child(
+        div()
+            .w(px(130.))
+            .flex_none()
+            .pt_1()
+            .text_color(p.on_surface_variant)
+            .child(title.to_string()),
+    )
 }
 
 impl Viewer {
@@ -1515,23 +1842,199 @@ impl Viewer {
         Some(pill)
     }
 
+    /// The info overlay: file name, position in the folder, folder totals, then image and EXIF
+    /// details for the image on screen (the gallery shows only the file and folder parts).
     fn render_info(&self, p: &Palette) -> Option<Div> {
-        if !self.show_info || self.gallery {
-            return None;
-        }
-        let s = self.shown.as_ref()?;
-        let i = &s.base.info;
+        let e = self.entries.get(self.index)?;
         let row = |k: &str, v: String| {
             h_flex()
                 .gap_4()
                 .justify_between()
                 .child(div().text_color(p.on_surface_variant).child(k.to_string()))
-                .child(div().child(v))
+                .child(div().text_right().child(v))
         };
+        let section = |t: &str| {
+            div()
+                .pt_2()
+                .text_xs()
+                .text_color(p.primary)
+                .child(t.to_string())
+        };
+        let n = self.entries.len();
+        let total: u64 = self.entries.iter().map(|e| e.size).sum();
+        let order = SORTS
+            .iter()
+            .find(|s| s.0 == self.cfg.general.sort_by)
+            .map_or("", |s| s.1);
         let mut card = v_flex()
             .gap_1()
             .p_4()
-            .min_w(px(260.))
+            .w(px(340.))
+            .max_h_full()
+            .rounded_xl()
+            .bg(p.surface_container.opacity(0.94))
+            .border_1()
+            .border_color(p.outline_variant)
+            .shadow_lg()
+            .text_sm()
+            .text_color(p.on_surface)
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(e.name.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.on_surface_variant)
+                    .child(self.source.source_label()),
+            )
+            .child(section("Folder"))
+            .child(row(
+                "Position",
+                format!(
+                    "{} of {n} ({}%)",
+                    self.index + 1,
+                    (self.index + 1) * 100 / n.max(1)
+                ),
+            ))
+            .child(row("Images", n.to_string()))
+            .child(row("Total size", human_size(total)))
+            .child(row(
+                "Sorted by",
+                format!(
+                    "{order} {}",
+                    if self.cfg.general.sort_descending {
+                        "↓"
+                    } else {
+                        "↑"
+                    }
+                ),
+            ));
+        if let Some(t) = e.modified {
+            card = card.child(row("Modified", utc_minutes(t)));
+        }
+        let shown = self
+            .shown
+            .as_ref()
+            .filter(|s| !self.gallery && s.key.0 == self.key(self.index));
+        if let Some(s) = shown {
+            let i = &s.base.info;
+            card = card
+                .child(section("Image"))
+                .child(row("Resolution", format!("{} × {}", i.width, i.height)))
+                .child(row("Format", i.format.to_string()))
+                .child(row("File size", human_size(i.file_size)))
+                .child(row("Color space", i.color_space.clone()));
+            if !i.exif.is_empty() {
+                card = card.child(section("EXIF"));
+            }
+            for (k, v) in &i.exif {
+                card = card.child(row(k, v.clone()));
+            }
+        }
+        Some(card)
+    }
+
+    /// Change one key binding (`None` resets it to the default) and persist it.
+    fn rebind(&mut self, name: &'static str, keys: Option<Vec<String>>, cx: &mut Context<Self>) {
+        let edit = (
+            vec!["keys".to_string(), name.to_string()],
+            keys.as_ref().and_then(config::item),
+        );
+        self.save(
+            vec![edit],
+            |c| match keys {
+                Some(k) => {
+                    c.keys.insert(name.to_string(), k);
+                }
+                None => {
+                    c.keys.remove(name);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// A row of mutually exclusive chips that writes `section.key` when one is clicked.
+    fn choice_row<T: Copy + PartialEq + serde::Serialize + 'static>(
+        title: &'static str,
+        path: [&'static str; 2],
+        cur: T,
+        opts: &[(T, &'static str)],
+        set: fn(&mut Config, T),
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let chips = opts.iter().enumerate().map(|(n, &(val, label))| {
+            chip(
+                (SharedString::from(format!("{}.{}", path[0], path[1])), n),
+                label,
+                val == cur,
+                p,
+            )
+            .on_click(cx.listener(move |v, _, _, cx| {
+                let edit = (
+                    vec![path[0].to_string(), path[1].to_string()],
+                    config::item(&val),
+                );
+                v.save(vec![edit], |c| set(c, val), cx);
+            }))
+        });
+        settings_row(title, p).child(h_flex().flex_wrap().gap_1().children(chips))
+    }
+
+    fn render_settings(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let st = self.settings.as_ref()?;
+        let c = &self.cfg;
+        let schemes: Vec<(&'static str, &'static str)> = palette::SCHEMES.to_vec();
+        let mut keys_list = v_flex().gap_1();
+        for (n, (name, _)) in keys::default_keys().into_iter().enumerate() {
+            let capturing = st.capture == Some(name);
+            let bound = keys::keys_for(c, name).join("  ");
+            let label = if capturing {
+                "Press a key… (Esc cancels)".to_string()
+            } else if bound.is_empty() {
+                "Unbound".to_string()
+            } else {
+                bound
+            };
+            let mut r =
+                h_flex()
+                    .gap_2()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_color(p.on_surface_variant)
+                            .child(action_label(name)),
+                    )
+                    .child(h_flex().gap_1().child(
+                        chip(("bind", n), label, capturing, p).on_click(cx.listener(
+                            move |v, _, _, cx| {
+                                if let Some(s) = &mut v.settings {
+                                    s.capture = Some(name);
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    ));
+            if c.keys.contains_key(name) {
+                r = r.child(
+                    chip(("reset", n), "Reset", false, p)
+                        .on_click(cx.listener(move |v, _, _, cx| v.rebind(name, None, cx))),
+                );
+            }
+            keys_list = keys_list.child(r);
+        }
+        let card = v_flex()
+            .id("settings")
+            .track_scroll(&st.scroll)
+            .overflow_y_scroll()
+            .w(px(720.))
+            .max_w_full()
+            .max_h_full()
+            .gap_3()
+            .p_5()
             .rounded_xl()
             .bg(p.surface_container)
             .border_1()
@@ -1539,13 +2042,124 @@ impl Viewer {
             .shadow_lg()
             .text_sm()
             .text_color(p.on_surface)
-            .child(row("Resolution", format!("{} × {}", i.width, i.height)))
-            .child(row("Format", i.format.to_string()))
-            .child(row("File size", human_size(i.file_size)))
-            .child(row("Color space", i.color_space.clone()));
-        for (k, v) in &i.exif {
-            card = card.child(row(k, v.clone()));
-        }
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Settings"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.on_surface_variant)
+                            .child(format!("Saved to {}", config::config_path().display())),
+                    ),
+            )
+            .child(settings_heading("Viewing", p))
+            .child(Self::choice_row(
+                "Default size",
+                ["view", "default_size"],
+                c.view.default_size,
+                SIZES,
+                |c, v| c.view.default_size = v,
+                p,
+                cx,
+            ))
+            .child(Self::choice_row(
+                "Mouse wheel",
+                ["navigation", "scroll_action"],
+                c.navigation.scroll_action,
+                &[
+                    (ScrollAction::Zoom, "Zoom"),
+                    (ScrollAction::Navigate, "Next / previous"),
+                ],
+                |c, v| c.navigation.scroll_action = v,
+                p,
+                cx,
+            ))
+            .child(Self::choice_row(
+                "At folder end",
+                ["navigation", "folder_boundary"],
+                c.navigation.folder_boundary,
+                &[
+                    (Boundary::NextFolder, "Go to next folder"),
+                    (Boundary::Wrap, "Repeat this folder"),
+                    (Boundary::Stop, "Stop"),
+                ],
+                |c, v| c.navigation.folder_boundary = v,
+                p,
+                cx,
+            ))
+            .child(Self::choice_row(
+                "Sort by",
+                ["general", "sort_by"],
+                c.general.sort_by,
+                SORTS,
+                |c, v| c.general.sort_by = v,
+                p,
+                cx,
+            ))
+            .child(Self::choice_row(
+                "Order",
+                ["general", "sort_descending"],
+                c.general.sort_descending,
+                &[(false, "Ascending"), (true, "Descending")],
+                |c, v| c.general.sort_descending = v,
+                p,
+                cx,
+            ))
+            .child(settings_heading("Info overlay", p))
+            .child(Self::choice_row(
+                "Show",
+                ["overlay", "trigger"],
+                c.overlay.trigger,
+                &[
+                    (OverlayTrigger::Toggle, "Toggle with key"),
+                    (OverlayTrigger::Mouse, "On mouse movement"),
+                    (OverlayTrigger::Hold, "While key is held"),
+                ],
+                |c, v| c.overlay.trigger = v,
+                p,
+                cx,
+            ))
+            .child(settings_heading("Appearance", p))
+            .child(Self::choice_row(
+                "Color scheme",
+                ["theme", "source"],
+                palette::SCHEMES
+                    .iter()
+                    .find(|s| s.0 == c.theme.source)
+                    .map_or("noctalia", |s| s.0),
+                &schemes,
+                |c, v| c.theme.source = v.to_string(),
+                p,
+                cx,
+            ))
+            .child(Self::choice_row(
+                "Mode",
+                ["theme", "mode"],
+                c.theme.mode,
+                &[
+                    (ThemeMode::Auto, "Follow system"),
+                    (ThemeMode::Dark, "Dark"),
+                    (ThemeMode::Light, "Light"),
+                ],
+                |c, v| c.theme.mode = v,
+                p,
+                cx,
+            ))
+            .child(settings_heading("Key bindings", p))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.on_surface_variant)
+                    .child("Click a binding, then press the new key. Reset restores the defaults."),
+            )
+            .child(keys_list);
         Some(card)
     }
 
@@ -1628,10 +2242,13 @@ impl Render for Viewer {
 
         div()
             .id("rapidimg")
-            .key_context(if self.palette.is_some() {
-                PALETTE_CONTEXT
-            } else {
-                CONTEXT
+            .key_context(match &self.settings {
+                Some(SettingsState {
+                    capture: Some(_), ..
+                }) => CAPTURE_CONTEXT,
+                Some(_) => SETTINGS_CONTEXT,
+                None if self.palette.is_some() => PALETTE_CONTEXT,
+                None => CONTEXT,
             })
             .track_focus(&self.focus)
             .size_full()
@@ -1670,7 +2287,17 @@ impl Render for Viewer {
             .on_action(cx.listener(Self::on_move_down))
             .on_action(cx.listener(Self::on_confirm))
             .on_action(cx.listener(Self::on_palette_backspace))
+            .on_action(cx.listener(Self::on_open_settings))
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| {
+                if let Some(name) = v.settings.as_mut().and_then(|s| s.capture.take()) {
+                    cx.stop_propagation();
+                    if e.keystroke.key != "escape" {
+                        let ks = e.keystroke.unparse(OperatingSystem::Linux);
+                        v.rebind(name, Some(vec![ks]), cx);
+                    }
+                    cx.notify();
+                    return;
+                }
                 let Some(p) = &mut v.palette else { return };
                 let ks = &e.keystroke;
                 if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
@@ -1687,15 +2314,22 @@ impl Render for Viewer {
                     cx.notify();
                 }
             }))
+            .on_key_up(cx.listener(|v, e: &KeyUpEvent, _, cx| {
+                if v.info_held && is_bound(&keys::keys_for(&v.cfg, "toggle_info"), &e.keystroke.key)
+                {
+                    v.info_held = false;
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|v, e: &MouseDownEvent, _, cx| {
-                    if v.gallery || v.palette.is_some() {
+                    if v.gallery || v.palette.is_some() || v.settings.is_some() {
                         return;
                     }
                     if e.click_count == 2 {
                         v.mode = if matches!(v.mode, ViewMode::Zoom(z) if (z - 1.).abs() < 1e-3) {
-                            ViewMode::Auto
+                            ViewMode::Preset(v.cfg.view.default_size)
                         } else {
                             ViewMode::Zoom(1.)
                         };
@@ -1719,6 +2353,9 @@ impl Render for Viewer {
                 }),
             )
             .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, window, cx| {
+                if v.cfg.overlay.trigger == OverlayTrigger::Mouse && v.settings.is_none() {
+                    v.poke_info(cx);
+                }
                 let near = e.position.y > window.viewport_size().height - px(96.);
                 if near != v.pill_hover {
                     v.pill_hover = near;
@@ -1730,7 +2367,7 @@ impl Render for Viewer {
                 }
             }))
             .on_scroll(cx.listener(|v, e: &ScrollEvent, window, cx| {
-                if v.gallery || v.palette.is_some() {
+                if v.gallery || v.palette.is_some() || v.settings.is_some() {
                     return;
                 }
                 let dy = f32::from(e.delta.pixel_delta(px(20.)).y);
@@ -1757,9 +2394,10 @@ impl Render for Viewer {
                         .child(pill(&p).child(m)),
                 )
             })
-            .when_some(self.render_info(&p), |d, card| {
-                d.child(div().absolute().top_4().left_4().child(card))
-            })
+            .when_some(
+                self.info_visible().then(|| self.render_info(&p)).flatten(),
+                |d, card| d.child(div().absolute().top_4().left_4().child(card)),
+            )
             .when_some(self.render_pill(&p, window), |d, pill| {
                 d.child(
                     h_flex()
@@ -1817,6 +2455,25 @@ impl Render for Viewer {
                     )
                 },
             )
+            .when_some(self.render_settings(&p, cx), |d, page| {
+                d.child(
+                    div()
+                        .id("settings-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(p.shadow.opacity(0.45))
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .p_6()
+                        // Clicks on the dimmed area close the page; the card stops propagation.
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.settings = None;
+                            cx.notify();
+                        }))
+                        .child(page),
+                )
+            })
             .when_some(self.render_palette(&p), |d, pal| {
                 d.child(
                     div()
@@ -1834,13 +2491,26 @@ impl Render for Viewer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Viewer, fuzzy_score};
+    use super::{Viewer, action_label, fuzzy_score, is_bound, utc_minutes};
+    use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
     fn fuzzy() {
         assert!(fuzzy_score("ch2", "ch02/001.jpg").is_some());
         assert!(fuzzy_score("zz", "ch02/001.jpg").is_none());
         assert!(fuzzy_score("001", "ch02/001.jpg") > fuzzy_score("001", "0a0b1.jpg"));
+    }
+
+    #[test]
+    fn overlay_helpers() {
+        assert!(is_bound(&["i"], "i"));
+        assert!(is_bound(&["ctrl-i", "shift--"], "-"));
+        assert!(!is_bound(&["g g"], "i"));
+        assert_eq!(
+            utc_minutes(UNIX_EPOCH + Duration::from_secs(1_796_761_622)),
+            "2026-12-08 20:27 UTC"
+        );
+        assert_eq!(action_label("toggle_info"), "Toggle info");
     }
 
     #[test]
