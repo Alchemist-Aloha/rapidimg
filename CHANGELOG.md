@@ -14,6 +14,9 @@ All notable changes to this project are documented here. Format:
   WebP, JXL and HEIC are each about 190 ms sooner.
 - JPEG XL decodes about 2.5× faster (24 MP: 423 → 170 ms) by converting jxl-oxide's float
   planes to RGBA in parallel instead of through its single-threaded sample stream.
+- Gallery thumbnails are faster. The 24 MP → 256 px resize now super-samples instead of running
+  a full Lanczos3 pass (≈40 → 2 ms), so a 24 MP JPEG thumbnail takes 71 ms instead of 125 ms.
+  `resize` no longer copies its source.
 - AVIF decodes about 25% faster (24 MP: 190 → 146 ms); gray/RGB → RGBA expansion for WebP,
   PNG and others is parallel.
 

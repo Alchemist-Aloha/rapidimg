@@ -51,6 +51,16 @@ never log file contents, EXIF GPS coordinates or other personal data at `info` o
 - GPUI glob imports include GPUI's `test` macro: in test modules import items by name
   (`use super::{Viewer, fuzzy_score};`), not `use super::*`, in files that `use gpui_kit::*`.
 
+## Performance
+
+- **Decode and thumbnail timings:**
+  `cargo test --release timings -- --ignored --nocapture` decodes and thumbnails the 24 MP
+  fixtures and prints release-mode times.
+- **Startup phases:** with `RUST_LOG=rapidimg=debug`, rapidimg prints `startup: … at N ms` from
+  process start: app running, window created, first frame, image on screen.
+- **Launch versus other viewers:** see [benchmarks.md](benchmarks.md) (local `bench/` scripts,
+  headless umbriel).
+
 ## GUI testing
 
 The window title can be prefixed for compositor rules or test harnesses:

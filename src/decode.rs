@@ -178,7 +178,7 @@ pub fn decode(
         decode_plain(bytes, fmt, cfg.heif.prefer_10bit)?
     };
     d.info.file_size = bytes.len() as u64;
-    limit_size(&mut d, MAX_TEXTURE);
+    limit_size(&mut d, MAX_TEXTURE, false);
     d.frames_mut().for_each(|f| rgba_to_bgra(f));
     Ok(d)
 }
@@ -192,7 +192,7 @@ pub fn thumbnail(bytes: &[u8], name: &str, max_side: u32) -> Result<Decoded> {
         decode_plain(bytes, fmt, false)?
     };
     d.more.clear(); // grid cells show the first frame
-    limit_size(&mut d, max_side);
+    limit_size(&mut d, max_side, true);
     rgba_to_bgra(&mut d.bgra);
     Ok(d)
 }
@@ -744,7 +744,10 @@ fn rgba_to_bgra(px: &mut [u8]) {
     });
 }
 
-fn limit_size(d: &mut Decoded, max: u32) {
+/// Downscale so neither side exceeds `max`. `thumb` trades a little quality for speed:
+/// super-sampling picks nearest pixels down to 3× the target before filtering, ~10× faster
+/// than a full Lanczos3 pass over 24 MP.
+fn limit_size(d: &mut Decoded, max: u32, thumb: bool) {
     if d.width <= max && d.height <= max {
         return;
     }
@@ -755,7 +758,7 @@ fn limit_size(d: &mut Decoded, max: u32) {
     );
     let (ow, oh) = (d.width, d.height);
     for f in d.frames_mut() {
-        if let Ok(px) = resize(f, ow, oh, w, h) {
+        if let Ok(px) = resize(f, ow, oh, w, h, thumb) {
             *f = px;
         } else {
             return;
@@ -764,17 +767,20 @@ fn limit_size(d: &mut Decoded, max: u32) {
     (d.width, d.height) = (w, h);
 }
 
-pub fn resize(px: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Result<Vec<u8>> {
+/// Lanczos3 resize of 4-byte pixels (`fast`: super-sampled, see `limit_size`).
+pub fn resize(px: &[u8], w: u32, h: u32, nw: u32, nh: u32, fast: bool) -> Result<Vec<u8>> {
     use fast_image_resize::{
-        FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image,
+        FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+        images::{Image, ImageRef},
     };
-    let src = Image::from_vec_u8(w, h, px.to_vec(), PixelType::U8x4)?;
+    let src = ImageRef::new(w, h, px, PixelType::U8x4)?;
     let mut dst = Image::new(nw, nh, PixelType::U8x4);
-    Resizer::new().resize(
-        &src,
-        &mut dst,
-        &ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3)),
-    )?;
+    let alg = if fast {
+        ResizeAlg::SuperSampling(FilterType::Lanczos3, 3)
+    } else {
+        ResizeAlg::Convolution(FilterType::Lanczos3)
+    };
+    Resizer::new().resize(&src, &mut dst, &ResizeOptions::new().resize_alg(alg))?;
     Ok(dst.into_vec())
 }
 
@@ -947,6 +953,40 @@ mod tests {
             assert_eq!(&d.more[0].0[..4], &[255, 0, 0, 255], "{name}");
             // Thumbnails keep only the first frame.
             assert!(thumbnail(&bytes, name, 64).unwrap().more.is_empty());
+        }
+    }
+}
+
+/// Release-mode timings on the 24 MP fixtures, for performance work (not run by default):
+/// `cargo test --release timings -- --ignored --nocapture`
+#[cfg(test)]
+mod timings {
+    #[test]
+    #[ignore]
+    fn timings() {
+        let cfg = crate::config::Config::default();
+        for f in ["jpg", "webp", "avif", "jxl", "heic"] {
+            let b = std::fs::read(format!("tests/fixtures/synthetic-plasma-24mp.{f}")).unwrap();
+            let name = format!("x.{f}");
+            let t = std::time::Instant::now();
+            let full = super::decode(&b, &name, super::Want::Fast, &cfg, None).unwrap();
+            let t_full = t.elapsed();
+            let t = std::time::Instant::now();
+            super::thumbnail(&b, &name, 256).unwrap();
+            eprintln!(
+                "{f:5} decode {t_full:>12.2?}  thumbnail {:>12.2?}",
+                t.elapsed()
+            );
+            if f == "jpg" {
+                for fast in [false, true] {
+                    let t = std::time::Instant::now();
+                    super::resize(&full.bgra, full.width, full.height, 256, 171, fast).unwrap();
+                    eprintln!(
+                        "      resize 24 MP -> 256 (fast: {fast}) {:.2?}",
+                        t.elapsed()
+                    );
+                }
+            }
         }
     }
 }
