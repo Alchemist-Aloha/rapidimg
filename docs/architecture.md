@@ -27,6 +27,7 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
    including GPUI's surface-dependent GPU setup, follows the decode.
 4. For a single image the folder scan and prefetch do not gate the window. For a gallery
    launch, neither the listing nor any thumbnail decode gates the window.
+   The directory listing used to decide archive fallback is also the gallery's listing.
 
 `RUST_LOG=rapidimg=debug` prints `startup: … at N ms` lines for each phase, measured from process start.
 

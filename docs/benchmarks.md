@@ -131,6 +131,10 @@ workspace did not produce a subsequent render. After, the first submitted buffer
 contains the image. The trade-off is that GPUI's roughly 180–200 ms of window and GPU
 setup no longer overlaps the decode. A tiny file still maps at roughly the same time.
 
+On the same display, opening a folder with 12,001 PNG entries took **17.8 → 9.6 ms**
+from window creation to the sorted listing reaching the gallery (nine interleaved
+runs). Window mapping was unchanged at 218 → 219 ms; the scan runs asynchronously.
+
 ## Re-running
 
 The scripts live in `bench/`. That directory is git-ignored, so they exist only in local checkouts.

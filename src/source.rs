@@ -443,22 +443,37 @@ impl SevenZ {
 
 // ---------------------------------------------------------------- locations
 
+/// A resolved source and its unsorted listing from the same scan.
 pub struct Opened {
     pub source: std::sync::Arc<dyn MediaSource>,
+    pub entries: Vec<MediaEntry>,
     /// Entry to show first (when an image file was given).
     pub select: Option<String>,
 }
 
-/// Open an image file (its directory), a directory, or an archive.
+impl Opened {
+    /// List an already-resolved source without resolving its path again.
+    pub fn list(source: std::sync::Arc<dyn MediaSource>, select: Option<String>) -> Result<Self> {
+        let entries = source.list_entries()?;
+        Ok(Self {
+            source,
+            entries,
+            select,
+        })
+    }
+}
+
+/// Open and list an image's directory, a directory, or an archive.
 pub fn open_location(path: &Path, include_archives: bool) -> Result<Opened> {
     let path =
         std::fs::canonicalize(path).with_context(|| format!("{} not found", path.display()))?;
     if path.is_dir() {
-        let src = DirSource::new(path.clone());
+        let src = DirSource::new(path);
+        let entries = src.list_entries()?;
         // A folder holding only archives (e.g. a comic series) opens its first archive.
         if include_archives
-            && src.list_entries()?.is_empty()
-            && let Some(first) = child_containers(&path, include_archives)
+            && entries.is_empty()
+            && let Some(first) = child_containers(src.location(), include_archives)
                 .into_iter()
                 .find(|p| p.is_file())
         {
@@ -466,24 +481,19 @@ pub fn open_location(path: &Path, include_archives: bool) -> Result<Opened> {
         }
         return Ok(Opened {
             source: std::sync::Arc::new(src),
+            entries,
             select: None,
         });
     }
     if is_archive_path(&path) {
-        return Ok(Opened {
-            source: std::sync::Arc::new(ArchiveSource::open(&path)?),
-            select: None,
-        });
+        return Opened::list(std::sync::Arc::new(ArchiveSource::open(&path)?), None);
     }
     let dir = path
         .parent()
         .ok_or_else(|| anyhow!("no parent directory"))?
         .to_path_buf();
     let select = path.file_name().map(|n| n.to_string_lossy().into_owned());
-    Ok(Opened {
-        source: std::sync::Arc::new(DirSource::new(dir)),
-        select,
-    })
+    Opened::list(std::sync::Arc::new(DirSource::new(dir)), select)
 }
 
 fn has_images(dir: &Path, include_archives: bool) -> bool {
@@ -597,6 +607,32 @@ mod tests {
             let e = s.list_entries().unwrap();
             assert_eq!(s.read_bytes(&e[0]).unwrap(), b"pixels", "{name}");
         }
+    }
+
+    #[test]
+    fn opens_archive_only_directory_without_hiding_loose_images() {
+        let dir = tmpdir("open-location");
+        let archive = dir.join("book.cbz");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file("page.png", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"page").unwrap();
+        zip.finish().unwrap();
+
+        let opened = open_location(&dir, true).unwrap();
+        assert!(opened.source.is_archive());
+        assert_eq!(opened.entries[0].name, "page.png");
+        assert!(open_location(&dir, false).unwrap().entries.is_empty());
+
+        let image = dir.join("loose.png");
+        std::fs::write(&image, b"loose").unwrap();
+        let opened = open_location(&dir, true).unwrap();
+        assert!(!opened.source.is_archive());
+        assert_eq!(opened.entries[0].name, "loose.png");
+        let selected = open_location(&image, true).unwrap();
+        assert_eq!(selected.select.as_deref(), Some("loose.png"));
+        assert_eq!(selected.entries, opened.entries);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

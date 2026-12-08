@@ -358,12 +358,7 @@ impl Viewer {
         if initial.scan_pending {
             let at = At::Name(self.entries[0].name.clone());
             let source = self.source.clone();
-            self.queue_listing(at, move |_| {
-                Ok(source::Opened {
-                    source,
-                    select: None,
-                })
-            });
+            self.queue_listing(at, move |_| source::Opened::list(source, None));
         } else {
             self.source_ready();
             self.watch_dir();
@@ -415,10 +410,10 @@ impl Viewer {
     ) {
         let (tx, epoch, cfg) = (self.tx.clone(), self.epoch, self.cfg.clone());
         self.pool.spawn(move || {
-            let res = open(&cfg).and_then(|o| {
-                let entries = sorted_entries(o.source.as_ref(), &cfg)?;
+            let res = open(&cfg).map(|mut o| {
+                sort_listing(&mut o.entries, &cfg);
                 let at = o.select.map(At::Name).unwrap_or(at);
-                Ok((o.source, entries, at))
+                (o.source, o.entries, at)
             });
             let _ = tx.unbounded_send(match res {
                 Ok((source, entries, at)) => Msg::Opened {
@@ -448,11 +443,7 @@ impl Viewer {
             .map_or(At::First, |e| At::Name(e.name.clone()));
         self.pool.spawn(move || {
             if let Ok(mut entries) = src.list_entries() {
-                source::sort_entries(
-                    &mut entries,
-                    cfg.general.sort_by,
-                    cfg.general.sort_descending,
-                );
+                sort_listing(&mut entries, &cfg);
                 let _ = tx.unbounded_send(Msg::Opened {
                     epoch,
                     source: src,
@@ -1577,14 +1568,8 @@ fn priority_entry(path: &Path) -> Option<(PathBuf, MediaEntry)> {
     Some((canon.parent().map(PathBuf::from).unwrap_or_default(), entry))
 }
 
-fn sorted_entries(source: &dyn MediaSource, cfg: &Config) -> anyhow::Result<Vec<MediaEntry>> {
-    let mut entries = source.list_entries()?;
-    source::sort_entries(
-        &mut entries,
-        cfg.general.sort_by,
-        cfg.general.sort_descending,
-    );
-    Ok(entries)
+fn sort_listing(entries: &mut [MediaEntry], cfg: &Config) {
+    source::sort_entries(entries, cfg.general.sort_by, cfg.general.sort_descending);
 }
 
 struct Initial {
@@ -1635,9 +1620,9 @@ fn prepare_image(path: &Path, cfg: &Config) -> anyhow::Result<Initial> {
             true,
         ),
         None => {
-            let opened = source::open_location(path, cfg.general.include_archives)?;
-            let entries = sorted_entries(opened.source.as_ref(), cfg)?;
-            (opened.source, entries, false)
+            let mut opened = source::open_location(path, cfg.general.include_archives)?;
+            sort_listing(&mut opened.entries, cfg);
+            (opened.source, opened.entries, false)
         }
     };
     let image = entries
