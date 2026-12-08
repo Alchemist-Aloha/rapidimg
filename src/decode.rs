@@ -243,11 +243,9 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
         }
         Fmt::Png => {
             let mut dec = png::Decoder::new(Cursor::new(b));
-            dec.set_transformations(
-                png::Transformations::EXPAND
-                    | png::Transformations::STRIP_16
-                    | png::Transformations::ALPHA,
-            );
+            // No ALPHA transform: png adds alpha row by row on one thread; `expand` does it
+            // in parallel.
+            dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
             let mut r = dec.read_info()?;
             let mut buf = vec![
                 0;

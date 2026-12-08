@@ -19,6 +19,7 @@ All notable changes to this project are documented here. Format:
 - Gallery thumbnails are faster. The 24 MP → 256 px resize now super-samples instead of running
   a full Lanczos3 pass (≈40 → 2 ms), so a 24 MP JPEG thumbnail takes 71 ms instead of 125 ms.
   `resize` no longer copies its source.
+- PNG decodes about 15% faster (24 MP: 177 → 149 ms): alpha is added in parallel.
 - AVIF decodes about 25% faster (24 MP: 190 → 146 ms); gray/RGB → RGBA expansion for WebP,
   PNG and others is parallel.
 
