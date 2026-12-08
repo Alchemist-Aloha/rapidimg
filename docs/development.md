@@ -1,0 +1,81 @@
+# Development
+
+## Toolchain
+
+- Rust **1.100.1**, pinned in `rust-toolchain.toml` (gpui-pre 0.3.16 needs it). rustup
+  installs it on first use: `rustup toolchain install 1.100.1 --profile minimal -c clippy -c rustfmt`.
+- `nasm` (x86_64): rav1d's AV1 SIMD assembly, pulled in by `avif-decode`.
+- Linux headers/libs: `wayland`, `libxkbcommon`, `fontconfig`, `freetype2`, `xz` (liblzma),
+  `vulkan-icd-loader`. No X11 libraries are needed or linked.
+
+## Everyday commands
+
+```sh
+cargo run -- ~/Pictures/photo.jpg          # debug build
+cargo run --release -- --gallery ~/Pictures
+cargo fmt
+cargo clippy --all-targets -- -D warnings  # must be clean
+cargo test                                 # unit tests + real-file decode canary
+cargo run --release -- --decode-check tests/fixtures/*.{jpg,png,heic,avif,jxl,raf}
+```
+
+Optional features: `--features system-libheif` (needs system libheif), `--features unrar`.
+
+## Logging
+
+rapidimg uses the [`log`](https://docs.rs/log) facade with `env_logger` set up in `main`.
+Default filter: `rapidimg=info,warn`.
+
+```sh
+RUST_LOG=rapidimg=debug rapidimg photo.raf   # per-image decode size/stage/timing, cancellations
+RUST_LOG=debug rapidimg .                    # include GPUI/wgpu internals
+```
+
+| Level | Use for |
+| --- | --- |
+| `error!` | A user action failed (open, trash, restore, bad config/keymap) |
+| `warn!` | Degraded but continuing (decode/thumbnail failure, watcher unavailable, unusable palette) |
+| `info!` | Lifecycle facts, about one line per user action (source opened, palette chosen, file trashed) |
+| `debug!` | Per-image detail and timings |
+| `trace!` | Per-frame or per-event detail; never on by default |
+
+Rules: log at the point where an error is handled (not where it is propagated with `?`);
+never log file contents, EXIF GPS coordinates or other personal data at `info` or above;
+`println!` is only for the CLI's own output (`--version`, `--decode-check`).
+
+## Tests
+
+- Unit tests live next to the code (`#[cfg(test)] mod tests`).
+- `decode::tests::decodes_fixtures` is the canary: real files in `tests/fixtures/`.
+  Add a fixture (with provenance in `tests/fixtures/README.md`) when adding a format.
+- GPUI glob imports include GPUI's `test` macro: in test modules import items by name
+  (`use super::{Viewer, fuzzy_score};`), not `use super::*`, in files that `use gpui_kit::*`.
+
+## GUI testing
+
+The window title can be prefixed for compositor rules or test harnesses:
+`RAPIDIMG_TITLE_PREFIX='[agent-test] ' rapidimg …`. Use `XDG_CONFIG_HOME=<tmp>` for a
+disposable config. rapidimg does not currently expose an accessibility tree, so automated
+input needs a compositor-level tool.
+
+## Checklists
+
+**New image format:** add magic bytes to `sniff()` and a name to `format_name()`; decode to
+RGBA in `decode_plain()`; decide whether EXIF orientation applies; add the extension to
+`IMAGE_EXTS`; add a MIME type to `packaging/rapidimg.desktop`; add a fixture + canary entry;
+update `README.md`, `docs/configuration.md` if configurable, and `CHANGELOG.md`.
+
+**New action/keybinding:** add it to `actions!` and `defaults()` in `keys.rs`, register
+`on_action` in `Viewer::render`, document it in `docs/configuration.md`.
+
+**New config key:** field + default in `config.rs`, a case in `config::tests`, and a row in
+`docs/configuration.md`.
+
+## GPUI notes
+
+- `RenderImage` frames are **BGRA**; build them with `to_render()`.
+- Free textures with `window.drop_image` (via `pending_drop`); dropping the `Arc` alone does
+  not release atlas space.
+- `cx.spawn(async move |this, cx| …)` tasks are cancelled when the `Task` is dropped; store
+  them in a field (`raw_timer`, `anim_task`, `transform_task`) to control lifetime.
+- `paint_image` has no transform; rotation happens on the CPU.

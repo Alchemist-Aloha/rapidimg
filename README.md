@@ -1,6 +1,6 @@
 # rapidimg
 
-Wayland-only, GPU-accelerated image viewer (GPUI + gpui-kit). See [docs/specs.md](docs/specs.md).
+Wayland-only, GPU-accelerated image viewer (GPUI + gpui-kit). Spec: [docs/specs.md](docs/specs.md); all docs: [docs/README.md](docs/README.md).
 
 ```sh
 rapidimg photo.jpg          # opens photo first, then scans its folder

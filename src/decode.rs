@@ -31,8 +31,46 @@ pub struct Decoded {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+    /// Display time of `bgra` for animations.
+    pub delay_ms: u32,
+    /// Further animation frames (fully composited, same size), with their delays.
+    pub more: Vec<(Vec<u8>, u32)>,
     pub info: ImageInfo,
     pub stage: Stage,
+}
+
+/// Total pixel memory an animation may occupy before later frames are dropped.
+const MAX_ANIM_BYTES: usize = 1 << 30;
+
+impl Decoded {
+    /// All frames as `(bgra, delay_ms)`, first frame first.
+    pub fn take_frames(&mut self) -> Vec<(Vec<u8>, u32)> {
+        let mut v = vec![(std::mem::take(&mut self.bgra), self.delay_ms)];
+        v.append(&mut self.more);
+        v
+    }
+
+    fn frames_mut(&mut self) -> impl Iterator<Item = &mut Vec<u8>> {
+        std::iter::once(&mut self.bgra).chain(self.more.iter_mut().map(|f| &mut f.0))
+    }
+
+    /// Turn `(rgba, delay)` frames into an animated `Decoded` (frames beyond the memory cap are dropped).
+    fn animated(
+        w: u32,
+        h: u32,
+        frames: Vec<(Vec<u8>, u32)>,
+        format: &'static str,
+    ) -> Result<Decoded> {
+        let per = (w as usize * h as usize * 4).max(1);
+        let mut it = frames.into_iter().take((MAX_ANIM_BYTES / per).max(1));
+        let (first, delay) = it
+            .next()
+            .ok_or_else(|| anyhow!("animation has no frames"))?;
+        let mut d = rgba(w, h, first, format);
+        d.delay_ms = delay;
+        d.more = it.collect();
+        Ok(d)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +179,7 @@ pub fn decode(
     };
     d.info.file_size = bytes.len() as u64;
     limit_size(&mut d, MAX_TEXTURE);
-    rgba_to_bgra(&mut d.bgra);
+    d.frames_mut().for_each(|f| rgba_to_bgra(f));
     Ok(d)
 }
 
@@ -153,6 +191,7 @@ pub fn thumbnail(bytes: &[u8], name: &str, max_side: u32) -> Result<Decoded> {
     } else {
         decode_plain(bytes, fmt, false)?
     };
+    d.more.clear(); // grid cells show the first frame
     limit_size(&mut d, max_side);
     rgba_to_bgra(&mut d.bgra);
     Ok(d)
@@ -163,6 +202,8 @@ fn rgba(width: u32, height: u32, rgba: Vec<u8>, format: &'static str) -> Decoded
         width,
         height,
         bgra: rgba,
+        delay_ms: 0,
+        more: Vec::new(),
         info: ImageInfo {
             format,
             width,
@@ -190,6 +231,16 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
                 .ok_or_else(|| anyhow!("jpeg: no dimensions"))?;
             rgba(w as u32, h as u32, px, "JPEG")
         }
+        Fmt::Png if is_apng(b) => {
+            use image::AnimationDecoder;
+            let dec = image::codecs::png::PngDecoder::new(Cursor::new(b))?.apng()?;
+            collect_anim(dec.into_frames(), "APNG")?
+        }
+        Fmt::Gif => {
+            use image::AnimationDecoder;
+            let dec = image::codecs::gif::GifDecoder::new(Cursor::new(b))?;
+            collect_anim(dec.into_frames(), "GIF")?
+        }
         Fmt::Png => {
             let mut dec = png::Decoder::new(Cursor::new(b));
             dec.set_transformations(
@@ -211,6 +262,21 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
         Fmt::Webp => {
             let mut dec = image_webp::WebPDecoder::new(Cursor::new(b))?;
             let (w, h) = dec.dimensions();
+            if dec.is_animated() {
+                let size = dec
+                    .output_buffer_size()
+                    .ok_or_else(|| anyhow!("webp too large"))?;
+                let c = if dec.has_alpha() { 4 } else { 3 };
+                let n = (dec.num_frames() as usize)
+                    .min((MAX_ANIM_BYTES / (w as usize * h as usize * 4).max(1)).max(1));
+                let mut frames = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let mut buf = vec![0; size];
+                    let delay = dec.read_frame(&mut buf)?;
+                    frames.push((expand(buf, c), delay));
+                }
+                return Decoded::animated(w, h, frames, "WebP");
+            }
             let mut buf = vec![
                 0;
                 dec.output_buffer_size()
@@ -335,7 +401,7 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
                 .collect();
             rgba(w as u32, h as u32, expand(px, 3), "Radiance HDR")
         }
-        Fmt::Gif | Fmt::Bmp | Fmt::Tiff | Fmt::Ico => {
+        Fmt::Bmp | Fmt::Tiff | Fmt::Ico => {
             let img = image::load_from_memory(b)?.into_rgba8();
             let (w, h) = img.dimensions();
             rgba(w, h, img.into_raw(), format_name(b, ""))
@@ -349,6 +415,31 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
         }
     }
     Ok(d)
+}
+
+/// APNG files carry an `acTL` chunk before the first `IDAT`.
+fn is_apng(b: &[u8]) -> bool {
+    let actl = b.windows(4).position(|w| w == b"acTL");
+    let idat = b.windows(4).position(|w| w == b"IDAT");
+    matches!((actl, idat), (Some(a), Some(i)) if a < i)
+}
+
+fn collect_anim(frames: image::Frames<'_>, format: &'static str) -> Result<Decoded> {
+    let mut out = Vec::new();
+    let (mut w, mut h, mut bytes) = (0, 0, 0usize);
+    for f in frames {
+        let f = f?;
+        let (n, d) = f.delay().numer_denom_ms();
+        let buf = f.into_buffer();
+        (w, h) = buf.dimensions();
+        bytes += buf.len();
+        out.push((buf.into_raw(), n / d.max(1)));
+        // shortcut: frames past the memory cap are dropped, so very long animations stop early.
+        if bytes > MAX_ANIM_BYTES {
+            break;
+        }
+    }
+    Decoded::animated(w, h, out, format)
 }
 
 fn decode_heif(b: &[u8], prefer_10bit: bool) -> Result<Decoded> {
@@ -601,9 +692,15 @@ fn limit_size(d: &mut Decoded, max: u32) {
         ((d.width as f64 * s).round() as u32).max(1),
         ((d.height as f64 * s).round() as u32).max(1),
     );
-    if let Ok(px) = resize(&d.bgra, d.width, d.height, w, h) {
-        (d.bgra, d.width, d.height) = (px, w, h);
+    let (ow, oh) = (d.width, d.height);
+    for f in d.frames_mut() {
+        if let Ok(px) = resize(f, ow, oh, w, h) {
+            *f = px;
+        } else {
+            return;
+        }
     }
+    (d.width, d.height) = (w, h);
 }
 
 pub fn resize(px: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Result<Vec<u8>> {
@@ -622,8 +719,13 @@ pub fn resize(px: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Result<Vec<u8>> {
 
 fn orient_in_place(d: &mut Decoded, o: u32) {
     if (2..=8).contains(&o) {
-        let (px, w, h) = orient(&d.bgra, d.width, d.height, o);
-        (d.bgra, d.width, d.height) = (px, w, h);
+        let (w, h) = (d.width, d.height);
+        let mut nd = (w, h);
+        for f in d.frames_mut() {
+            let (px, nw, nh) = orient(f, w, h, o);
+            (*f, nd) = (px, (nw, nh));
+        }
+        (d.width, d.height) = nd;
     }
 }
 
@@ -719,5 +821,44 @@ mod tests {
         let f = decode(&raf, "x.raf", Want::RawFull, &cfg, None).unwrap();
         assert_eq!(f.stage, Stage::RawFull);
         assert!(f.width >= p.width);
+    }
+
+    #[test]
+    fn decodes_animations() {
+        // Two-frame GIF: red then blue, 50 ms each.
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            for c in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+                let buf = image::RgbaImage::from_pixel(4, 2, image::Rgba(c));
+                let f =
+                    image::Frame::from_parts(buf, 0, 0, image::Delay::from_numer_denom_ms(50, 1));
+                enc.encode_frame(f).unwrap();
+            }
+        }
+        // Two-frame APNG with the same content.
+        let mut apng = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut apng, 4, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_animated(2, 0).unwrap();
+            enc.set_frame_delay(1, 20).unwrap();
+            let mut w = enc.write_header().unwrap();
+            for c in [[255u8, 0, 0, 255], [0, 0, 255, 255]] {
+                w.write_image_data(&c.repeat(8)).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let cfg = config::Config::default();
+        for (name, bytes) in [("a.gif", gif), ("a.png", apng)] {
+            let d = decode(&bytes, name, Want::Fast, &cfg, None).unwrap();
+            assert_eq!((d.width, d.height, d.more.len()), (4, 2, 1), "{name}");
+            assert_eq!(d.delay_ms, 50, "{name}");
+            // BGRA: first frame red (B=0,R=255), second blue.
+            assert_eq!(&d.bgra[..4], &[0, 0, 255, 255], "{name}");
+            assert_eq!(&d.more[0].0[..4], &[255, 0, 0, 255], "{name}");
+            // Thumbnails keep only the first frame.
+            assert!(thumbnail(&bytes, name, 64).unwrap().more.is_empty());
+        }
     }
 }

@@ -1,3 +1,8 @@
+//! rapidimg: a Wayland-only, GPU-accelerated image viewer built on GPUI and gpui-kit.
+//!
+//! `main` parses the CLI, starts logging, the decode pool and the GPUI app, or runs the headless
+//! `--decode-check` canary used by CI and packaging.
+
 mod cache;
 mod config;
 mod decode;
@@ -9,7 +14,7 @@ mod viewer;
 use gpui_kit::*;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: rapidimg [--gallery] [PATH]\n\n  PATH  image, directory, or archive (.zip .cbz .tar[.gz|.zst|.xz] .7z .cb7)\n";
+const USAGE: &str = "usage: rapidimg [--gallery] [PATH]\n       rapidimg --decode-check FILE...\n\n  PATH  image, directory, or archive (.zip .cbz .tar[.gz|.zst|.xz] .7z .cb7)\n  --decode-check  decode every image (archives: every entry) without a window; exit 1 on failure\n";
 
 /// Test harnesses (e.g. compositor workspace rules) can tag windows via `RAPIDIMG_TITLE_PREFIX`.
 pub fn title_prefix() -> &'static str {
@@ -17,10 +22,99 @@ pub fn title_prefix() -> &'static str {
     P.get_or_init(|| std::env::var("RAPIDIMG_TITLE_PREFIX").unwrap_or_default())
 }
 
+/// Headless canary for packaged builds: real files through the real decoders, no GPU or display.
+fn decode_check(paths: &[PathBuf]) -> bool {
+    use source::MediaSource;
+    let cfg = config::Config::default();
+    let ok = std::cell::Cell::new(true);
+    let check = |label: String, bytes: &[u8], name: &str| {
+        let mut wants = vec![decode::Want::Fast];
+        if source::is_raw_name(name) {
+            wants.push(decode::Want::RawFull);
+        }
+        for want in wants {
+            let t = std::time::Instant::now();
+            match decode::decode(bytes, name, want, &cfg, None) {
+                Ok(d) if d.width > 0 && d.bgra.len() == (d.width * d.height * 4) as usize => {
+                    println!(
+                        "ok    {label}  {}x{}  {} frame(s)  {:?}  {} ms",
+                        d.width,
+                        d.height,
+                        1 + d.more.len(),
+                        d.stage,
+                        t.elapsed().as_millis()
+                    )
+                }
+                Ok(_) => {
+                    ok.set(false);
+                    println!("FAIL  {label}  empty or malformed pixel buffer");
+                }
+                Err(e) => {
+                    ok.set(false);
+                    println!("FAIL  {label}  {e:#}");
+                }
+            }
+        }
+    };
+    for p in paths {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if source::is_archive_path(p) {
+            let entries = source::ArchiveSource::open(p).and_then(|a| Ok((a.list_entries()?, a)));
+            match entries {
+                Ok((entries, a)) if !entries.is_empty() => {
+                    for e in entries {
+                        match a.read_bytes(&e) {
+                            Ok(b) => check(format!("{name}!{}", e.name), &b, &e.name),
+                            Err(err) => {
+                                ok.set(false);
+                                println!("FAIL  {name}!{}  {err:#}", e.name);
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {
+                    ok.set(false);
+                    println!("FAIL  {name}  no images in archive");
+                }
+                Err(e) => {
+                    ok.set(false);
+                    println!("FAIL  {name}  {e:#}");
+                }
+            }
+        } else {
+            match std::fs::read(p) {
+                Ok(b) => check(name.clone(), &b, &name),
+                Err(e) => {
+                    ok.set(false);
+                    println!("FAIL  {name}  {e}");
+                }
+            }
+        }
+    }
+    ok.get()
+}
+
 fn main() {
+    // RUST_LOG overrides, e.g. RUST_LOG=rapidimg=debug for per-image decode timings.
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("rapidimg=info,warn"),
+    )
+    .init();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--decode-check") {
+        let paths: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
+        std::process::exit(if !paths.is_empty() && decode_check(&paths) {
+            0
+        } else {
+            1
+        });
+    }
     let mut gallery = false;
     let mut path = None;
-    for a in std::env::args_os().skip(1) {
+    for a in args {
         match a.to_str() {
             Some("--gallery" | "-g") => gallery = true,
             Some("--help" | "-h") => return print!("{USAGE}"),

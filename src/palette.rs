@@ -4,7 +4,7 @@ use crate::config::{self, ThemeMode};
 use gpui_kit::Hsla;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub surface: Hsla,
     pub surface_container: Hsla,
@@ -197,10 +197,22 @@ pub fn load(cfg: &config::Theme, dark: bool) -> Palette {
         } else {
             parse_toml(&text, dark)
         };
-        if let Some(pal) = parsed {
-            return pal;
+        match parsed {
+            Some(pal) => {
+                log::debug!(
+                    "palette from {} ({})",
+                    p.display(),
+                    if dark { "dark" } else { "light" }
+                );
+                return pal;
+            }
+            None => log::warn!("{} has no usable Material 3 roles; skipping", p.display()),
         }
     }
+    log::debug!(
+        "no Noctalia palette found; using built-in {}",
+        if dark { "dark" } else { "light" }
+    );
     Palette::fallback(dark)
 }
 

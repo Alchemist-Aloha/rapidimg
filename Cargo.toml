@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Wayland-only, GPU-accelerated image viewer with archive, RAW and HEIF support"
 license = "MIT"
-repository = "https://github.com/AlchemistAloha/rapidimg"
+repository = "https://github.com/Alchemist-Aloha/rapidimg"
 
 [features]
 default = []
@@ -23,10 +23,12 @@ lru = "0.19"
 natord = "1.0"
 notify = { version = "9", default-features = false }
 futures = "0.3"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 zune-jpeg = "0.5"
 zune-core = "0.5"
 png = "0.18"
-image = { version = "0.25", default-features = false, features = ["gif", "bmp", "tiff", "ico"] }
+image = { version = "0.25", default-features = false, features = ["gif", "png", "bmp", "tiff", "ico"] }
 image-webp = "0.2"
 jxl-oxide = "0.12"
 avif-decode = { version = "3", default-features = false }
@@ -48,6 +50,9 @@ smallvec = "1"
 libheif-rs = { version = "2", optional = true }
 unrar = { version = "0.5", optional = true }
 
+[dev-dependencies]
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "util"] }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -58,7 +63,7 @@ strip = "symbols"
 maintainer = "AlchemistAloha"
 section = "graphics"
 priority = "optional"
-depends = "$auto"
+depends = "$auto, libwayland-client0, libvulkan1, libxkbcommon0, libfontconfig1"
 assets = [
   ["target/release/rapidimg", "usr/bin/", "755"],
   ["packaging/rapidimg.desktop", "usr/share/applications/", "644"],

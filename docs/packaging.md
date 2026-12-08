@@ -1,0 +1,57 @@
+# Packaging and CI
+
+## CI (`.github/workflows/release.yml`)
+
+Runs on pushes to `main`, pull requests, `v*` tags and manual dispatch.
+
+| Job | Runner | Produces |
+| --- | --- | --- |
+| `test` | `ubuntu-26.04` | fmt, clippy `-D warnings`, `cargo test` |
+| `deb-appimage` (x86_64) | `ubuntu-26.04` | `.deb`, `.AppImage` |
+| `deb-appimage` (aarch64) | `ubuntu-26.04-arm` | `.deb`, `.AppImage` |
+| `pacman` | `archlinux:base-devel` container | `.pkg.tar.zst` via `makepkg` |
+| `release` (tags only) | `ubuntu-26.04` | GitHub release with every artifact + `PKGBUILD` |
+
+Each package job installs or runs **the packaged binary** and runs
+`rapidimg --decode-check` over `tests/fixtures/` (RAF, HEIC 8/10-bit, AVIF, JXL, JPEG, PNG)
+before uploading. The PKGBUILD's `check()` runs the same canary.
+
+Action versions and runner labels are pinned exactly; bump them together.
+
+## Releasing
+
+1. Update `version` in `Cargo.toml`, run `cargo build` (updates `Cargo.lock`), add a
+   `CHANGELOG.md` section.
+2. Commit, tag `vX.Y.Z`, push the tag. CI builds, verifies and publishes.
+
+## Local builds
+
+```sh
+# Arch
+cd packaging && makepkg -si           # downloads the tagged source tarball
+# Debian/Ubuntu
+cargo install cargo-deb && cargo deb  # target/debian/rapidimg_<ver>_<arch>.deb
+# AppImage (needs linuxdeploy + appimagetool on PATH)
+packaging/appimage.sh                 # target/rapidimg-<ver>-<arch>.AppImage
+```
+
+## Runtime dependencies
+
+The binary links `libxkbcommon` and `liblzma` directly; Wayland, Vulkan and fontconfig are
+loaded at runtime, so automatic dependency detection misses them. They are listed explicitly:
+
+- Arch: `wayland vulkan-icd-loader libxkbcommon fontconfig freetype2 xz`
+- Debian: `$auto, libwayland-client0, libvulkan1, libxkbcommon0, libfontconfig1`
+- AppImage: bundles non-core libs, never `libvulkan`, `libwayland-*` or `libc`, so the host GPU
+  and compositor stack is used. It runs on hosts whose glibc is at least as new as the build
+  runner's (Ubuntu 26.04).
+
+## Installed files
+
+```text
+/usr/bin/rapidimg
+/usr/share/applications/rapidimg.desktop
+/usr/share/icons/hicolor/scalable/apps/rapidimg.svg
+/usr/share/rapidimg/noctalia/colors.toml      # Noctalia template
+/usr/share/licenses/rapidimg/LICENSE          # Arch
+```

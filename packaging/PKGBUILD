@@ -4,26 +4,33 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc='Wayland-only, GPU-accelerated image viewer with RAW, HEIF and archive support'
 arch=('x86_64' 'aarch64')
-url='https://github.com/AlchemistAloha/rapidimg'
+url='https://github.com/Alchemist-Aloha/rapidimg'
 license=('MIT')
-depends=('wayland' 'vulkan-icd-loader' 'libxkbcommon' 'fontconfig')
+depends=('wayland' 'vulkan-icd-loader' 'libxkbcommon' 'fontconfig' 'freetype2' 'xz' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'nasm')
+options=('!lto')
+# CI drops a `git archive` tarball of the checkout next to this file; makepkg uses it instead of downloading.
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=1.100.1
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
   cd "$pkgname-$pkgver"
-  cargo build --release --locked --frozen
+  export RUSTUP_TOOLCHAIN=1.100.1 CARGO_TARGET_DIR=target
+  # Keep build paths out of panic messages (namcap: "reference to $srcdir").
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build --remap-path-prefix=$HOME/.cargo=/cargo"
+  cargo build --release --frozen
 }
 
 check() {
   cd "$pkgname-$pkgver"
-  cargo test --release --locked --frozen
+  # Decode canary: real RAW/HEIC/AVIF/JXL/JPEG/PNG files through the built binary.
+  target/release/rapidimg --decode-check tests/fixtures/*.{jpg,png,heic,avif,jxl,raf}
 }
 
 package() {

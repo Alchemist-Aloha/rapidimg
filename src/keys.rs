@@ -96,6 +96,7 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, &'static [&'static str])> {
 pub fn bind(cfg: &Config, cx: &mut App) {
     let ctx = |s: &str| {
         gpui_kit::KeyBindingContextPredicate::parse(s)
+            .inspect_err(|e| log::error!("invalid key context {s:?}: {e}"))
             .ok()
             .map(Rc::new)
     };
@@ -109,7 +110,7 @@ pub fn bind(cfg: &Config, cx: &mut App) {
         cx,
     ) {
         Ok(b) => bindings.push(b),
-        Err(e) => eprintln!("rapidimg: invalid keystroke {ks:?}: {e}"),
+        Err(e) => log::error!("invalid keystroke {ks:?}: {e}"),
     };
     for (name, action, keys) in defaults() {
         match cfg.keys.get(name) {
