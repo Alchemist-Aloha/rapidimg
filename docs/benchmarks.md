@@ -73,6 +73,45 @@ The `heif-dec` and `avifdec` runs were not valid measurements, so they are left 
 - **JPEG, PNG, AVIF and HEIC:** decode times are in the same range as the other viewers.
 - **RAW:** rapidimg opens it fastest, because it shows the embedded preview first.
 
+## 2026-12-08: rapidimg after the startup and decode optimizations (`236f495`)
+
+Same machine, headless umbriel, fixtures and method as above. This is rapidimg only, with the
+median of 10 runs, in ms. "Before" is `7e3daf0`, re-measured in the same session.
+
+| image | map before | map after | ready before | ready after | decode before | decode after |
+|---|---|---|---|---|---|---|
+| tiny PNG | 215 | 232 | 215 | 232 | 0 | 0 |
+| JPEG | 226 | 226 | 287 | 226 | 74 | 71 |
+| PNG | 230 | 236 | 396 | 236 | 180 | 149 |
+| WebP | 208 | 236 | 539 | 236 | 330 | 116 |
+| JXL | 223 | 327 | 642 | 327 | 430 | 172 |
+| AVIF | 234 | 251 | 407 | 251 | 189 | 144 |
+| HEIC | 220 | 211 | 886 | 697 | 660 | 680 |
+| RAF | 212 | 219 | 212 | 219 | 12 | 12 |
+
+What changed:
+
+- **Early decode:** the first image now decodes while GPUI creates the GPU device and the
+  window. `ready` is about `max(map, decode)` instead of `map + decode`, so JPEG, PNG, WebP and
+  AVIF are on screen in the first frame.
+- **JXL:** jxl-oxide's float planes are converted to RGBA in parallel (423 → 172 ms).
+- **WebP:** still images go through libwebp, vendored and linked statically (330 → 116 ms).
+- **AVIF and PNG:** pixel conversion and alpha expansion run in parallel.
+
+Remaining:
+
+- **`map` between runs:** it varies by about ±15 ms in the headless compositor.
+- **GPU setup is the floor:**
+  - Startup phases (`RUST_LOG=rapidimg=debug`) put about 150–180 ms of the `map` time inside
+    GPUI's `open_window`.
+  - The steps are the wgpu instance (GPUI asks for Vulkan and GL, so EGL also initialises), the
+    NVIDIA Vulkan device with its surface test, and the pipelines.
+  - None of it can be changed from rapidimg. Asking only for Vulkan would have to happen upstream.
+- **JXL `map`:** it is about 90 ms later because jxl-oxide fills every core while GPUI sets up
+  the GPU. Making the decode pool rayon's global pool did not change that.
+- **HEIC:** the synthetic file is a single HEVC tile, so heic-rs decodes it on one thread.
+  Phone HEICs are tile grids and decode in parallel.
+
 ## Re-running
 
 The scripts live in `bench/`. That directory is git-ignored, so they exist only in local checkouts.
