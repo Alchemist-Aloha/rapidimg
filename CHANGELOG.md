@@ -14,6 +14,8 @@ All notable changes to this project are documented here. Format:
   WebP, JXL and HEIC are each about 190 ms sooner.
 - JPEG XL decodes about 2.5× faster (24 MP: 423 → 170 ms) by converting jxl-oxide's float
   planes to RGBA in parallel instead of through its single-threaded sample stream.
+- AVIF decodes about 25% faster (24 MP: 190 → 146 ms); gray/RGB → RGBA expansion for WebP,
+  PNG and others is parallel.
 
 ### Added
 

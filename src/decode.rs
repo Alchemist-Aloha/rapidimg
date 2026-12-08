@@ -306,58 +306,45 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
         }
         Fmt::Avif => {
             let img = avif_decode::Decoder::from_avif(b)?.to_image()?;
-            let (w, h, px): (usize, usize, Vec<u8>) = match img {
-                avif_decode::Image::Rgba8(i) => (
-                    i.width(),
-                    i.height(),
-                    i.pixels().flat_map(|p| [p.r, p.g, p.b, p.a]).collect(),
-                ),
-                avif_decode::Image::Rgb8(i) => (
-                    i.width(),
-                    i.height(),
-                    i.pixels().flat_map(|p| [p.r, p.g, p.b, 255]).collect(),
-                ),
-                avif_decode::Image::Rgba16(i) => (
-                    i.width(),
-                    i.height(),
-                    i.pixels()
-                        .flat_map(|p| {
-                            [
-                                (p.r >> 8) as u8,
-                                (p.g >> 8) as u8,
-                                (p.b >> 8) as u8,
-                                (p.a >> 8) as u8,
-                            ]
-                        })
-                        .collect(),
-                ),
-                avif_decode::Image::Rgb16(i) => (
-                    i.width(),
-                    i.height(),
-                    i.pixels()
-                        .flat_map(|p| [(p.r >> 8) as u8, (p.g >> 8) as u8, (p.b >> 8) as u8, 255])
-                        .collect(),
-                ),
-                avif_decode::Image::Gray8(i) => (
-                    i.width(),
-                    i.height(),
-                    i.pixels()
-                        .flat_map(|p| {
-                            let v = p.value();
-                            [v, v, v, 255]
-                        })
-                        .collect(),
-                ),
-                avif_decode::Image::Gray16(i) => (
-                    i.width(),
-                    i.height(),
-                    i.pixels()
-                        .flat_map(|p| {
-                            let v = (p.value() >> 8) as u8;
-                            [v, v, v, 255]
-                        })
-                        .collect(),
-                ),
+            // 8-bit by truncating 16-bit samples, as before; rows convert in parallel.
+            let (w, h, px) = match img {
+                avif_decode::Image::Rgba8(i) => {
+                    par_rgba(i.width(), i.height(), i.stride(), i.buf(), |p| {
+                        [p.r, p.g, p.b, p.a]
+                    })
+                }
+                avif_decode::Image::Rgb8(i) => {
+                    par_rgba(i.width(), i.height(), i.stride(), i.buf(), |p| {
+                        [p.r, p.g, p.b, 255]
+                    })
+                }
+                avif_decode::Image::Rgba16(i) => {
+                    par_rgba(i.width(), i.height(), i.stride(), i.buf(), |p| {
+                        [
+                            (p.r >> 8) as u8,
+                            (p.g >> 8) as u8,
+                            (p.b >> 8) as u8,
+                            (p.a >> 8) as u8,
+                        ]
+                    })
+                }
+                avif_decode::Image::Rgb16(i) => {
+                    par_rgba(i.width(), i.height(), i.stride(), i.buf(), |p| {
+                        [(p.r >> 8) as u8, (p.g >> 8) as u8, (p.b >> 8) as u8, 255]
+                    })
+                }
+                avif_decode::Image::Gray8(i) => {
+                    par_rgba(i.width(), i.height(), i.stride(), i.buf(), |p| {
+                        let v = p.value();
+                        [v, v, v, 255]
+                    })
+                }
+                avif_decode::Image::Gray16(i) => {
+                    par_rgba(i.width(), i.height(), i.stride(), i.buf(), |p| {
+                        let v = (p.value() >> 8) as u8;
+                        [v, v, v, 255]
+                    })
+                }
             };
             rgba(w as u32, h as u32, px, "AVIF")
         }
@@ -661,23 +648,45 @@ fn fill_exif(info: &mut ImageInfo, ex: &exif::Exif) -> u32 {
 }
 
 /// Expand 1/2/3/4-channel u8 samples to RGBA8.
+/// Gray, gray+alpha or RGB samples -> RGBA, in parallel blocks.
 fn expand(px: Vec<u8>, channels: usize) -> Vec<u8> {
+    fn go<const C: usize>(px: &[u8], f: impl Fn(&[u8; C]) -> [u8; 4] + Sync) -> Vec<u8> {
+        const BLOCK: usize = 16 * 1024;
+        let src = px.as_chunks::<C>().0;
+        let mut out = vec![0u8; src.len() * 4];
+        out.par_chunks_mut(BLOCK * 4)
+            .zip(src.par_chunks(BLOCK))
+            .for_each(|(o, s)| {
+                for (o, s) in o.as_chunks_mut::<4>().0.iter_mut().zip(s) {
+                    *o = f(s);
+                }
+            });
+        out
+    }
     match channels {
         4 => px,
-        3 => px
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|p| [p[0], p[1], p[2], 255])
-            .collect(),
-        2 => px
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .flat_map(|p| [p[0], p[0], p[0], p[1]])
-            .collect(),
-        _ => px.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+        3 => go::<3>(&px, |p| [p[0], p[1], p[2], 255]),
+        2 => go::<2>(&px, |p| [p[0], p[0], p[0], p[1]]),
+        _ => go::<1>(&px, |p| [p[0], p[0], p[0], 255]),
     }
+}
+
+/// A strided decoder image -> tightly packed RGBA8, rows in parallel.
+fn par_rgba<P: Sync>(
+    w: usize,
+    h: usize,
+    stride: usize,
+    buf: &[P],
+    f: impl Fn(&P) -> [u8; 4] + Sync,
+) -> (usize, usize, Vec<u8>) {
+    let mut out = vec![0u8; w * h * 4];
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let src = &buf[y * stride..y * stride + w];
+        for (o, p) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            *o = f(p);
+        }
+    });
+    (w, h, out)
 }
 
 /// JXL render -> RGBA8 in parallel rows. jxl-oxide's `ImageStream` converts one sample at a
@@ -835,6 +844,18 @@ mod tests {
         let mut buf = vec![0u8; (stream.width() * stream.height()) as usize * c];
         stream.write_to_buffer(&mut buf);
         assert_eq!(fast, expand(buf, c));
+    }
+
+    #[test]
+    fn expands_channels() {
+        assert_eq!(
+            expand(vec![1, 2, 3, 4, 5, 6], 3),
+            [1, 2, 3, 255, 4, 5, 6, 255]
+        );
+        assert_eq!(expand(vec![7, 9], 2), [7, 7, 7, 9]);
+        assert_eq!(expand(vec![7], 1), [7, 7, 7, 255]);
+        let (w, h, px) = par_rgba(1, 2, 3, &[1u8, 0, 0, 2], |&v| [v, v, v, 255]);
+        assert_eq!((w, h, px), (1, 2, vec![1, 1, 1, 255, 2, 2, 2, 255]));
     }
 
     #[test]
