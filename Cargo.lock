@@ -5574,6 +5574,7 @@ dependencies = [
  "image",
  "image-webp",
  "jxl-oxide",
+ "jxl-render",
  "kamadak-exif",
  "libheif-rs",
  "log",

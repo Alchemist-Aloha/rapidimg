@@ -84,6 +84,10 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 4. `limit_size` downsamples anything over `MAX_TEXTURE` (16384 px) once.
 5. RGBA → BGRA in place (GPUI `RenderImage` is BGRA).
 
+JPEG XL: jxl-oxide renders float planes on rayon's global pool. `jxl_rgba` converts them to
+RGBA8 in parallel rows. jxl-oxide's own `ImageStream` does that one sample at a time and takes
+~250 ms for 24 MP. Orientation, CMYK and integer planes still go through the stream.
+
 Animations (GIF, APNG, animated WebP) come back as fully composited frames
 (`Decoded::more`), capped at `MAX_ANIM_BYTES`; the viewer advances `frame` on a timer task.
 

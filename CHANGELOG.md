@@ -12,6 +12,8 @@ All notable changes to this project are documented here. Format:
   instead of after it. For a 24 MP image (release build, median), JPEG, PNG and AVIF are on
   screen when the window appears (JPEG 287 → 225 ms, PNG 396 → 208 ms, AVIF 407 → 228 ms).
   WebP, JXL and HEIC are each about 190 ms sooner.
+- JPEG XL decodes about 2.5× faster (24 MP: 423 → 170 ms) by converting jxl-oxide's float
+  planes to RGBA in parallel instead of through its single-threaded sample stream.
 
 ### Added
 

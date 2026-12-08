@@ -34,6 +34,8 @@ png = "0.18"
 image = { version = "0.25", default-features = false, features = ["gif", "png", "bmp", "tiff", "ico"] }
 image-webp = "0.2"
 jxl-oxide = "0.12"
+# jxl-oxide's render planes, for the parallel RGBA fast path (same version jxl-oxide uses).
+jxl-render = "0.12"
 avif-decode = { version = "3", default-features = false }
 heic-rs = "0.1.5"
 zune-qoi = "0.5"

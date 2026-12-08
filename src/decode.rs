@@ -292,11 +292,17 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
                 .read(Cursor::new(b))
                 .map_err(|e| anyhow!("jxl: {e}"))?;
             let render = img.render_frame(0).map_err(|e| anyhow!("jxl: {e}"))?;
-            let mut stream = render.stream();
-            let (w, h, c) = (stream.width(), stream.height(), stream.channels() as usize);
-            let mut buf = vec![0u8; w as usize * h as usize * c];
-            stream.write_to_buffer(&mut buf);
-            rgba(w, h, expand(buf, c), "JPEG XL")
+            let (w, h) = (img.width(), img.height());
+            match jxl_rgba(&render, w, h) {
+                Some(px) => rgba(w, h, px, "JPEG XL"),
+                None => {
+                    let mut stream = render.stream();
+                    let (w, h, c) = (stream.width(), stream.height(), stream.channels() as usize);
+                    let mut buf = vec![0u8; w as usize * h as usize * c];
+                    stream.write_to_buffer(&mut buf);
+                    rgba(w, h, expand(buf, c), "JPEG XL")
+                }
+            }
         }
         Fmt::Avif => {
             let img = avif_decode::Decoder::from_avif(b)?.to_image()?;
@@ -674,6 +680,52 @@ fn expand(px: Vec<u8>, channels: usize) -> Vec<u8> {
     }
 }
 
+/// JXL render -> RGBA8 in parallel rows. jxl-oxide's `ImageStream` converts one sample at a
+/// time on one thread (~250 ms for 24 MP). Covers the common case: no orientation, gray or
+/// RGB float planes the size of the image, optional float alpha, no black channel. `None`
+/// means "use the stream".
+fn jxl_rgba(render: &jxl_oxide::Render, w: u32, h: u32) -> Option<Vec<u8>> {
+    use jxl_render::ImageBuffer;
+    let (w, h) = (w as usize, h as usize);
+    let plane = |b| -> Option<&jxl_oxide::AlignedGrid<f32>> {
+        fn f32_grid(b: &ImageBuffer) -> Option<&jxl_oxide::AlignedGrid<f32>> {
+            match b {
+                ImageBuffer::F32(g) => Some(g),
+                _ => None,
+            }
+        }
+        f32_grid(b).filter(|g| g.width() == w && g.height() == h)
+    };
+    let (ecs, extra) = render.extra_channels();
+    if render.orientation() != 1 || ecs.iter().any(|e| e.is_black()) {
+        return None;
+    }
+    let color: Vec<_> = render
+        .color_channels()
+        .iter()
+        .map(plane)
+        .collect::<Option<_>>()?;
+    let [r, g, b] = match color[..] {
+        [y] => [y, y, y],
+        [r, g, b] => [r, g, b],
+        _ => return None,
+    };
+    let alpha = match ecs.iter().position(|e| e.is_alpha()) {
+        Some(i) => Some(plane(extra.get(i)?)?),
+        None => None,
+    };
+    let q = |v: f32| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    let mut out = vec![0u8; w * h * 4];
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let (rr, gr, br) = (r.get_row(y), g.get_row(y), b.get_row(y));
+        let ar = alpha.map(|a| a.get_row(y));
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = [q(rr[x]), q(gr[x]), q(br[x]), ar.map_or(255, |a| q(a[x]))];
+        }
+    });
+    Some(out)
+}
+
 fn rgba_to_bgra(px: &mut [u8]) {
     px.par_chunks_mut(4 * 4096).for_each(|c| {
         c.as_chunks_mut::<4>()
@@ -768,6 +820,21 @@ mod tests {
         assert_eq!((r[0], r[4]), (2, 1));
         let (r, _, _) = orient(&px, 2, 1, 2);
         assert_eq!((r[0], r[4]), (2, 1));
+    }
+
+    #[test]
+    fn jxl_fast_path_matches_stream() {
+        let b = std::fs::read("tests/fixtures/lossy_64x48.jxl").unwrap();
+        let img = jxl_oxide::JxlImage::builder()
+            .read(Cursor::new(&b))
+            .unwrap();
+        let render = img.render_frame(0).unwrap();
+        let fast = jxl_rgba(&render, img.width(), img.height()).expect("fast path applies");
+        let mut stream = render.stream();
+        let c = stream.channels() as usize;
+        let mut buf = vec![0u8; (stream.width() * stream.height()) as usize * c];
+        stream.write_to_buffer(&mut buf);
+        assert_eq!(fast, expand(buf, c));
     }
 
     #[test]
