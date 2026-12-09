@@ -21,7 +21,7 @@ Every key is optional.
 | `general.start_fullscreen` | `false` | Open fullscreen |
 | `general.sort_by` | `"natural"` | `natural`, `name`, `modified`, `created` (birth time; mtime where unavailable, e.g. archives), `size`, `random` |
 | `general.sort_descending` | `false` | Reverse the order |
-| `general.include_archives` | `true` | Archives count as sibling folders; a folder holding only archives opens the first |
+| `general.include_archives` | `true` | Archives count as folders in folder jumps and the gallery folder tree; a folder holding only archives opens the first |
 | `general.borderless` | `false` | Request no decorations (tiling compositors) |
 | `general.launch_view` | `"image"` | View a folder or archive opens in at launch: `image` (first image) or `gallery` (thumbnail grid). `--gallery` always opens the grid, and an image file always opens in image view |
 | `view.default_size` | `"shrink"` | Size of each new image: `shrink` (fit, never upscale), `fit`, `fit_width`, `fit_height`, `fill` (cover), `actual` (100%) |
@@ -87,7 +87,7 @@ trash = []            # unbind
 | --- | --- | --- |
 | `next` / `prev` | `right` `l` `space` `pagedown` / `left` `h` `backspace` `pageup` | Gallery: move selection |
 | `first` / `last` | `home` `g g` / `end` `shift-g` | |
-| `next_folder` / `prev_folder` | `]` `shift-right` / `[` `shift-left` | Ignores `folder_boundary` |
+| `next_folder` / `prev_folder` | `]` `shift-right` / `[` `shift-left` | Ignores `folder_boundary`. Walks the folder tree in order: a folder, then its sub-folders and archives, then its next sibling; folders without images are skipped. Stays inside your home folder (or `/mnt/<disk>`-style top folder) |
 | `zoom_in` / `zoom_out` | `+` `=` / `-` `_` | |
 | `fit` / `actual` | `f` / `1` `0` | Double-click toggles 100% ↔ `view.default_size` |
 | `pan_left` `pan_right` `pan_up` `pan_down` | `a` `d` `w` `s`, `ctrl-arrows` | Left-drag pans |

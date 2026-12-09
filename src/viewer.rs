@@ -6,6 +6,7 @@
 //! from a folder the user already left are dropped. See `docs/architecture.md`.
 
 mod settings;
+mod tree;
 
 use crate::cache::{ByteLru, Weigh};
 use crate::config::{
@@ -24,7 +25,9 @@ use futures::channel::oneshot;
 use futures::future::{Either, ready};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, h_flex, v_flex};
+use gpui_kit::component::Sizable;
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -36,6 +39,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 
 const THUMB: u32 = 256;
+/// A canvas wait shorter than this shows no loading indicator (cache hits and fast decodes).
+const LOADING_DELAY_MS: u64 = 150;
 /// Gallery grid side inset and the smallest gap between cards (logical px).
 const GRID_INSET: f32 = 12.;
 const GRID_MIN_GAP: f32 = 8.;
@@ -167,6 +172,17 @@ enum Msg {
     Config(Result<Config, String>),
     /// A settings-page write finished.
     Saved(Option<String>),
+    /// The target of a folder jump that had no preloaded listing (`None`: no such folder).
+    Jump {
+        epoch: u64,
+        forward: bool,
+        target: Option<PathBuf>,
+    },
+    /// One folder of the gallery tree listed (see `viewer::tree`).
+    Tree {
+        dir: PathBuf,
+        children: Vec<source::Node>,
+    },
     /// A sibling folder preloaded near a folder boundary (see `Viewer::preload_folder`).
     Folder {
         epoch: u64,
@@ -279,6 +295,11 @@ pub struct Viewer {
     gallery: bool,
     gallery_scroll: UniformListScrollHandle,
     gallery_cols: usize,
+    /// Canvas loading indicator: the entry key being waited for, and its show delay. The
+    /// indicator appears once the timer has run (`None`), so fast decodes never flash it.
+    wait: Option<(String, Option<Task<()>>)>,
+    /// Gallery folder tree panel.
+    tree: tree::FolderTree,
     /// Gallery card size slider (top bar popover).
     tile_slider: Entity<SliderState>,
     /// Card size while the slider is dragged; saved to `view.gallery_tile_size` on release.
@@ -469,6 +490,8 @@ impl Viewer {
             gallery: matches!(&boot.0, Launch::Gallery(_)),
             gallery_scroll: UniformListScrollHandle::new(),
             gallery_cols: 6,
+            wait: None,
+            tree: Default::default(),
             tile_slider,
             tile_drag: None,
             show_info: false,
@@ -775,6 +798,9 @@ impl Viewer {
             self.pending_drop.extend(evicted.into_iter().map(|t| t.0));
             self.start_thumbs();
         }
+        if old.general.include_archives != c.general.include_archives {
+            self.reset_tree();
+        }
         if reset_preload {
             self.preload_revision.fetch_add(1, Relaxed);
             self.folders = [None, None];
@@ -854,6 +880,7 @@ impl Viewer {
             self.shown = None;
             self.error = Some(format!("No images in {}", self.source.source_label()));
         }
+        self.reveal_in_tree();
     }
 
     fn on_msg(&mut self, msg: Msg, cx: &mut Context<Self>) {
@@ -970,6 +997,16 @@ impl Viewer {
                 log::error!("saving settings failed: {e}");
                 self.toast("Couldn't save settings".into(), None, cx);
             }
+            Msg::Jump {
+                epoch,
+                forward,
+                target,
+            } => {
+                if epoch == self.epoch {
+                    self.finish_jump(forward, target, cx);
+                }
+            }
+            Msg::Tree { dir, children } => self.tree_listed(dir, children, cx),
             Msg::Folder {
                 epoch,
                 revision,
@@ -1184,7 +1221,8 @@ impl Viewer {
                 return done(None);
             }
             let archives = cfg.general.include_archives;
-            let Some(path) = source::sibling_container(&from, forward, archives) else {
+            let root = source::tree_root(&from);
+            let Some(path) = source::neighbor_container(&from, forward, archives, &root) else {
                 return done(None);
             };
             let mut opened = match source::preload_location(&path, archives) {
@@ -1599,8 +1637,23 @@ impl Viewer {
             }
             return self.flash_edge(&label, cx);
         }
-        let loc = from.to_path_buf();
-        match source::sibling_container(&loc, forward, self.cfg.general.include_archives) {
+        // The tree walk can list many folders; find the target on the pool.
+        let (tx, epoch, from) = (self.tx.clone(), self.epoch, from.to_path_buf());
+        let archives = self.cfg.general.include_archives;
+        self.pool.spawn(move || {
+            let root = source::tree_root(&from);
+            let target = source::neighbor_container(&from, forward, archives, &root);
+            let _ = tx.unbounded_send(Msg::Jump {
+                epoch,
+                forward,
+                target,
+            });
+        });
+    }
+
+    /// The pool found (or did not find) the folder a jump goes to.
+    fn finish_jump(&mut self, forward: bool, target: Option<PathBuf>, cx: &mut Context<Self>) {
+        match target {
             Some(next) => {
                 let label = next
                     .file_name()
@@ -2585,7 +2638,8 @@ impl Viewer {
             self.tile_slider
                 .update(cx, |s, cx| s.set_value(saved, window, cx));
         }
-        let (cols, gap) = grid(f32::from(width), tile);
+        let tree_w = self.tree_width(width);
+        let (cols, gap) = grid(f32::from(width - tree_w), tile);
         if self.gallery_cols != cols {
             self.gallery_cols = cols;
             self.gallery_scroll
@@ -2687,8 +2741,8 @@ impl Viewer {
         )
         .track_scroll(&self.gallery_scroll)
         .flex_1()
-        .min_h_0()
-        .w_full();
+        .min_w_0()
+        .h_full();
         v_flex()
             .size_full()
             .child(
@@ -2720,11 +2774,44 @@ impl Viewer {
                     .child(
                         h_flex()
                             .gap_1()
+                            .child(
+                                material::icon_button(
+                                    "folder-tree-toggle",
+                                    if self.tree.open {
+                                        "Hide folders"
+                                    } else {
+                                        "Show folders"
+                                    },
+                                    if self.tree.open {
+                                        IconName::PanelLeftClose
+                                    } else {
+                                        IconName::PanelLeftOpen
+                                    },
+                                    &p,
+                                    self.tree.open,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.tree.open = !v.tree.open;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
                             .child(self.tile_size_popover(&p, tile, cx))
                             .child(self.viewer_tools(&p, cx)),
                     ),
             )
-            .child(list)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .when(tree_w > px(0.), |d| {
+                        d.child(self.render_tree(&p, tree_w, cx))
+                    })
+                    .child(list),
+            )
             .into_any_element()
     }
 
@@ -3336,6 +3423,28 @@ impl Render for Viewer {
         } else {
             self.render_canvas(&p, window)
         };
+        let waiting = (!self.gallery && self.error.is_none() && !self.entries.is_empty())
+            .then(|| self.key(self.index))
+            .filter(|k| self.shown.as_ref().is_none_or(|s| &s.key.0 != k));
+        match waiting {
+            Some(k) if self.wait.as_ref().is_none_or(|w| w.0 != k) => {
+                let delay = cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(LOADING_DELAY_MS))
+                        .await;
+                    let _ = this.update(cx, |v, cx| {
+                        if let Some(w) = &mut v.wait {
+                            w.1 = None;
+                        }
+                        cx.notify();
+                    });
+                });
+                self.wait = Some((k, Some(delay)));
+            }
+            Some(_) => {}
+            None => self.wait = None,
+        }
+        let spinner = self.wait.as_ref().is_some_and(|w| w.1.is_none());
         let message = self.error.clone().or_else(|| {
             (self.loading_source && self.entries.is_empty()).then(|| "Loading…".into())
         });
@@ -3518,6 +3627,36 @@ impl Render for Viewer {
                                 } else {
                                     pill(&p).child(m)
                                 }),
+                        )
+                    })
+                    .when(spinner, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    // M3 contained loading indicator: readable over any photo.
+                                    div()
+                                        .size(px(56.))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(p.surface_container_high)
+                                        .shadow_md()
+                                        .child(
+                                            ProgressCircle::new("canvas-loading")
+                                                .loading(true)
+                                                .color(p.primary)
+                                                .with_size(gpui_kit::component::Size::Size(px(
+                                                    48.,
+                                                )))
+                                                .accessibility_label("Loading image"),
+                                        ),
+                                ),
                         )
                     })
                     .when_some(self.render_toolbar(&p, window, cx), |d, toolbar| {

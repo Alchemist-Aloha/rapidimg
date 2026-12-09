@@ -9,7 +9,7 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 | --- | --- | --- |
 | `main.rs` | CLI, logging init, decode thread pool, GPUI app/window, `--decode-check` canary | everything |
 | `viewer.rs` | View state, scheduler (request/prefetch/cancel), texture cache, rendering, input actions | all modules |
-| `source.rs` | `MediaSource` trait, `DirSource`, `ArchiveSource`, sorting, sibling-folder lookup | `config` |
+| `source.rs` | `MediaSource` trait, `DirSource`, `ArchiveSource`, sorting, folder-tree listing (`tree_children`, `tree_root`) and folder-jump walk (`neighbor_container`) | `config` |
 | `decode.rs` | Magic-byte sniffing, per-format decoders, EXIF, orientation, resize, animation frames | `config`, `source` |
 | `cache.rs` | `ByteLru`: byte-bounded LRU with pinning, returns evicted values | — |
 | `palette.rs` | Color schemes (Noctalia, KDE `kdeglobals`, GNOME, built-ins), Material 3 role mapping, gpui-kit theme push | `config` |
@@ -69,14 +69,15 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 - **Folder preload:** with the `next_folder` boundary, `prefetch` calls `preload_folder` when
   within a nonzero preset or configured neighbor distance of a folder edge. Streamed tar and
   solid archives are opened only on demand.
-  A pool job finds the sibling (`sibling_container`), lists and sorts it, and replies with
+  A pool job finds the neighbour (`neighbor_container`: pre-order over `tree_children` under
+  `tree_root`, archives as leaf folders, at most 2048 folder listings per jump), lists and sorts it, and replies with
   `Msg::Folder`. The listing goes into `Viewer::folders` (previous [0] / next [1]), stamped
   with the location it neighbours. If the arrival image (first, or last going back) is not cached,
   `request_entry` decodes its screen copy. Its cache key carries the sibling's location, so it sits
   in the shared cache. `jump_folder` takes a matching listing and skips the scan:
   `leave_source` → `Msg::Opened` → a cache hit. It then rescans to pick up changes, except
-  with random sort, which would reshuffle the order. Otherwise it falls back to the synchronous
-  sibling lookup and `open()`. `leave_source` and sort/archive config changes clear the slots;
+  with random sort, which would reshuffle the order. Otherwise a pool job runs the same walk and
+  replies with `Msg::Jump`, which calls `open()` (or flashes "No next folder"). `leave_source` and sort/archive config changes clear the slots;
   the epoch makes in-flight preload replies stale.
 - **Small UI-thread work** (rotate/flip re-layout of pixels) uses `cx.background_spawn`.
 - **Watcher thread (`notify`):** one watcher covers `~/.config/rapidimg/` (config and
@@ -96,7 +97,9 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 | --- | --- | --- |
 | `Opened` / `OpenFailed` / `Rescan` | open/rescan jobs, folder watcher | new listing |
 | `Image` / `Thumb` | decode jobs | cache + display |
-| `Folder` | folder preload job | keep the sibling listing; decode its arrival image into the cache |
+| `Folder` | folder preload job | keep the neighbour listing; decode its arrival image into the cache |
+| `Jump` | folder-jump job (no preloaded listing) | open the target folder or archive |
+| `Tree` | gallery tree listing job | store one folder's children; rebuild the tree rows |
 | `Theme` | watcher | `reload_theme` |
 | `Config(Result)` | watcher | `apply_config` (or one error toast) |
 | `Saved(Option<err>)` | settings write job | re-arm watcher after first save, or error toast |
@@ -200,6 +203,10 @@ thumbnails are pinned. Evicted textures go through `pending_drop` → `window.dr
   `RapidImgCapture` (nothing bound) while a rebind waits, so the keystroke reaches
   `on_key_down`. `keys::bind` clears and rebuilds the whole keymap on config changes,
   including gpui-kit's `PopupMenu` keys for the settings dropdowns.
+- `viewer::tree` owns the gallery folder panel: listed children per folder, the expanded set and
+  flattened rows (rebuilt only when a listing or expansion changes, rendered by `uniform_list`).
+  `source_ready` reveals each newly opened location by expanding its ancestors from `tree_root`.
+  Collapsing drops that folder's listing, so the next expand re-lists it on the pool.
 - `viewer::settings` renders only the selected page, with a scroll handle separate from the rail.
   The rail can collapse to icons without unmounting the page or resetting its scroll.
   Keyboard traversal stays in the dialog; capturing a shortcut returns focus to its binding.

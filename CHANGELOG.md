@@ -12,6 +12,8 @@ All notable changes to this project are documented here. Format:
 - SVG and SVGZ vector images (resvg). They render at the size the screen needs, re-render at up to 4096 px when you zoom in, and show the document's own size in the info panel. Text uses the system fonts.
 - New setting `general.launch_view` (Settings → Viewing → "Open folders and archives in") picks whether a folder or archive opens in image view or the thumbnail grid. `--gallery` still forces the grid.
 - The toolbar has a button that cycles how it shows: on mouse movement, always, or hidden until the `toggle_pill` key (`B`). The choice is saved as `toolbar.show`.
+- The image view shows a loading indicator in the middle of the canvas while the current image is still decoding (after 150 ms, so cached and fast images never flash it).
+- The gallery has a folder tree panel. It opens with the current folder or archive and its parents expanded; any folder can be collapsed or expanded, and clicking a folder or archive opens it. Archives appear as folders. The top bar's panel button hides it for the session.
 - A card-size slider in the gallery's top bar resizes thumbnail cards (96–256 px), saved as `view.gallery_tile_size`.
 - The Information panel and floating card have a header button that switches between the two styles (saved as `overlay.style`).
 - **Settings → Performance → Memory aggressiveness** changes image and thumbnail cache sizes and neighbor preloading live. Low uses less RAM; High keeps more images ready for browsing.
@@ -35,6 +37,7 @@ All notable changes to this project are documented here. Format:
 
 ### Fixed
 
+- Next/previous folder treats archives like folders: archives and sub-folders inside a folder come after its own images and before the next sibling folder, and going back returns through them. Folders without images are passed through instead of ending the jump. The search no longer runs on the UI thread.
 - A decoder crash on a malformed file no longer closes the app; the file shows a decode error instead. Files of 13–15 bytes that look like AVIF/HEIF (`ftyp`) crashed the format sniffer.
 - JPEGs wider or taller than 16384 px (long panoramas) failed with "width limit"; they are now downscaled like other formats.
 - An archive entry whose header claims an absurd size (a corrupt or crafted zip, tar or 7z) made rapidimg abort while reserving memory; it is now an error.

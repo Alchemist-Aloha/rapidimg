@@ -14,7 +14,14 @@ use std::borrow::Cow;
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
-    [Keyboard, LayoutGrid, MousePointer, Pin, PictureInPicture2]
+    [
+        Archive,
+        Keyboard,
+        LayoutGrid,
+        MousePointer,
+        Pin,
+        PictureInPicture2
+    ]
 );
 
 /// Component defaults plus the keyboard symbol used in Settings.

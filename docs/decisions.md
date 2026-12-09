@@ -3,6 +3,16 @@
 Short records of choices that differ from `specs.md` or that a future reader would question.
 Newest first. Add an entry whenever you deviate from the spec or pick between real options.
 
+## 2026-12-09: Folder jumps follow the folder tree's pre-order
+
+The spec jumps to the next sibling directory. Sibling-only jumps skipped a folder's own
+archives and sub-folders, and could not return from an archive to the folder holding it. Jumps
+now walk the same tree the gallery panel shows, in pre-order, so archives behave exactly like
+folders. The walk stops at the home folder (or a `/mnt/<disk>`-style second-level folder outside
+home) instead of the parent, and gives up after 2048 folder listings to bound image-less trees
+and symlink loops. The alternative, a recursive "has images anywhere below" check per sibling,
+costs a full subtree scan for every candidate.
+
 ## 2026-12-09: In-place toggles save to the config; snackbar action uses its own ink
 
 The toolbar show-mode button and the Information dock/float switch write `toolbar.show` and

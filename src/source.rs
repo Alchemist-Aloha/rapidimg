@@ -545,24 +545,148 @@ fn child_containers(dir: &Path, include_archives: bool) -> Vec<PathBuf> {
     v
 }
 
-/// The next (`forward`) or previous sibling folder/archive of `location` that holds images.
-pub fn sibling_container(
+/// A folder-tree node: a sub-directory, or an archive (always a leaf).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    pub path: PathBuf,
+    pub archive: bool,
+}
+
+/// Non-hidden sub-directories of `dir`, and its archives when `include_archives`, in natural
+/// order. Shared by the gallery folder tree and folder jumps so both use one order.
+pub fn tree_children(dir: &Path, include_archives: bool) -> std::io::Result<Vec<Node>> {
+    let mut v: Vec<Node> = std::fs::read_dir(dir)?
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|e| {
+            let path = e.path();
+            if path.is_dir() {
+                Some(Node {
+                    path,
+                    archive: false,
+                })
+            } else if include_archives && is_archive_path(&path) && path.is_file() {
+                Some(Node {
+                    path,
+                    archive: true,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    v.sort_by(|a, b| {
+        natord::compare_ignore_case(&a.path.to_string_lossy(), &b.path.to_string_lossy())
+    });
+    Ok(v)
+}
+
+/// Where folder jumps and the gallery tree stop climbing: the home directory for locations
+/// inside it, otherwise the location's second-level ancestor (e.g. `/mnt/disk`).
+pub fn tree_root(location: &Path) -> PathBuf {
+    if let Some(home) = dirs::home_dir().filter(|h| location.starts_with(h)) {
+        return home;
+    }
+    location
+        .ancestors()
+        .filter(|a| a.components().count() <= 3)
+        .find(|a| a != &location)
+        .unwrap_or(Path::new("/"))
+        .to_path_buf()
+}
+
+/// Most directories one folder jump lists before giving up; bounds walks through large
+/// image-less trees and symlink loops.
+const JUMP_BUDGET: usize = 2048;
+
+/// The next (`forward`) or previous folder or archive holding images, in the folder tree's
+/// pre-order under `root`: a folder's own images come before its sub-folders and archives,
+/// which are visited like folders.
+pub fn neighbor_container(
     location: &Path,
     forward: bool,
     include_archives: bool,
+    root: &Path,
 ) -> Option<PathBuf> {
-    let parent = location.parent()?;
-    let sibs = child_containers(parent, include_archives);
-    let pos = sibs.iter().position(|p| p == location);
-    match (pos, forward) {
-        (Some(i), true) => sibs.get(i + 1).cloned(),
-        (Some(i), false) => i.checked_sub(1).and_then(|j| sibs.get(j).cloned()),
-        (None, true) => sibs.into_iter().find(|p| {
-            natord::compare_ignore_case(&p.to_string_lossy(), &location.to_string_lossy()).is_gt()
-        }),
-        (None, false) => sibs.into_iter().rev().find(|p| {
-            natord::compare_ignore_case(&p.to_string_lossy(), &location.to_string_lossy()).is_lt()
-        }),
+    // Outside the root, walk only the location's own folder.
+    let root = if location.starts_with(root) && location != root {
+        root
+    } else {
+        location.parent()?
+    };
+    let mut budget = JUMP_BUDGET;
+    // Once the budget is spent every folder looks empty, so the walk only climbs and ends.
+    let mut kids = |dir: &Path| {
+        if budget == 0 {
+            return Vec::new();
+        }
+        budget -= 1;
+        tree_children(dir, include_archives).unwrap_or_default()
+    };
+    let after = |sibs: Vec<Node>, cur: &Path, forward: bool| -> Option<Node> {
+        let ord = |n: &Node| {
+            natord::compare_ignore_case(&n.path.to_string_lossy(), &cur.to_string_lossy())
+        };
+        match (sibs.iter().position(|n| n.path == cur), forward) {
+            (Some(i), true) => sibs.get(i + 1).cloned(),
+            (Some(i), false) => i.checked_sub(1).map(|j| sibs[j].clone()),
+            // The location vanished or is hidden: its place by name.
+            (None, true) => sibs.into_iter().find(|n| ord(n).is_gt()),
+            (None, false) => sibs.into_iter().rev().find(|n| ord(n).is_lt()),
+        }
+    };
+    let mut node = Node {
+        path: location.to_path_buf(),
+        archive: is_archive_path(location) && location.is_file(),
+    };
+    loop {
+        node = if forward {
+            let first = if node.archive {
+                None
+            } else {
+                kids(&node.path).into_iter().next()
+            };
+            match first {
+                Some(n) => n,
+                None => {
+                    let mut cur = node.path.clone();
+                    loop {
+                        if cur == root {
+                            return None;
+                        }
+                        let parent = cur.parent()?.to_path_buf();
+                        if let Some(n) = after(kids(&parent), &cur, true) {
+                            break n;
+                        }
+                        cur = parent;
+                    }
+                }
+            }
+        } else {
+            if node.path == root {
+                return None;
+            }
+            let parent = node.path.parent()?.to_path_buf();
+            match after(kids(&parent), &node.path, false) {
+                // The previous sibling's last descendant precedes us in pre-order.
+                Some(mut n) => {
+                    while !n.archive {
+                        match kids(&n.path).pop() {
+                            Some(c) => n = c,
+                            None => break,
+                        }
+                    }
+                    n
+                }
+                None => Node {
+                    path: parent,
+                    archive: false,
+                },
+            }
+        };
+        if node.archive || has_images(&node.path, false) {
+            return Some(node.path);
+        }
     }
 }
 
@@ -686,19 +810,34 @@ mod tests {
         }
         std::fs::write(d.join("b/readme.txt"), b"").unwrap();
         std::fs::write(d.join("z.cbz"), b"").unwrap();
-        assert_eq!(
-            sibling_container(&d.join("a"), true, false),
-            Some(d.join("c"))
-        );
-        assert_eq!(
-            sibling_container(&d.join("c"), true, true),
-            Some(d.join("z.cbz"))
-        );
-        assert_eq!(
-            sibling_container(&d.join("c"), false, true),
-            Some(d.join("a"))
-        );
-        assert_eq!(sibling_container(&d.join("a"), false, true), None);
+        let next = |from: &str, fwd, ar| neighbor_container(&d.join(from), fwd, ar, &d);
+        assert_eq!(next("a", true, false), Some(d.join("c")));
+        assert_eq!(next("c", true, true), Some(d.join("z.cbz")));
+        assert_eq!(next("c", false, true), Some(d.join("a")));
+        assert_eq!(next("a", false, true), None);
+        assert_eq!(next("z.cbz", true, true), None);
+
+        // Archives and sub-folders inside a folder come right after the folder's own images,
+        // and before its next sibling; going back returns through them to the folder.
+        std::fs::create_dir_all(d.join("a/sub")).unwrap();
+        std::fs::write(d.join("a/sub/1.png"), b"").unwrap();
+        std::fs::write(d.join("a/vol.cbz"), b"").unwrap();
+        assert_eq!(next("a", true, true), Some(d.join("a/sub")));
+        assert_eq!(next("a/sub", true, true), Some(d.join("a/vol.cbz")));
+        assert_eq!(next("a/vol.cbz", true, true), Some(d.join("c")));
+        assert_eq!(next("c", false, true), Some(d.join("a/vol.cbz")));
+        assert_eq!(next("a/sub", false, true), Some(d.join("a")));
+        assert_eq!(next("a", true, false), Some(d.join("a/sub")));
+        assert_eq!(next("a/sub", true, false), Some(d.join("c")));
+
+        let kids = tree_children(&d, true).unwrap();
+        let names: Vec<_> = kids
+            .iter()
+            .map(|n| (n.path.file_name().unwrap(), n.archive))
+            .collect();
+        assert_eq!(names.len(), 5);
+        assert_eq!(names[4], (std::ffi::OsStr::new("z.cbz"), true));
+        assert!(tree_children(&d, false).unwrap().iter().all(|n| !n.archive));
     }
 
     #[test]
