@@ -19,10 +19,10 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 
 ## Startup
 
-1. `main` loads the config, builds the decode pool and calls `viewer::boot`.
-2. For an image or archive path without `--gallery`, `boot` prepares the first displayable
-   image on the pool while GPUI starts. For an archive this includes opening and sorting its
-   entries. RAW starts with its configured preview or full development.
+1. `main` loads the config, builds the decode pool and calls `viewer::boot`. A folder or archive
+   path starts in the gallery only with `--gallery` or `general.launch_view = "gallery"`.
+2. Otherwise `boot` prepares the first displayable image on the pool while GPUI starts. For a
+   folder or archive this includes opening and sorting its entries. RAW starts with its configured preview or full development.
 3. GPUI awaits the pool's one-shot result without blocking its event loop, then opens the
    window. Its first frame uses the prepared image or the open/decode error. Window creation,
    including GPUI's surface-dependent GPU setup, follows the decode.

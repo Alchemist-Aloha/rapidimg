@@ -113,6 +113,17 @@ overshoots the window edge, which is clamped only at render.
 Opacity settings are integer percentages, not floats. `toml_edit` would otherwise write f32
 round-off such as `0.8999999761581543` into the user's file.
 
+## 2026-12-08: folders open in image view by default (`general.launch_view`)
+
+`specs.md` allows either view for `rapidimg <dir>` ("starts in gallery mode or on the first
+image"); 0.1.0 and 0.2.0 started folders in the gallery.
+
+- **Image view is now the default.** At the user's request, a folder or archive opens on its first
+  image, the same as an archive did before.
+- **`launch_view = "gallery"`** restores the grid for both folders and archives.
+- **`--gallery`** forces the grid regardless, and an image file always opens in image view.
+- **Launch only:** the setting is read once in `main`, before the window exists.
+
 ## 2026-12-08: `ashpd` stays on 0.13 in the 0.2.0 dependency upgrade
 
 Every other direct dependency moved to its newest release. `ashpd` 0.14 is out, but

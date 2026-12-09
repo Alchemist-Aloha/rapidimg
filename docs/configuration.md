@@ -5,6 +5,7 @@ Every key is optional.
 
 - **Live reload:** the file is watched. Saving it applies the change without a restart, except
   `performance.*`, `general.start_fullscreen` and `general.borderless`, which need a restart.
+  `general.launch_view` only matters at launch.
 - **Invalid file:** at startup it is logged and defaults apply. While running it is logged and
   toasted once, and the current settings stay.
 - **Settings page (`Ctrl+,`):** edits the common keys and writes them back to this file. It
@@ -19,6 +20,7 @@ Every key is optional.
 | `general.sort_descending` | `false` | Reverse the order |
 | `general.include_archives` | `true` | Archives count as sibling folders; a folder holding only archives opens the first |
 | `general.borderless` | `false` | Request no decorations (tiling compositors) |
+| `general.launch_view` | `"image"` | View a folder or archive opens in at launch: `image` (first image) or `gallery` (thumbnail grid). `--gallery` always opens the grid, and an image file always opens in image view |
 | `view.default_size` | `"shrink"` | Size of each new image: `shrink` (fit, never upscale), `fit`, `fit_width`, `fit_height`, `fill` (cover), `actual` (100%) |
 | `view.full_resolution_delay_ms` | `0` | Pause on an image before its full resolution replaces the screen-size copy. `0` (default) disables the timer, so full resolution loads only when you zoom in or go to 100% |
 | `overlay.trigger` | `"toggle"` | When Information shows: `toggle` (the key turns it on and off), `mouse` (a temporary card on movement; the key pins it), `hold` (while the key is held) |

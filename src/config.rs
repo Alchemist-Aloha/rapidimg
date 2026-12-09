@@ -174,6 +174,18 @@ pub struct General {
     pub sort_descending: bool,
     pub include_archives: bool,
     pub borderless: bool,
+    /// View a folder or archive opens in at launch (`--gallery` always opens the grid).
+    pub launch_view: LaunchView,
+}
+
+/// Which view a folder or archive given on the command line opens in.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchView {
+    /// The first image, full window.
+    Image,
+    /// The thumbnail grid.
+    Gallery,
 }
 
 impl Default for General {
@@ -184,6 +196,7 @@ impl Default for General {
             sort_descending: false,
             include_archives: true,
             borderless: false,
+            launch_view: LaunchView::Image,
         }
     }
 }
@@ -459,6 +472,7 @@ mod tests {
             r#"
 [general]
 sort_by = "modified"
+launch_view = "gallery"
 [navigation]
 folder_boundary = "wrap"
 scroll_action = "navigate"
@@ -482,6 +496,8 @@ next = ["n"]
         )
         .unwrap();
         assert_eq!(c.general.sort_by, SortBy::Modified);
+        assert_eq!(c.general.launch_view, LaunchView::Gallery);
+        assert_eq!(Config::default().general.launch_view, LaunchView::Image);
         assert_eq!(c.navigation.folder_boundary, Boundary::Wrap);
         assert_eq!(c.raw.mode, RawMode::PreviewOnly);
         assert_eq!(c.raw.decode_delay_ms, 150);

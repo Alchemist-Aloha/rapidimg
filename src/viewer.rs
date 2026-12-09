@@ -7,8 +7,8 @@
 
 use crate::cache::{ByteLru, Weigh};
 use crate::config::{
-    self, Boundary, CanvasBg, Config, DisplaySize, DockSide, Edit, InfoStyle, OverlayTrigger,
-    RawMode, ScrollAction, SortBy, ThemeMode, ToolbarShow,
+    self, Boundary, CanvasBg, Config, DisplaySize, DockSide, Edit, InfoStyle, LaunchView,
+    OverlayTrigger, RawMode, ScrollAction, SortBy, ThemeMode, ToolbarShow,
 };
 use crate::decode::{self, ImageInfo, Stage, Want};
 use crate::keys::{self, *};
@@ -2993,6 +2993,18 @@ impl Viewer {
                 c.view.default_size,
                 SIZES,
                 |c, v| c.view.default_size = v,
+                p,
+                cx,
+            ))
+            .child(Self::choice_row(
+                "Open folders and archives in",
+                ["general", "launch_view"],
+                c.general.launch_view,
+                &[
+                    (LaunchView::Image, "Image view"),
+                    (LaunchView::Gallery, "Gallery"),
+                ],
+                |c, v| c.general.launch_view = v,
                 p,
                 cx,
             ))

@@ -6,6 +6,14 @@ All notable changes to this project are documented here. Format:
 
 ## [Unreleased]
 
+### Added
+
+- New setting `general.launch_view` (Settings → Viewing → "Open folders and archives in") picks whether a folder or archive opens in image view or the thumbnail grid. `--gallery` still forces the grid.
+
+### Changed
+
+- Opening a folder now starts on its first image instead of the thumbnail grid. Set `general.launch_view = "gallery"` for the old behavior.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

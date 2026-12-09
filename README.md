@@ -31,8 +31,12 @@ replaces it after you stay on the photo for a moment.
 ```sh
 rapidimg photo.jpg      # show the photo, then browse the rest of its folder
 rapidimg comic.cbz      # page through a zip or comic, no extracting
-rapidimg ~/Pictures     # open a folder as a thumbnail grid
+rapidimg ~/Pictures     # open a folder at its first image
+rapidimg -g ~/Pictures  # open it as a thumbnail grid instead
 ```
+
+To always open folders and archives in the thumbnail grid, change Settings → Viewing →
+"Open folders and archives in".
 
 rapidimg appears in your file manager's "Open With" list for images and archives. It doesn't
 make itself the default for zip files, so your archive tool keeps them unless you choose

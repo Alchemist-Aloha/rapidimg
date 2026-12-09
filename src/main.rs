@@ -136,10 +136,10 @@ fn main() {
         eprintln!("rapidimg: {} not found\n\n{USAGE}", path.display());
         std::process::exit(1);
     }
-    // A bare directory starts in the grid, per the spec.
-    let gallery = gallery || path.is_dir();
-
     let cfg = std::sync::Arc::new(config::Config::load());
+    // A folder or archive opens in `general.launch_view`; `--gallery` forces the grid.
+    let container = path.is_dir() || source::is_archive_path(&path);
+    let gallery = gallery || (container && cfg.general.launch_view == config::LaunchView::Gallery);
     // Decoding runs on its own pool so it never competes with GPUI's UI thread.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(cfg.decode_threads())
