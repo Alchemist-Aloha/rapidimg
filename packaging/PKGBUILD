@@ -6,7 +6,7 @@ pkgdesc='Wayland-only, GPU-accelerated image viewer with RAW, HEIF and archive s
 arch=('x86_64' 'aarch64')
 url='https://github.com/Alchemist-Aloha/rapidimg'
 license=('MIT')
-depends=('wayland' 'vulkan-icd-loader' 'libxkbcommon' 'fontconfig' 'freetype2' 'xz' 'gcc-libs' 'glibc')
+depends=('wayland' 'vulkan-icd-loader' 'libxkbcommon' 'fontconfig' 'freetype2' 'xz' 'libjxl' 'libavif' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'nasm')
 options=('!lto')
 # CI drops a `git archive` tarball of the checkout next to this file; makepkg uses it instead of downloading.

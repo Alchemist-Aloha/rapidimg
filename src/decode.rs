@@ -222,7 +222,7 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
     use zune_core::options::DecoderOptions;
 
     let mut apply_exif_orientation = true;
-    let mut d = match fmt {
+    let d = match fmt {
         Fmt::Jpeg => {
             let opts = DecoderOptions::new_fast().jpeg_set_out_colorspace(ZCs::RGBA);
             let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(b), opts);
@@ -291,7 +291,12 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
             rgba(w, h, px, "WebP")
         }
         Fmt::Jxl => {
-            apply_exif_orientation = false; // jxl-oxide renders oriented output
+            apply_exif_orientation = false; // both decoders render oriented output
+            #[cfg(feature = "libjxl")]
+            match libjxl::decode(b) {
+                Ok((w, h, px)) => return finish_exif(rgba(w, h, px, "JPEG XL"), b, false),
+                Err(e) => log::debug!("libjxl failed, trying jxl-oxide: {e}"),
+            }
             let img = jxl_oxide::JxlImage::builder()
                 .read(Cursor::new(b))
                 .map_err(|e| anyhow!("jxl: {e}"))?;
@@ -309,6 +314,11 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
             }
         }
         Fmt::Avif => {
+            #[cfg(feature = "libavif")]
+            match libavif::decode(b) {
+                Ok((w, h, px)) => return finish_exif(rgba(w, h, px, "AVIF"), b, true),
+                Err(e) => log::debug!("libavif failed, trying avif-decode: {e}"),
+            }
             let img = avif_decode::Decoder::from_avif(b)?.to_image()?;
             // 8-bit by truncating 16-bit samples, as before; rows convert in parallel.
             let (w, h, px) = match img {
@@ -405,9 +415,14 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
         }
         Fmt::Raw => unreachable!(),
     };
+    finish_exif(d, b, apply_exif_orientation)
+}
+
+/// Fill EXIF info and, unless the decoder already oriented the pixels, apply its orientation.
+fn finish_exif(mut d: Decoded, b: &[u8], apply_orientation: bool) -> Result<Decoded> {
     if let Ok(ex) = exif::Reader::new().read_from_container(&mut Cursor::new(b)) {
         let o = fill_exif(&mut d.info, &ex);
-        if apply_exif_orientation && o > 1 {
+        if apply_orientation && o > 1 {
             orient_in_place(&mut d, o);
         }
     }
@@ -644,25 +659,25 @@ fn fill_exif(info: &mut ImageInfo, ex: &exif::Exif) -> u32 {
         .unwrap_or(1)
 }
 
-/// Expand 1/2/3/4-channel u8 samples to RGBA8.
-/// Still WebP through libwebp into an RGBA buffer we own. `None` lets image-webp try.
+/// Still WebP through libwebp into an RGBA buffer we own. `use_threads` runs the loop filter
+/// on a second thread (24 MP: 107 -> 70 ms). `None` lets image-webp try.
 #[cfg(feature = "libwebp")]
 fn libwebp_rgba(b: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    use libwebp_sys::{VP8StatusCode, WEBP_CSP_MODE, WebPDecode, WebPDecoderConfig};
     let stride = w as usize * 4;
     let mut out = vec![0u8; stride * h as usize];
-    // SAFETY: `b` is readable for `b.len()` bytes and `out` writable for `out.len()` bytes with
-    // rows `stride` apart; libwebp writes only inside it and returns null on any failure
-    // (including a size that doesn't fit).
-    let ok = unsafe {
-        libwebp_sys::WebPDecodeRGBAInto(
-            b.as_ptr(),
-            b.len(),
-            out.as_mut_ptr(),
-            out.len(),
-            stride as i32,
-        )
-    };
-    (!ok.is_null()).then_some(out)
+    let mut cfg = WebPDecoderConfig::new().ok()?;
+    cfg.options.use_threads = 1;
+    cfg.output.colorspace = WEBP_CSP_MODE::MODE_RGBA;
+    cfg.output.is_external_memory = 1;
+    cfg.output.u.RGBA.rgba = out.as_mut_ptr();
+    cfg.output.u.RGBA.stride = stride as i32;
+    cfg.output.u.RGBA.size = out.len();
+    // SAFETY: `b` is readable for `b.len()` bytes; with external memory libwebp writes only
+    // inside `out` (`size`, rows `stride` apart) and fails if the image doesn't fit. Nothing is
+    // allocated on libwebp's side, so there is no WebPFreeDecBuffer to call.
+    let st = unsafe { WebPDecode(b.as_ptr(), b.len(), &mut cfg) };
+    (st == VP8StatusCode::VP8_STATUS_OK).then_some(out)
 }
 
 /// Gray, gray+alpha or RGB samples -> RGBA, in parallel blocks.
@@ -704,6 +719,305 @@ fn par_rgba<P: Sync>(
         }
     });
     (w, h, out)
+}
+
+/// libjxl (the `djxl` decoder) through a hand-written FFI subset of `<jxl/decode.h>` and
+/// `<jxl/thread_parallel_runner.h>`, linked against the system library.
+/// (`jpegxl-sys` is GPL-3.0; libjxl itself is BSD-3-Clause.)
+#[cfg(feature = "libjxl")]
+mod libjxl {
+    use anyhow::{Result, anyhow, bail};
+    use std::ffi::{c_int, c_void};
+
+    #[repr(C)]
+    pub(super) struct PixelFormat {
+        num_channels: u32,
+        data_type: c_int,
+        endianness: c_int,
+        align: usize,
+    }
+    #[repr(C)]
+    pub(super) struct ColorEncoding {
+        color_space: c_int,
+        white_point: c_int,
+        white_point_xy: [f64; 2],
+        primaries: c_int,
+        primaries_red_xy: [f64; 2],
+        primaries_green_xy: [f64; 2],
+        primaries_blue_xy: [f64; 2],
+        transfer_function: c_int,
+        gamma: f64,
+        rendering_intent: c_int,
+    }
+    /// `JxlBasicInfo`; only the leading fields are read, the rest is sized padding.
+    #[repr(C)]
+    pub(super) struct BasicInfo {
+        have_container: c_int,
+        xsize: u32,
+        ysize: u32,
+        _bits: [u32; 2],
+        _intensity: [f32; 2],
+        _relative: c_int,
+        _linear_below: f32,
+        _uses_original_profile: c_int,
+        _have_preview: c_int,
+        _have_animation: c_int,
+        orientation: c_int,
+        num_color_channels: u32,
+        _rest: [u32; 4 + 2 + 4 + 2],
+        _padding: [u8; 100],
+    }
+
+    const SUCCESS: c_int = 0;
+    const NEED_MORE_INPUT: c_int = 2;
+    const NEED_IMAGE_OUT_BUFFER: c_int = 5;
+    const BASIC_INFO: c_int = 0x40;
+    const COLOR_ENCODING: c_int = 0x100;
+    const FULL_IMAGE: c_int = 0x1000;
+
+    #[link(name = "jxl")]
+    unsafe extern "C" {
+        fn JxlDecoderCreate(mm: *const c_void) -> *mut c_void;
+        fn JxlDecoderDestroy(dec: *mut c_void);
+        fn JxlDecoderSetParallelRunner(
+            dec: *mut c_void,
+            runner: *const c_void,
+            opaque: *mut c_void,
+        ) -> c_int;
+        fn JxlDecoderSubscribeEvents(dec: *mut c_void, events: c_int) -> c_int;
+        fn JxlDecoderSetInput(dec: *mut c_void, data: *const u8, size: usize) -> c_int;
+        fn JxlDecoderCloseInput(dec: *mut c_void);
+        fn JxlDecoderProcessInput(dec: *mut c_void) -> c_int;
+        fn JxlDecoderGetBasicInfo(dec: *const c_void, info: *mut BasicInfo) -> c_int;
+        fn JxlDecoderSetPreferredColorProfile(dec: *mut c_void, ce: *const ColorEncoding) -> c_int;
+        fn JxlDecoderImageOutBufferSize(
+            dec: *const c_void,
+            f: *const PixelFormat,
+            size: *mut usize,
+        ) -> c_int;
+        fn JxlDecoderSetImageOutBuffer(
+            dec: *mut c_void,
+            f: *const PixelFormat,
+            buf: *mut u8,
+            size: usize,
+        ) -> c_int;
+    }
+    #[link(name = "jxl_threads")]
+    unsafe extern "C" {
+        fn JxlThreadParallelRunner(
+            opaque: *mut c_void,
+            jpar: *mut c_void,
+            init: *const c_void,
+            func: *const c_void,
+            start: u32,
+            end: u32,
+        ) -> c_int;
+        fn JxlThreadParallelRunnerCreate(mm: *const c_void, n: usize) -> *mut c_void;
+        fn JxlThreadParallelRunnerDestroy(runner: *mut c_void);
+        fn JxlThreadParallelRunnerDefaultNumWorkerThreads() -> usize;
+    }
+
+    /// Owns the decoder and runner so every exit path frees them.
+    struct Handles(*mut c_void, *mut c_void);
+    impl Drop for Handles {
+        fn drop(&mut self) {
+            // SAFETY: both pointers came from their Create calls (or are null) and are freed once.
+            unsafe {
+                if !self.0.is_null() {
+                    JxlDecoderDestroy(self.0);
+                }
+                if !self.1.is_null() {
+                    JxlThreadParallelRunnerDestroy(self.1);
+                }
+            }
+        }
+    }
+
+    /// First displayed frame as straight RGBA8, oriented, XYB converted to sRGB (as `djxl`).
+    pub fn decode(b: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+        // SAFETY: the decoder reads `b`, which outlives it; `out` is (re)allocated to exactly the
+        // size libjxl asks for and is not touched by Rust between SetImageOutBuffer and FULL_IMAGE.
+        unsafe {
+            let h = Handles(
+                JxlDecoderCreate(std::ptr::null()),
+                JxlThreadParallelRunnerCreate(
+                    std::ptr::null(),
+                    JxlThreadParallelRunnerDefaultNumWorkerThreads(),
+                ),
+            );
+            if h.0.is_null() || h.1.is_null() {
+                bail!("libjxl: out of memory");
+            }
+            let dec = h.0;
+            let fmt = PixelFormat {
+                num_channels: 4,
+                data_type: 2, /* UINT8 */
+                endianness: 0,
+                align: 0,
+            };
+            let mut info: BasicInfo = std::mem::zeroed();
+            let mut out: Vec<u8> = Vec::new();
+            if JxlDecoderSetParallelRunner(dec, JxlThreadParallelRunner as *const c_void, h.1)
+                != SUCCESS
+                || JxlDecoderSubscribeEvents(dec, BASIC_INFO | COLOR_ENCODING | FULL_IMAGE)
+                    != SUCCESS
+                || JxlDecoderSetInput(dec, b.as_ptr(), b.len()) != SUCCESS
+            {
+                bail!("libjxl: setup failed");
+            }
+            JxlDecoderCloseInput(dec);
+            loop {
+                match JxlDecoderProcessInput(dec) {
+                    BASIC_INFO => {
+                        if JxlDecoderGetBasicInfo(dec, &mut info) != SUCCESS {
+                            bail!("libjxl: no basic info");
+                        }
+                        let px = u64::from(info.xsize) * u64::from(info.ysize);
+                        if px == 0 || px > 1 << 28 {
+                            bail!("libjxl: {}x{} out of range", info.xsize, info.ysize);
+                        }
+                    }
+                    COLOR_ENCODING => {
+                        // Only honoured for XYB (lossy) images; others keep their own encoding.
+                        let srgb = ColorEncoding {
+                            color_space: if info.num_color_channels == 1 { 1 } else { 0 },
+                            white_point: 1, // D65
+                            white_point_xy: [0.; 2],
+                            primaries: 1, // sRGB
+                            primaries_red_xy: [0.; 2],
+                            primaries_green_xy: [0.; 2],
+                            primaries_blue_xy: [0.; 2],
+                            transfer_function: 13, // sRGB
+                            gamma: 0.,
+                            rendering_intent: 1, // relative
+                        };
+                        JxlDecoderSetPreferredColorProfile(dec, &srgb);
+                    }
+                    NEED_IMAGE_OUT_BUFFER => {
+                        let mut size = 0;
+                        if JxlDecoderImageOutBufferSize(dec, &fmt, &mut size) != SUCCESS {
+                            bail!("libjxl: no buffer size");
+                        }
+                        out = vec![0; size];
+                        if JxlDecoderSetImageOutBuffer(dec, &fmt, out.as_mut_ptr(), size) != SUCCESS
+                        {
+                            bail!("libjxl: buffer rejected");
+                        }
+                    }
+                    FULL_IMAGE => {
+                        // Orientations 5..=8 transpose; xsize/ysize are pre-orientation.
+                        let (w, h) = if info.orientation >= 5 {
+                            (info.ysize, info.xsize)
+                        } else {
+                            (info.xsize, info.ysize)
+                        };
+                        return Ok((w, h, out));
+                    }
+                    NEED_MORE_INPUT => return Err(anyhow!("libjxl: truncated file")),
+                    s => bail!("libjxl: decode error (status {s})"),
+                }
+            }
+        }
+    }
+}
+
+/// AVIF through the system libavif (dav1d), via a hand-written FFI subset of `<avif/avif.h>`.
+/// Untiled 24 MP: ~90 ms against ~125 ms for avif-decode (rav1d + single-threaded YUV->RGB).
+#[cfg(feature = "libavif")]
+mod libavif {
+    use anyhow::{Result, bail};
+    use std::ffi::{c_int, c_void};
+
+    /// `avifRGBImage` (libavif 1.x, soname 16).
+    #[repr(C)]
+    pub(super) struct RgbImage {
+        width: u32,
+        height: u32,
+        depth: u32,
+        format: c_int,
+        _chroma: [c_int; 2],
+        _flags: [c_int; 4],
+        max_threads: c_int,
+        pixels: *mut u8,
+        row_bytes: u32,
+    }
+
+    const RESULT_OK: c_int = 0;
+    const RGB_FORMAT_RGBA: c_int = 1;
+
+    #[link(name = "avif")]
+    unsafe extern "C" {
+        fn avifDecoderCreate() -> *mut c_void;
+        fn avifDecoderDestroy(dec: *mut c_void);
+        fn avifImageCreateEmpty() -> *mut c_void;
+        fn avifImageDestroy(img: *mut c_void);
+        fn avifDecoderReadMemory(
+            dec: *mut c_void,
+            img: *mut c_void,
+            data: *const u8,
+            size: usize,
+        ) -> c_int;
+        fn avifRGBImageSetDefaults(rgb: *mut RgbImage, img: *const c_void);
+        fn avifImageYUVToRGB(img: *const c_void, rgb: *mut RgbImage) -> c_int;
+    }
+
+    /// Owns the decoder and image so every exit path frees them.
+    struct Handles(*mut c_void, *mut c_void);
+    impl Drop for Handles {
+        fn drop(&mut self) {
+            // SAFETY: both pointers came from their Create calls (or are null) and are freed once.
+            unsafe {
+                if !self.0.is_null() {
+                    avifDecoderDestroy(self.0);
+                }
+                if !self.1.is_null() {
+                    avifImageDestroy(self.1);
+                }
+            }
+        }
+    }
+
+    /// Primary image as straight RGBA8 (higher depths rounded down by libavif).
+    pub fn decode(b: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+        // SAFETY: `avifDecoder` starts with `codecChoice` then `int maxThreads` (offset 4) in
+        // every libavif 1.x; `b` outlives the decoder; `out` holds `row_bytes * height` bytes.
+        unsafe {
+            let h = Handles(avifDecoderCreate(), avifImageCreateEmpty());
+            if h.0.is_null() || h.1.is_null() {
+                bail!("libavif: out of memory");
+            }
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+            *(h.0 as *mut c_int).add(1) = threads as c_int;
+            let t = std::time::Instant::now();
+            let r = avifDecoderReadMemory(h.0, h.1, b.as_ptr(), b.len());
+            let t_read = t.elapsed();
+            if r != RESULT_OK {
+                bail!("libavif: read failed ({r})");
+            }
+            let mut rgb: RgbImage = std::mem::zeroed();
+            avifRGBImageSetDefaults(&mut rgb, h.1);
+            let (w, ht) = (rgb.width, rgb.height);
+            if u64::from(w) * u64::from(ht) == 0 || u64::from(w) * u64::from(ht) > 1 << 28 {
+                bail!("libavif: {w}x{ht} out of range");
+            }
+            rgb.depth = 8;
+            rgb.format = RGB_FORMAT_RGBA;
+            rgb.max_threads = threads as c_int;
+            let mut out = vec![0u8; w as usize * ht as usize * 4];
+            rgb.pixels = out.as_mut_ptr();
+            rgb.row_bytes = w * 4;
+            let r = avifImageYUVToRGB(h.1, &mut rgb);
+            if r != RESULT_OK {
+                bail!("libavif: YUV to RGB failed ({r})");
+            }
+            log::debug!(
+                "libavif {w}x{ht}: decode {} ms, to RGBA {} ms",
+                t_read.as_millis(),
+                (t.elapsed() - t_read).as_millis()
+            );
+            Ok((w, ht, out))
+        }
+    }
 }
 
 /// JXL render -> RGBA8 in parallel rows. jxl-oxide's `ImageStream` converts one sample at a
@@ -899,6 +1213,54 @@ mod tests {
         let mut buf = vec![0u8; (stream.width() * stream.height()) as usize * c];
         stream.write_to_buffer(&mut buf);
         assert_eq!(fast, expand(buf, c));
+    }
+
+    #[cfg(feature = "libavif")]
+    #[test]
+    fn libavif_matches_avif_decode() {
+        // Size from the C header (libavif 1.4, 64-bit).
+        assert_eq!(std::mem::size_of::<libavif::RgbImage>(), 64);
+        let b = std::fs::read("tests/fixtures/test_static.avif").unwrap();
+        let (w, h, px) = libavif::decode(&b).unwrap();
+        let avif_decode::Image::Rgb8(i) = avif_decode::Decoder::from_avif(&b)
+            .unwrap()
+            .to_image()
+            .unwrap()
+        else {
+            panic!("fixture is 8-bit RGB")
+        };
+        assert_eq!((w as usize, h as usize), (i.width(), i.height()));
+        let (_, _, rust) = par_rgba(i.width(), i.height(), i.stride(), i.buf(), |p| {
+            [p.r, p.g, p.b, 255]
+        });
+        // libavif upsamples chroma bilinearly, avif-decode by nearest neighbour, so hard edges in
+        // this test chart differ a lot; the average must stay small.
+        let sum: u64 = px
+            .iter()
+            .zip(&rust)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        let mean = sum as f64 / px.len() as f64;
+        assert!(mean < 3.0, "mean channel diff {mean}");
+    }
+
+    #[cfg(feature = "libjxl")]
+    #[test]
+    fn libjxl_matches_jxl_oxide() {
+        use std::mem::size_of;
+        // Sizes from the C headers (libjxl 0.13, x86_64/aarch64).
+        assert_eq!(size_of::<libjxl::BasicInfo>(), 204);
+        assert_eq!(size_of::<libjxl::ColorEncoding>(), 104);
+        assert_eq!(size_of::<libjxl::PixelFormat>(), 24);
+        let b = std::fs::read("tests/fixtures/lossy_64x48.jxl").unwrap();
+        let (w, h, px) = libjxl::decode(&b).unwrap();
+        let img = jxl_oxide::JxlImage::builder()
+            .read(Cursor::new(&b))
+            .unwrap();
+        let oxide = jxl_rgba(&img.render_frame(0).unwrap(), w, h).unwrap();
+        assert_eq!((w, h), (img.width(), img.height()));
+        let worst = px.iter().zip(&oxide).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(worst.unwrap() <= 3, "max channel diff {worst:?}");
     }
 
     #[test]

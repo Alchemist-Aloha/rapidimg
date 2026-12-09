@@ -7,11 +7,15 @@ license = "MIT"
 repository = "https://github.com/Alchemist-Aloha/rapidimg"
 
 [features]
-default = ["libwebp"]
+default = ["libwebp", "libjxl", "libavif"]
 system-libheif = ["dep:libheif-rs"]
 unrar = ["dep:unrar"]
 # Still WebP through libwebp (vendored C, linked statically).
 libwebp = ["dep:libwebp-sys"]
+# JPEG XL through the system libjxl (the `djxl` decoder); jxl-oxide stays the fallback.
+libjxl = []
+# AVIF through the system libavif + dav1d; avif-decode stays the fallback.
+libavif = []
 
 [dependencies]
 gpui-kit = { version = "0.13", default-features = false, features = ["gpui-pre", "component", "assets"] }

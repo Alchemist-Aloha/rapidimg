@@ -139,6 +139,33 @@ Reading PNG animation metadata from the decoder instead of scanning compressed b
 cut 24 MP still-PNG decode from **150 to 145 ms** (`--decode-check`, 11 interleaved runs).
 In nine GUI runs, the first image render was unchanged at about 345 ms.
 
+## 2026-12-08: libjxl instead of jxl-oxide
+
+Headless umbriel, same method as above, 10 interleaved runs per build, medians in ms.
+"jxl-oxide" is `--no-default-features --features libwebp`; "libjxl" is the default build.
+
+| 24 MP JXL | jxl-oxide | libjxl |
+|---|---:|---:|
+| decode (`--decode-check`) | 170 | 56 |
+| decoded (log line) | 175 | 64 |
+| map = first image on screen | 369 | 261 |
+
+The window maps about 100 ms earlier too: the decode used to keep every core busy while GPUI
+set up the GPU, and now finishes before that setup does. JXL is now at the GPU-setup floor,
+the same as JPEG.
+
+## 2026-12-08: decoder alternatives for the other formats
+
+See the table in `docs/decisions.md` ("decoder choice per format"). End to end through
+`--decode-check` (24 MP fixtures, ms): WebP 119 → 80 with libwebp `use_threads`, AVIF 140 → 124
+with libavif. JPEG, PNG and HEIC kept their decoders.
+
+Prefetch now waits for the first image to be presented. With nine 24 MP JPEG or JXL files
+in the opened folder, headless umbriel showed no measurable change in window map or first
+render (10 interleaved runs): the first frame is drawn inside the same `open_window` call
+that creates the view, so prefetch jobs could not delay it in this setup. The gate makes the
+ordering explicit and keeps neighbour decodes off the CPU during the first texture upload.
+
 ## Re-running
 
 The scripts live in `bench/`. That directory is git-ignored, so they exist only in local checkouts.

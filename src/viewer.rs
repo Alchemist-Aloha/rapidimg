@@ -247,6 +247,11 @@ pub struct Viewer {
     raw_prefer_preview: bool,
     /// Preloaded sibling folders, indexed by `forward as usize` (`next_folder` boundary only).
     folders: [Option<Preload>; 2],
+    /// Neighbour prefetch waits until the first image (or its error) has been presented, so
+    /// it never competes with GPU setup and the first decode. Set once, from `on_next_frame`.
+    prefetch_open: bool,
+    /// The `on_next_frame` that opens `prefetch_open` is registered.
+    prefetch_armed: bool,
     /// Device pixels a screen copy must cover (monitor, else window); `None` before a window.
     screen: Option<(u32, u32)>,
 
@@ -383,6 +388,8 @@ impl Viewer {
             full_timer: None,
             raw_prefer_preview: false,
             folders: [None, None],
+            prefetch_open: false,
+            prefetch_armed: false,
             screen: screen_px(window, cx),
             shown: None,
             mode: ViewMode::Preset(default_size),
@@ -935,6 +942,9 @@ impl Viewer {
     }
 
     fn prefetch(&mut self) {
+        if !self.prefetch_open {
+            return; // `render` calls this again once the first image is on screen
+        }
         let n = self.entries.len();
         if self.cfg.navigation.folder_boundary == Boundary::NextFolder && !self.gallery && n > 0 {
             // Within the prefetch window of an end: the next step may cross into a sibling.
@@ -3295,6 +3305,18 @@ impl Render for Viewer {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 log::debug!("startup: image rendered at {} ms", crate::since_start())
+            });
+        }
+        if !self.prefetch_armed && (self.shown.is_some() || self.error.is_some()) {
+            self.prefetch_armed = true;
+            // Runs at the frame after this one, i.e. once this frame has been presented.
+            let view = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = view.update(cx, |v, _| {
+                    log::debug!("startup: prefetch opened at {} ms", crate::since_start());
+                    v.prefetch_open = true;
+                    v.prefetch();
+                });
             });
         }
         self.screen = screen_px(window, cx).or(self.screen);

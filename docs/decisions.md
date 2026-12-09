@@ -195,6 +195,41 @@ the RAW preview. The decoded image is then shrunk to cover the monitor before up
 All preset sizes center the image so zoom-to-cursor math stays one formula. Long webtoon
 pages open mid-page. Top alignment is a possible follow-up.
 
+## 2026-12-08: decoder choice per format, by measurement
+
+Core decode to RGBA8, best of five in one process, 32 threads (ms). "Real" is a 12 MP Samsung
+photo (HEIC, re-encoded as JPEG and PNG), a 2292×3299 iPhone HEIC, and the 24 MP plasma
+re-encoded by `avifenc --autotiling`.
+
+| Format | Current | Alternative | 24 MP synthetic | Real |
+|---|---|---|---|---|
+| JPEG | zune-jpeg | libjpeg-turbo / jpeg-decoder | 69 / 63 / 90 | 36 / 34 / 49 |
+| PNG | png | zune-png | 129 / 183 | 68 / 84 |
+| HEIC | heic-rs | libheif (libde265) | 610 / 685 | Samsung 52 / 104, iPhone 17 / 82 |
+| AVIF | avif-decode (rav1d) | libavif + dav1d | 124 / 89 | tiled 39 / 38 |
+| WebP | libwebp, 1 thread | libwebp `use_threads` | 107 / 70 | |
+
+- **JPEG:** stays on zune-jpeg. libjpeg-turbo is ~5% faster but would add a runtime dependency.
+- **PNG:** stays on png (fdeflate); zune-png is slower here. libspng was not available to test.
+- **HEIC:** stays on heic-rs. It decodes phone grids in parallel and beats libheif by 2–5×.
+  `system-libheif` remains an opt-in feature for files heic-rs can't decode.
+- **WebP:** libwebp's own threaded decode, no new dependency.
+- **AVIF:** the `libavif` default feature links the system libavif through a hand-written FFI
+  subset (end to end 140 → 124 ms untiled, 50 → 42 ms tiled). It adds a runtime dependency on
+  `libavif`. libavif upsamples chroma bilinearly where avif-decode uses nearest neighbour, so the
+  test compares the mean difference (~2.2) rather than the maximum. avif-decode stays the fallback.
+
+## 2026-12-08: libjxl is a default feature
+
+The spec lists `jxl-oxide`. For the 24 MP fixture it takes ~170 ms (after the parallel RGBA
+conversion) against ~56 ms for libjxl, the `djxl` decoder, and its decode competes with GPUI's
+GPU setup for every core. The `libjxl` feature (default) links the system libjxl through a
+hand-written FFI subset in `decode::libjxl`; `jpegxl-sys` was not used because it is
+GPL-3.0 while libjxl is BSD-3-Clause and rapidimg is MIT. Unlike libwebp this adds a runtime
+dependency (`libjxl`). If libjxl rejects a file, jxl-oxide tries it; `--no-default-features`
+builds use jxl-oxide only. A test checks struct sizes against the C headers and compares
+both decoders' pixels. swayimg uses libjxl the same way (8-bit RGBA, full image, no DC preview).
+
 ## 2026-12-08: libwebp is a default feature
 
 The spec lists `image-webp` first and `libwebp-sys` as an option. For a 24 MP lossy WebP,

@@ -8,6 +8,9 @@
 - A C compiler (`cc`/gcc): the default `libwebp` feature builds the vendored libwebp and links it
   statically, so there's no runtime dependency. `--no-default-features` builds pure-Rust WebP
   (`image-webp`) instead.
+- `libjxl` and `libavif` (Arch `libjxl libavif`, Debian/Ubuntu `libjxl-dev libavif-dev`): the
+  default `libjxl` and `libavif` features link them for JPEG XL and AVIF.
+  `--no-default-features` uses pure-Rust jxl-oxide and avif-decode instead.
 - Linux headers/libs: `wayland`, `libxkbcommon`, `fontconfig`, `freetype2`, `xz` (liblzma),
   `vulkan-icd-loader`. No X11 libraries are needed or linked.
 

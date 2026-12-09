@@ -12,6 +12,10 @@ All notable changes to this project are documented here. Format:
 
 ### Changed
 
+- JPEG XL decodes through the system libjxl by default, about 3× faster than jxl-oxide (24 MP: 170 → 60 ms; first image on screen 369 → 261 ms). Packages now depend on `libjxl`; jxl-oxide remains the fallback and is used by `--no-default-features` builds.
+- AVIF decodes through the system libavif and dav1d by default, about 12–15% faster (24 MP: 140 → 124 ms). Packages now depend on `libavif`; avif-decode remains the fallback. Chroma is upsampled bilinearly, so hard colour edges look slightly softer than before.
+- Still WebP decodes with libwebp's threaded mode, about a third faster (24 MP: 119 → 80 ms).
+- Neighbouring images are prefetched only after the first image is on screen, so they never compete with it.
 - Opening a folder now starts on its first image instead of the thumbnail grid. Set `general.launch_view = "gallery"` for the old behavior.
 
 ## [0.2.0] - 2026-12-08

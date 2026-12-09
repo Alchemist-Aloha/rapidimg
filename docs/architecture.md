@@ -26,7 +26,11 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 3. GPUI awaits the pool's one-shot result without blocking its event loop, then opens the
    window. Its first frame uses the prepared image or the open/decode error. Window creation,
    including GPUI's surface-dependent GPU setup, follows the decode.
-4. For a single image the folder scan and prefetch do not gate the window. For a gallery
+4. For a single image the folder scan and prefetch do not gate the window. Prefetch (neighbour
+   decodes and folder preload) stays closed until the first image or its error has been
+   presented: the first `render` that has either registers `window.on_next_frame`, which sets
+   `Viewer::prefetch_open` and calls `prefetch`. Until then `prefetch` returns at once, so
+   neighbour decodes never compete with GPU setup, texture upload or the first present. For a gallery
    launch, neither the listing nor any thumbnail decode gates the window.
    The directory listing used to decide archive fallback is also the gallery's listing.
 
@@ -104,7 +108,15 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
    `Viewer::screen`, the monitor in device pixels, or the window if the monitor is unknown.
    `Tex::source_w` keeps the width before shrinking.
 
-JPEG XL: jxl-oxide renders float planes on rayon's global pool. `jxl_rgba` converts them to
+WebP: still images go through libwebp's advanced API with `use_threads` (the loop filter
+runs on a second thread). AVIF: with the default `libavif` feature, `decode::libavif` decodes
+through the system libavif and dav1d (one thread per core) straight to RGBA8; on failure, or
+without the feature, avif-decode (rav1d) does it. JPEG, PNG and HEIC stay on zune-jpeg, png
+and heic-rs, which measured as fast as or faster than the C libraries (see `docs/decisions.md`).
+
+JPEG XL: with the default `libjxl` feature, `decode::libjxl` decodes straight to RGBA8 on
+libjxl's own thread pool (`JxlThreadParallelRunner`, one thread per core), outside rayon. If it fails, or
+without the feature, jxl-oxide renders float planes on rayon's global pool. `jxl_rgba` converts them to
 RGBA8 in parallel rows. jxl-oxide's own `ImageStream` does that one sample at a time and takes
 ~250 ms for 24 MP. Orientation, CMYK and integer planes still go through the stream.
 
