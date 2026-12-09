@@ -221,8 +221,8 @@ pub enum ScrollAction {
 pub struct Navigation {
     pub folder_boundary: Boundary,
     pub scroll_action: ScrollAction,
-    pub prefetch_ahead: usize,
-    pub prefetch_behind: usize,
+    pub prefetch_ahead: Option<usize>,
+    pub prefetch_behind: Option<usize>,
 }
 
 impl Default for Navigation {
@@ -230,8 +230,8 @@ impl Default for Navigation {
         Self {
             folder_boundary: Boundary::NextFolder,
             scroll_action: ScrollAction::Zoom,
-            prefetch_ahead: 2,
-            prefetch_behind: 1,
+            prefetch_ahead: None,
+            prefetch_behind: None,
         }
     }
 }
@@ -243,10 +243,41 @@ pub enum UpscaleFilter {
     Nearest,
 }
 
+/// How much work and decoded pixel data to keep ahead of the current image.
+#[derive(Debug, Default, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryAggressiveness {
+    /// Keep the smallest caches; don't speculatively load neighboring images by default.
+    Low,
+    /// Keep nearby images ready without starting many decodes at once.
+    #[default]
+    Balanced,
+    /// Keep a wider set of images ready and allow more background work.
+    High,
+}
+
+/// Effective byte budgets and speculative-work limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryPolicy {
+    /// Decoded image cache budget in bytes.
+    pub image_bytes: usize,
+    /// Gallery thumbnail cache budget in bytes.
+    pub thumb_bytes: usize,
+    /// Maximum number of neighboring images to consider ahead.
+    pub ahead: usize,
+    /// Maximum number of neighboring images to consider behind.
+    pub behind: usize,
+    /// Concurrent speculative image decodes.
+    pub preload_jobs: usize,
+    /// Concurrent gallery thumbnail decodes.
+    pub thumb_jobs: usize,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Performance {
-    pub cache_limit_mb: usize,
+    pub memory_aggressiveness: MemoryAggressiveness,
+    pub cache_limit_mb: Option<usize>,
     pub decode_threads: usize,
     pub upscale_filter: UpscaleFilter,
 }
@@ -254,7 +285,8 @@ pub struct Performance {
 impl Default for Performance {
     fn default() -> Self {
         Self {
-            cache_limit_mb: 512,
+            memory_aggressiveness: MemoryAggressiveness::Balanced,
+            cache_limit_mb: None,
             decode_threads: 0,
             upscale_filter: UpscaleFilter::Linear,
         }
@@ -395,6 +427,28 @@ impl Config {
         }
     }
 
+    /// Resolve the preset, retaining explicit TOML cache and read-ahead overrides.
+    pub fn memory_policy(&self) -> MemoryPolicy {
+        let (images, thumbs, ahead, behind, preload_jobs, thumb_jobs) =
+            match self.performance.memory_aggressiveness {
+                MemoryAggressiveness::Low => (128usize, 32, 0, 0, 1, 1),
+                MemoryAggressiveness::Balanced => (512, 128, 2, 1, 1, 2),
+                MemoryAggressiveness::High => (1024, 256, 4, 2, 2, 4),
+            };
+        MemoryPolicy {
+            image_bytes: self
+                .performance
+                .cache_limit_mb
+                .unwrap_or(images)
+                .saturating_mul(1 << 20),
+            thumb_bytes: thumbs << 20,
+            ahead: self.navigation.prefetch_ahead.unwrap_or(ahead),
+            behind: self.navigation.prefetch_behind.unwrap_or(behind),
+            preload_jobs,
+            thumb_jobs,
+        }
+    }
+
     pub fn decode_threads(&self) -> usize {
         match self.performance.decode_threads {
             0 => {
@@ -523,6 +577,36 @@ next = ["n"]
         assert_eq!(c.toolbar.show, ToolbarShow::Always);
         assert_eq!(c.toolbar.opacity, 100);
         assert_eq!((alpha(0), alpha(80), alpha(255)), (0.1, 0.8, 1.));
+    }
+
+    #[test]
+    fn memory_presets_and_explicit_overrides() {
+        let low: Config = toml::from_str("[performance]\nmemory_aggressiveness = 'low'").unwrap();
+        let balanced = Config::default();
+        let high: Config = toml::from_str("[performance]\nmemory_aggressiveness = 'high'").unwrap();
+        let [l, b, h] = [low, balanced, high].map(|c| c.memory_policy());
+        assert_eq!(
+            [l.image_bytes, b.image_bytes, h.image_bytes].map(|n| n >> 20),
+            [128, 512, 1024]
+        );
+        assert_eq!(
+            [l.thumb_bytes, b.thumb_bytes, h.thumb_bytes].map(|n| n >> 20),
+            [32, 128, 256]
+        );
+        assert_eq!(
+            [
+                (l.ahead, l.behind),
+                (b.ahead, b.behind),
+                (h.ahead, h.behind)
+            ],
+            [(0, 0), (2, 1), (4, 2)]
+        );
+        let custom: Config = toml::from_str(
+            "[performance]\nmemory_aggressiveness = 'high'\ncache_limit_mb = 0\n[navigation]\nprefetch_ahead = 0\nprefetch_behind = 3",
+        )
+        .unwrap();
+        let c = custom.memory_policy();
+        assert_eq!((c.image_bytes, c.ahead, c.behind), (0, 0, 3));
     }
 
     #[test]

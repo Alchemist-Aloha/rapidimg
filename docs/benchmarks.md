@@ -187,6 +187,33 @@ photos only from 39 to 31 ms and from 23.5 to 23 ms, which does not justify a se
 decoder. The non-decoder part of `decode::decode` (EXIF, RGBA→BGRA, size limit) is 3–5 ms for
 24 MP and was left alone.
 
+## 2026-12-09: Thumbnail decode and bounded image preloads
+
+Local release microbenchmark, nine interleaved trials, median milliseconds and process
+peak RSS. Warm input bytes were loaded before timing; this does not include window creation,
+I/O, GPU upload, or other cache entries. The GIF is 24 synthetic 1024×512 frames.
+
+| Work | Before | After | Peak RSS before → after |
+| --- | ---: | ---: | ---: |
+| GIF gallery thumbnail | 80.3 ms | 5.6 ms | 64 → 18 MiB |
+| Three 24 MP JPEG screen copies, same parallelism | 113 ms | 101 ms | 406 → 388 MiB |
+| Three 24 MP JXL screen copies, same parallelism | 168 ms | 134 ms | 610 → 608 MiB |
+| Three 24 MP AVIF screen copies, same parallelism | 225 ms | 216 ms | 1,290 → 1,284 MiB |
+
+For the three-image batches below, the old scheduler launched all three immediately.
+The Balanced preset now decodes them nearest first, one at a time:
+
+| 24 MP format | First ready, before → Balanced | All ready, before → Balanced | Peak RSS, before → Balanced |
+| --- | ---: | ---: | ---: |
+| JPEG | 112 → 88 ms | 113 → 263 ms | 406 → 194 MiB |
+| JXL | 154 → 61 ms | 168 → 172 ms | 610 → 365 MiB |
+| AVIF | 219 → 140 ms | 225 → 410 ms | 1,290 → 606 MiB |
+
+The nearest copy typically becomes available sooner and the process uses less peak RAM,
+at the cost of taking longer to fill the entire window. Foreground full-size still decode
+keeps the same codecs; its timings are not claimed as a speedup. The raw local measurements
+are in `bench/results-memory-2026-12-09.tsv`.
+
 ## Re-running
 
 The scripts live in `bench/`. That directory is git-ignored, so they exist only in local checkouts.

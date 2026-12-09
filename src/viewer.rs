@@ -8,7 +8,8 @@
 use crate::cache::{ByteLru, Weigh};
 use crate::config::{
     self, Boundary, CanvasBg, Config, DisplaySize, DockSide, Edit, InfoStyle, LaunchView,
-    OverlayTrigger, RawMode, ScrollAction, SortBy, ThemeMode, ToolbarShow,
+    MemoryAggressiveness, MemoryPolicy, OverlayTrigger, RawMode, ScrollAction, SortBy, ThemeMode,
+    ToolbarShow,
 };
 use crate::decode::{self, ImageInfo, Stage, Want};
 use crate::keys::{self, *};
@@ -144,11 +145,12 @@ enum Msg {
     Image {
         key: Key,
         epoch: u64,
+        preload_revision: Option<u64>,
         tex: Option<Tex>,
         err: Option<String>,
     },
     Thumb {
-        epoch: u64,
+        generation: u64,
         idx: usize,
         img: Option<Arc<RenderImage>>,
     },
@@ -163,6 +165,7 @@ enum Msg {
     /// A sibling folder preloaded near a folder boundary (see `Viewer::preload_folder`).
     Folder {
         epoch: u64,
+        revision: u64,
         forward: bool,
         listing: Option<(Arc<dyn MediaSource>, Vec<MediaEntry>)>,
     },
@@ -174,6 +177,7 @@ struct Preload {
     from: PathBuf,
     /// `None` while listing, or when there is no such folder (the jump then scans as usual).
     listing: Option<(Arc<dyn MediaSource>, Vec<MediaEntry>)>,
+    arrival_pending: bool,
 }
 
 #[derive(Clone)]
@@ -231,10 +235,16 @@ pub struct Viewer {
     loading_source: bool,
     error: Option<String>,
 
+    memory: MemoryPolicy,
+    preload_revision: Arc<AtomicU64>,
+    preload_running: usize,
+    preload_queue: VecDeque<usize>,
     cache: ByteLru<Key, Tex>,
     inflight: HashSet<Key>,
     thumbs: ByteLru<usize, Thumb>,
     thumbs_inflight: HashSet<usize>,
+    thumbs_generation: u64,
+    thumbs_running: usize,
     /// Thumbnails wanted by the grid, in reading order, not yet started (see `start_thumbs`).
     thumbs_queue: VecDeque<usize>,
     /// Entry indices of the gallery rows laid out in the last frame.
@@ -382,9 +392,14 @@ impl Viewer {
             }
         });
 
+        let memory = cfg.memory_policy();
         let mut this = Self {
-            cache: ByteLru::new(cfg.performance.cache_limit_mb * 1024 * 1024),
-            thumbs: ByteLru::new(128 * 1024 * 1024),
+            memory,
+            preload_revision: Arc::new(AtomicU64::new(0)),
+            preload_running: 0,
+            preload_queue: VecDeque::new(),
+            cache: ByteLru::new(memory.image_bytes),
+            thumbs: ByteLru::new(memory.thumb_bytes),
             cfg,
             focus,
             pool,
@@ -399,6 +414,8 @@ impl Viewer {
             error: None,
             inflight: HashSet::new(),
             thumbs_inflight: HashSet::new(),
+            thumbs_generation: 0,
+            thumbs_running: 0,
             thumbs_queue: VecDeque::new(),
             gallery_visible: 0..0,
             pending_drop: Vec::new(),
@@ -490,6 +507,7 @@ impl Viewer {
             self.on_msg(
                 Msg::Image {
                     epoch,
+                    preload_revision: None,
                     key: (self.key(0), false),
                     tex,
                     err,
@@ -545,12 +563,18 @@ impl Viewer {
             t.cancel()
         }
         self.inflight.clear();
+        self.invalidate_thumbs();
+        self.preload_queue.clear();
+        self.folders = [None, None];
+    }
+
+    fn invalidate_thumbs(&mut self) {
+        self.thumbs_generation += 1;
         self.thumbs_inflight.clear();
         self.thumbs_queue.clear();
+        self.gallery_visible = 0..0;
         let dropped = self.thumbs.drain();
         self.pending_drop.extend(dropped.into_iter().map(|t| t.0));
-        // Their jobs carry the old epoch, so a pending preload would never complete.
-        self.folders = [None, None];
     }
 
     fn queue_listing(
@@ -696,6 +720,31 @@ impl Viewer {
         }
         let old = std::mem::replace(&mut self.cfg, Arc::new(new));
         let c = self.cfg.clone();
+        let memory = c.memory_policy();
+        let reset_preload = self.memory != memory
+            || old.navigation.folder_boundary != c.navigation.folder_boundary
+            || old.general.sort_by != c.general.sort_by
+            || old.general.sort_descending != c.general.sort_descending
+            || old.general.include_archives != c.general.include_archives;
+        if self.memory != memory {
+            self.memory = memory;
+            let shown = self.shown.as_ref().map(|s| &s.key);
+            let evicted = self
+                .cache
+                .set_limit(memory.image_bytes, |k| Some(k) == shown);
+            self.pending_drop.extend(evicted.into_iter().map(|t| t.img));
+            let visible = &self.gallery_visible;
+            let evicted = self
+                .thumbs
+                .set_limit(memory.thumb_bytes, |i| visible.contains(i));
+            self.pending_drop.extend(evicted.into_iter().map(|t| t.0));
+            self.start_thumbs();
+        }
+        if reset_preload {
+            self.preload_revision.fetch_add(1, Relaxed);
+            self.folders = [None, None];
+            self.prefetch();
+        }
         if old.keys != c.keys {
             keys::bind(&c, cx);
         }
@@ -708,7 +757,6 @@ impl Viewer {
             c.general.sort_descending,
             c.general.include_archives,
         ) {
-            self.folders = [None, None];
             self.rescan();
         }
         if old.theme != c.theme {
@@ -728,11 +776,11 @@ impl Viewer {
             self.pill_toggled = false;
             self.toolbar_mouse = None;
         }
-        if old.performance != c.performance
+        if old.performance.decode_threads != c.performance.decode_threads
             || (old.general.start_fullscreen, old.general.borderless)
                 != (c.general.start_fullscreen, c.general.borderless)
         {
-            log::info!("performance and window settings take effect after a restart");
+            log::info!("decode thread count and window settings take effect after a restart");
         }
         log::info!("configuration applied");
         cx.notify();
@@ -805,10 +853,7 @@ impl Viewer {
                 self.source = source;
                 if entries != self.entries {
                     // Thumbnails are keyed by index, which a new listing invalidates.
-                    self.thumbs_inflight.clear();
-                    self.thumbs_queue.clear();
-                    let dropped = self.thumbs.drain();
-                    self.pending_drop.extend(dropped.into_iter().map(|t| t.0));
+                    self.invalidate_thumbs();
                 }
                 self.entries = entries;
                 self.source_ready();
@@ -832,51 +877,36 @@ impl Viewer {
             Msg::Image {
                 key,
                 epoch,
+                preload_revision,
                 tex,
                 err,
             } => {
-                self.inflight.remove(&key);
-                // Match by key, not index: a folder scan can land after the priority decode
-                // and move the opened file to a different index.
-                let cur = (epoch == self.epoch && self.index < self.entries.len())
-                    .then(|| self.key(self.index));
-                let is_current = cur.as_ref() == Some(&key.0);
-                let Some(tex) = tex else {
-                    match err {
-                        Some(err) if is_current => {
-                            self.shown = None;
-                            self.error = Some(err);
-                        }
-                        // Skipped as out of window under a stale index, yet it's on screen now.
-                        None if is_current && !self.gallery && !key.1 => {
-                            self.request(self.index, Want::Fast)
-                        }
-                        _ => {}
-                    }
-                    cx.notify();
-                    return;
-                };
-                let evicted = self
-                    .cache
-                    .insert(key.clone(), tex.clone(), |k| Some(&k.0) == cur.as_ref());
-                self.pending_drop.extend(evicted.into_iter().map(|t| t.img));
-                if is_current && !self.gallery {
-                    let want_full = !self.raw_prefer_preview;
-                    let showing_full = self
-                        .shown
-                        .as_ref()
-                        .is_some_and(|s| s.key.0 == key.0 && s.key.1);
-                    // A late preview or screen copy must not replace a full decode on screen.
-                    if !(showing_full && !key.1 && want_full) {
-                        self.display(key, tex, cx);
-                    }
+                if preload_revision.is_some() {
+                    self.preload_running -= 1;
                 }
+                if epoch == self.epoch {
+                    self.inflight.remove(&key);
+                    self.finish_image(key, preload_revision, tex, err, cx);
+                } else if let Some(t) = tex {
+                    self.pending_drop.push(t.img);
+                }
+                self.start_preloads();
             }
-            Msg::Thumb { epoch, idx, img } if epoch == self.epoch => {
-                self.thumbs_inflight.remove(&idx);
-                if let Some(img) = img {
-                    let ev = self.thumbs.insert(idx, Thumb(img), |_| false);
-                    self.pending_drop.extend(ev.into_iter().map(|t| t.0));
+            Msg::Thumb {
+                generation,
+                idx,
+                img,
+            } => {
+                self.thumbs_running -= 1;
+                if generation == self.thumbs_generation {
+                    self.thumbs_inflight.remove(&idx);
+                    if let Some(img) = img {
+                        let visible = &self.gallery_visible;
+                        let ev = self.thumbs.insert(idx, Thumb(img), |i| visible.contains(i));
+                        self.pending_drop.extend(ev.into_iter().map(|t| t.0));
+                    }
+                } else if let Some(img) = img {
+                    self.pending_drop.push(img);
                 }
                 self.start_thumbs();
             }
@@ -907,26 +937,70 @@ impl Viewer {
             }
             Msg::Folder {
                 epoch,
+                revision,
                 forward,
                 listing,
-            } if epoch == self.epoch => {
-                if let Some((src, entries)) = &listing {
-                    let arrival = if forward {
-                        entries.first()
-                    } else {
-                        entries.last()
-                    };
-                    if let Some(e) = arrival {
-                        self.request_entry(src.clone(), e.clone());
-                    }
-                }
+            } if epoch == self.epoch && revision == self.preload_revision.load(Relaxed) => {
                 if let Some(p) = &mut self.folders[forward as usize] {
+                    p.arrival_pending = listing.is_some();
                     p.listing = listing;
                 }
+                self.start_preloads();
             }
             _ => {}
         }
         cx.notify();
+    }
+
+    fn finish_image(
+        &mut self,
+        key: Key,
+        preload_revision: Option<u64>,
+        tex: Option<Tex>,
+        err: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // A startup listing can move the current index after a job was queued.
+        let cur = self.entries.get(self.index).map(|_| self.key(self.index));
+        let is_current = cur.as_ref() == Some(&key.0);
+        let Some(tex) = tex else {
+            match err {
+                Some(err) if is_current && !self.gallery => {
+                    self.drop_view(None);
+                    self.shown = None;
+                    self.error = Some(err);
+                }
+                None if is_current && !self.gallery && !key.1 => {
+                    self.request(self.index, Want::Fast)
+                }
+                _ => {}
+            }
+            return;
+        };
+        if !is_current && preload_revision.is_some_and(|r| r != self.preload_revision.load(Relaxed))
+        {
+            self.pending_drop.push(tex.img);
+            return;
+        }
+        let showing_full = self
+            .shown
+            .as_ref()
+            .is_some_and(|s| s.key.0 == key.0 && s.key.1);
+        let show =
+            is_current && !self.gallery && !(showing_full && !key.1 && !self.raw_prefer_preview);
+        let display = show.then(|| {
+            // Separate owners for the cache and the display share the texture's pixels.
+            (key.clone(), tex.clone())
+        });
+        let pinned = display
+            .as_ref()
+            .map(|(k, _)| k)
+            .or_else(|| self.shown.as_ref().map(|s| &s.key));
+        let evicted = self.cache.insert(key, tex, |k| Some(k) == pinned);
+        self.pending_drop.extend(evicted.into_iter().map(|t| t.img));
+        if let Some((key, tex)) = display {
+            self.display(key, tex, cx);
+        }
     }
 
     fn set_index(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -965,35 +1039,78 @@ impl Viewer {
     }
 
     fn prefetch(&mut self) {
-        if !self.prefetch_open {
-            return; // `render` calls this again once the first image is on screen
+        self.preload_queue.clear();
+        if !self.prefetch_open
+            || self.gallery
+            || self.memory.image_bytes == 0
+            || self.entries.len() <= self.index
+        {
+            return;
         }
         let n = self.entries.len();
-        if self.cfg.navigation.folder_boundary == Boundary::NextFolder && !self.gallery && n > 0 {
-            // Within the prefetch window of an end: the next step may cross into a sibling.
-            if self.index + self.cfg.navigation.prefetch_ahead >= n - 1 {
-                self.preload_folder(true);
+        let a = self.memory.ahead.min(n - 1);
+        let b = self.memory.behind.min(n - 1);
+        let wrap = self.cfg.navigation.folder_boundary == Boundary::Wrap;
+        for d in 1..=a.max(b) {
+            if d <= a && (wrap || d < n - self.index) {
+                self.preload_queue.push_back((self.index + d) % n);
             }
-            if self.index <= self.cfg.navigation.prefetch_behind {
-                self.preload_folder(false);
+            if d <= b && (wrap || d <= self.index) {
+                self.preload_queue.push_back((self.index + n - d) % n);
             }
         }
-        let (a, b) = (
-            self.cfg.navigation.prefetch_ahead,
-            self.cfg.navigation.prefetch_behind,
-        );
-        let wrap = self.cfg.navigation.folder_boundary == Boundary::Wrap;
-        let mut order: Vec<isize> = (1..=a as isize).collect();
-        order.extend((1..=b as isize).map(|d| -d));
-        for d in order {
-            let j = self.index as isize + d;
-            let j = if wrap { j.rem_euclid(n as isize) } else { j };
-            if (0..n as isize).contains(&j) {
-                let k = self.key(j as usize);
-                if !self.cache.contains(&(k.clone(), false)) && !self.cache.contains(&(k, true)) {
-                    self.request(j as usize, Want::Fast);
-                }
+        for forward in [true, false] {
+            if self.near_sibling(forward) {
+                self.preload_folder(forward);
             }
+        }
+        self.start_preloads();
+    }
+
+    fn near_sibling(&self, forward: bool) -> bool {
+        if self.cfg.navigation.folder_boundary != Boundary::NextFolder {
+            return false;
+        }
+        if forward {
+            self.memory.ahead != 0
+                && self.entries.len().saturating_sub(self.index + 1) <= self.memory.ahead
+        } else {
+            self.memory.behind != 0 && self.index <= self.memory.behind
+        }
+    }
+
+    fn start_preloads(&mut self) {
+        if !self.prefetch_open || self.gallery || self.memory.image_bytes == 0 {
+            return;
+        }
+        let limit = self
+            .memory
+            .preload_jobs
+            .min(self.pool.current_num_threads().saturating_sub(1).max(1));
+        while self.preload_running < limit {
+            if let Some(idx) = self.preload_queue.pop_front() {
+                self.request_index(idx, Want::Fast, true);
+                continue;
+            }
+            let Some((src, entry)) = [true, false].into_iter().find_map(|forward| {
+                if !self.near_sibling(forward) {
+                    return None;
+                }
+                let p = self.folders[forward as usize].as_mut()?;
+                if !std::mem::take(&mut p.arrival_pending) {
+                    return None;
+                }
+                let (src, entries) = p.listing.as_ref()?;
+                let arrival = if forward {
+                    entries.first()
+                } else {
+                    entries.last()
+                }?;
+                Some((src.clone(), arrival.clone()))
+            }) else {
+                break;
+            };
+            self.spawn_image(src, entry, None, Want::Fast, true);
         }
     }
 
@@ -1008,30 +1125,34 @@ impl Viewer {
         *slot = Some(Preload {
             from: from.to_path_buf(),
             listing: None,
+            arrival_pending: false,
         });
-        let (tx, epoch, epoch_a, cfg) = (
+        let (tx, epoch, epoch_a, revision_a, cfg) = (
             self.tx.clone(),
             self.epoch,
             self.epoch_atomic.clone(),
+            self.preload_revision.clone(),
             self.cfg.clone(),
         );
         let from = from.to_path_buf();
+        let revision = revision_a.load(Relaxed);
         self.pool.spawn(move || {
             let done = |listing| {
                 let _ = tx.unbounded_send(Msg::Folder {
                     epoch,
+                    revision,
                     forward,
                     listing,
                 });
             };
-            if epoch_a.load(Relaxed) != epoch {
+            if epoch_a.load(Relaxed) != epoch || revision_a.load(Relaxed) != revision {
                 return done(None);
             }
             let archives = cfg.general.include_archives;
             let Some(path) = source::sibling_container(&from, forward, archives) else {
                 return done(None);
             };
-            let mut opened = match source::open_location(&path, archives) {
+            let mut opened = match source::preload_location(&path, archives) {
                 Ok(o) => o,
                 Err(e) => {
                     // The jump itself retries and reports it.
@@ -1049,47 +1170,53 @@ impl Viewer {
         });
     }
 
-    /// Decode the screen copy of an entry of another source (a preloaded folder) into the
-    /// cache, unless it is cached already. Skipped once the user leaves this source.
-    fn request_entry(&mut self, src: Arc<dyn MediaSource>, entry: MediaEntry) {
-        let key = (entry_key(src.location(), &entry.name), false);
-        if self.cache.contains(&key) || !self.inflight.insert(key.clone()) {
-            return;
+    fn in_window(
+        cur: usize,
+        idx: usize,
+        n: usize,
+        ahead: usize,
+        behind: usize,
+        wrap: bool,
+    ) -> bool {
+        if cur >= n || idx >= n {
+            return false;
         }
-        let (cfg, tx, epoch, epoch_a, screen) = (
-            self.cfg.clone(),
-            self.tx.clone(),
-            self.epoch,
-            self.epoch_atomic.clone(),
-            self.screen,
-        );
-        self.pool.spawn(move || {
-            let (tex, err) = if epoch_a.load(Relaxed) == epoch {
-                decode_entry(src.as_ref(), &entry, Want::Fast, &cfg, None, screen)
-            } else {
-                (None, None)
-            };
-            let _ = tx.unbounded_send(Msg::Image {
-                key,
-                epoch,
-                tex,
-                err,
-            });
-        });
-    }
-
-    fn in_window(cur: usize, idx: usize, n: usize, ahead: usize, behind: usize) -> bool {
-        let fwd = (idx + n - cur) % n.max(1);
-        let back = (cur + n - idx) % n.max(1);
-        fwd <= ahead || back <= behind
+        if idx >= cur {
+            idx - cur <= ahead || wrap && n - (idx - cur) <= behind
+        } else {
+            cur - idx <= behind || wrap && n - (cur - idx) <= ahead
+        }
     }
 
     fn request(&mut self, idx: usize, want: Want) {
-        let Some(entry) = self.entries.get(idx).cloned() else {
-            return;
-        };
+        self.request_index(idx, want, false);
+    }
+
+    fn request_index(&mut self, idx: usize, want: Want, speculative: bool) {
+        if let Some(entry) = self.entries.get(idx).cloned() {
+            self.spawn_image(self.source.clone(), entry, Some(idx), want, speculative);
+        }
+    }
+
+    fn spawn_image(
+        &mut self,
+        src: Arc<dyn MediaSource>,
+        entry: MediaEntry,
+        idx: Option<usize>,
+        want: Want,
+        speculative: bool,
+    ) {
         let full = want == Want::Full;
-        let key = (self.key(idx), full);
+        let mut key = (entry_key(src.location(), &entry.name), full);
+        if speculative {
+            let has_screen = self.cache.contains(&key);
+            key.1 = true;
+            let has_full = self.cache.contains(&key);
+            key.1 = full;
+            if has_screen || has_full {
+                return;
+            }
+        }
         if !self.inflight.insert(key.clone()) {
             return;
         }
@@ -1099,39 +1226,50 @@ impl Viewer {
         {
             old.cancel()
         }
-        let (src, cfg, tx, epoch) = (
-            self.source.clone(),
-            self.cfg.clone(),
-            self.tx.clone(),
-            self.epoch,
-        );
-        let (epoch_a, cur_a, n) = (
+        let (cfg, tx, epoch) = (self.cfg.clone(), self.tx.clone(), self.epoch);
+        let (epoch_a, cur_a, revision_a, n) = (
             self.epoch_atomic.clone(),
             self.cur_atomic.clone(),
+            self.preload_revision.clone(),
             self.entries.len(),
         );
-        let (ahead, behind) = (
-            self.cfg.navigation.prefetch_ahead,
-            self.cfg.navigation.prefetch_behind,
+        let revision = speculative.then(|| {
+            self.preload_running += 1;
+            revision_a.load(Relaxed)
+        });
+        let (ahead, behind, wrap) = (
+            if speculative { self.memory.ahead } else { 0 },
+            if speculative { self.memory.behind } else { 0 },
+            self.cfg.navigation.folder_boundary == Boundary::Wrap,
         );
         let screen = self.screen.filter(|_| want == Want::Fast);
         self.pool.spawn(move || {
-            let done = |tex, err| {
-                let _ = tx.unbounded_send(Msg::Image {
-                    key: key.clone(),
-                    epoch,
-                    tex,
-                    err,
-                });
+            let needed = || {
+                let cur = cur_a.load(Relaxed);
+                epoch_a.load(Relaxed) == epoch
+                    && (idx == Some(cur)
+                        || revision.is_some_and(|r| revision_a.load(Relaxed) == r)
+                            && idx.is_none_or(|idx| {
+                                Self::in_window(cur, idx, n, ahead, behind, wrap)
+                            }))
             };
-            // Skipped while flipping fast: the user is no longer anywhere near this index.
-            if epoch_a.load(Relaxed) != epoch
-                || !Self::in_window(cur_a.load(Relaxed), idx, n, ahead, behind)
-            {
-                return done(None, None);
-            }
-            let (tex, err) = decode_entry(src.as_ref(), &entry, want, &cfg, cancel, screen);
-            done(tex, err)
+            let (tex, err) = if needed() {
+                let result = decode_entry(src.as_ref(), &entry, want, &cfg, cancel, screen);
+                if speculative && !needed() {
+                    (None, None)
+                } else {
+                    result
+                }
+            } else {
+                (None, None)
+            };
+            let _ = tx.unbounded_send(Msg::Image {
+                key,
+                epoch,
+                preload_revision: revision,
+                tex,
+                err,
+            });
         });
     }
 
@@ -1145,14 +1283,10 @@ impl Viewer {
         }
     }
 
-    /// Start queued thumbnails in reading order, at most half the pool at a time. All visible
-    /// cells at once fight over memory bandwidth and land together (24 parallel 24 MP JPEGs:
-    /// ~350 ms each against 74 ms alone); half the pool shows the first ones ~50 ms sooner and
-    /// fills the grid top-down for ~30 ms more in total. Cells scrolled out of view are dropped;
-    /// the grid queues them again if they come back.
+    /// Keep costly temporary decoder buffers bounded, including jobs from a departed gallery.
     fn start_thumbs(&mut self) {
-        let limit = (self.pool.current_num_threads() / 2).max(2);
-        while self.thumbs_inflight.len() < limit
+        let limit = self.memory.thumb_jobs.min(self.pool.current_num_threads());
+        while self.thumbs_running < limit
             && let Some(idx) = self.thumbs_queue.pop_front()
         {
             if self.gallery && self.gallery_visible.contains(&idx) {
@@ -1167,16 +1301,18 @@ impl Viewer {
         };
         // Released by the job's `Msg::Thumb`; a leaked slot would stall the grid.
         self.thumbs_inflight.insert(idx);
-        let (src, tx, epoch, epoch_a) = (
+        self.thumbs_running += 1;
+        let (src, tx, epoch, epoch_a, generation) = (
             self.source.clone(),
             self.tx.clone(),
             self.epoch,
             self.epoch_atomic.clone(),
+            self.thumbs_generation,
         );
         self.pool.spawn(move || {
             if epoch_a.load(Relaxed) != epoch {
                 let _ = tx.unbounded_send(Msg::Thumb {
-                    epoch,
+                    generation,
                     idx,
                     img: None,
                 });
@@ -1188,7 +1324,11 @@ impl Viewer {
                 .inspect_err(|e| log::warn!("thumbnail failed: {}: {e:#}", entry.name))
                 .ok()
                 .and_then(|mut d| to_render(d.width, d.height, d.take_frames()));
-            let _ = tx.unbounded_send(Msg::Thumb { epoch, idx, img });
+            let _ = tx.unbounded_send(Msg::Thumb {
+                generation,
+                idx,
+                img,
+            });
         });
     }
 
@@ -1675,6 +1815,14 @@ impl Viewer {
         self.gallery = on;
         if on {
             self.anim_task = None;
+            self.preload_queue.clear();
+            self.preload_revision.fetch_add(1, Relaxed);
+            self.folders = [None, None];
+        }
+        if !on {
+            self.gallery_visible = 0..0;
+            let evicted = self.thumbs.set_limit(self.memory.thumb_bytes, |_| false);
+            self.pending_drop.extend(evicted.into_iter().map(|t| t.0));
         }
         if on && let Some(t) = self.raw_cancel.take() {
             t.cancel()
@@ -1942,28 +2090,14 @@ fn decode_entry(
         .and_then(|b| decode::decode(&b, &entry.name, want, cfg, cancel, screen));
     match res {
         Ok(mut d) => {
-            let (decoded_w, decoded_h) = (d.width, d.height);
-            // A vector image rendered to the screen can still be re-rendered larger on zoom.
             let source_w = d.full_width.unwrap_or(d.width);
-            let decoded_ms = t.elapsed().as_millis();
-            if let Some((w, h)) = screen
-                && decode::shrink_to_cover(&mut d, w, h)
-            {
-                log::debug!(
-                    "screen copy of {} {}x{} in {} ms",
-                    entry.name,
-                    d.width,
-                    d.height,
-                    t.elapsed().as_millis() - decoded_ms
-                );
-            }
             log::debug!(
                 "decoded {} {}x{} {:?} in {} ms",
                 entry.name,
-                decoded_w,
-                decoded_h,
+                d.width,
+                d.height,
                 d.stage,
-                decoded_ms
+                t.elapsed().as_millis()
             );
             match to_render(d.width, d.height, d.take_frames()) {
                 Some(img) => (
@@ -3105,6 +3239,33 @@ impl Viewer {
                 cx,
             ))
             .child(divider())
+            .child(subheader("Performance"))
+            .child(Self::choice_row(
+                "Memory aggressiveness",
+                ["performance", "memory_aggressiveness"],
+                c.performance.memory_aggressiveness,
+                &[
+                    (MemoryAggressiveness::Low, "Low — save RAM"),
+                    (MemoryAggressiveness::Balanced, "Balanced"),
+                    (MemoryAggressiveness::High, "High — preload more"),
+                ],
+                |c, v| c.performance.memory_aggressiveness = v,
+                p,
+                cx,
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.on_surface_variant)
+                    .child(format!(
+                        "{} image cache · {} thumbnails · {} ahead / {} behind",
+                        human_size(self.memory.image_bytes as u64),
+                        human_size(self.memory.thumb_bytes as u64),
+                        self.memory.ahead,
+                        self.memory.behind,
+                    )),
+            )
+            .child(divider())
             .child(subheader("Toolbar"))
             .child(Self::choice_row(
                 "Show",
@@ -3745,9 +3906,11 @@ mod tests {
 
     #[test]
     fn prefetch_window_wraps() {
-        assert!(Viewer::in_window(0, 2, 10, 2, 1));
-        assert!(!Viewer::in_window(0, 3, 10, 2, 1));
-        assert!(Viewer::in_window(0, 9, 10, 2, 1)); // one behind, wrapped
-        assert!(!Viewer::in_window(0, 8, 10, 2, 1));
+        assert!(Viewer::in_window(0, 2, 10, 2, 1, true));
+        assert!(!Viewer::in_window(0, 3, 10, 2, 1, true));
+        assert!(Viewer::in_window(0, 9, 10, 2, 1, true));
+        assert!(!Viewer::in_window(0, 9, 10, 2, 1, false));
+        assert!(!Viewer::in_window(0, 8, 10, 2, 1, true));
+        assert!(!Viewer::in_window(0, 0, 0, 2, 1, true));
     }
 }

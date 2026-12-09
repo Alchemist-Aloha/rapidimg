@@ -58,11 +58,17 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
   `Viewer::on_msg`. Every job sends exactly one message so in-flight bookkeeping can't leak.
 - **Epoch:** `Viewer::epoch` increments on every `open()`. Jobs carry the epoch they were
   started under; results for an old epoch are ignored. (`gen` is reserved in edition 2024.)
-- **Cancellation:** before decoding, a job checks `cur_atomic` against the prefetch window and
-  bails if the user has moved on. Full RAW developments also carry a `flashraw::CancelToken`
-  that `set_index` cancels.
-- **Folder preload:** with the `next_folder` boundary, `prefetch` calls `preload_folder` once
-  the index is within `prefetch_ahead` of the last entry, or within `prefetch_behind` of the first.
+- **Cancellation:** before and after a speculative decode, its worker checks the source epoch,
+  memory-policy revision, and `cur_atomic` against the current prefetch window. Full RAW also
+  has a `flashraw::CancelToken`, canceled by `set_index`.
+- **Prefetch scheduling:** `prefetch` replaces its queue on navigation, nearest first, and checks
+  for pending siblings only after nearby images. `start_preloads` limits in-flight speculative
+  image decodes (one Balanced, two High), counting old-source jobs until they reply. Low has
+  no speculative neighbors by default. Demand requests enter the pool without waiting for an
+  empty speculative slot.
+- **Folder preload:** with the `next_folder` boundary, `prefetch` calls `preload_folder` when
+  within a nonzero preset or configured neighbor distance of a folder edge. Streamed tar and
+  solid archives are opened only on demand.
   A pool job finds the sibling (`sibling_container`), lists and sorts it, and replies with
   `Msg::Folder`. The listing goes into `Viewer::folders` (previous [0] / next [1]), stamped
   with the location it neighbours. If the arrival image (first, or last going back) is not cached,
@@ -104,11 +110,10 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 3. EXIF via `kamadak-exif` fills the HUD and gives orientation; applied for formats whose
    decoders don't already orient (JPEG/PNG/WebP/TIFF…, not HEIF/JXL/RAW display output).
 4. `limit_size` downsamples anything over `MAX_TEXTURE` (16384 px) once.
-5. RGBA → BGRA in place (GPUI `RenderImage` is BGRA).
-6. Viewer side (`decode_entry`): a `Want::Fast` result is shrunk with `shrink_to_cover` (Lanczos3
-   through `fast_image_resize` on rayon). It ends up at the smallest size that still covers
-   `Viewer::screen`, the monitor in device pixels, or the window if the monitor is unknown.
-   `Tex::source_w` keeps the width before shrinking.
+5. RGBA → BGRA in place (GPUI `RenderImage` is BGRA), after any display-copy resize.
+6. `Want::Fast` navigation and prefetch shrink native RGBA to cover the screen before the
+   BGRA swizzle, so only the retained pixels get converted. `Decoded::full_width` carries
+   the source width when the result is smaller.
 
 SVG/SVGZ: `decode_svg` renders with resvg (system fonts loaded once into a shared fontdb).
 `decode` takes the screen box (`cover`), and a `Want::Fast` SVG renders just large enough to
@@ -132,6 +137,7 @@ RGBA8 in parallel rows. jxl-oxide's own `ImageStream` does that one sample at a 
 
 Animations (GIF, APNG, animated WebP) come back as fully composited frames
 (`Decoded::more`), capped at `MAX_ANIM_BYTES`; the viewer advances `frame` on a timer task.
+Gallery thumbnails decode only the first displayed frame of GIF, APNG, or animated WebP.
 
 ### Screen copy, then source resolution
 
@@ -172,9 +178,9 @@ doesn't jump.
 (`Want::Full`: source size, and the full development for RAW). `(key, false)` holds the screen
 copy or RAW preview. A screen copy or preview that arrives late never replaces the `(key, true)`
 texture on screen.
-Weight = width × height × 4 × frames. The current entry is pinned. Evicted textures are pushed
-to `pending_drop` and released with `window.drop_image` at the start of the next render, which
-frees their GPU atlas space. Gallery thumbnails use a separate 128 MiB `ByteLru<usize, Thumb>`.
+Weight = width × height × 4 × frames. `MemoryPolicy` resolves the preset and explicit cache
+overrides. Changes resize both `ByteLru` caches live. The displayed image and visible
+thumbnails are pinned. Evicted textures go through `pending_drop` → `window.drop_image`.
 
 ## Rendering
 
@@ -185,12 +191,10 @@ frees their GPU atlas space. Gallery thumbnails use a separate 128 MiB `ByteLru<
   tonal-container roles are derived once when resolving the selected desktop or built-in scheme.
 - Gallery: `uniform_list` of rows. The rows laid out in a frame queue their thumbnails
   (`request_thumb` → `thumbs_queue`, in reading order) and record `gallery_visible`.
-  `start_thumbs` runs at most half the pool's threads of thumbnail jobs at once, and again
-  after each `Msg::Thumb`. It drops queued cells that have scrolled out of view.
-  - **Why a cap:** started all together, the visible decodes compete for memory bandwidth and
-    land in one burst.
-  - **Exactly one message:** every thumbnail job sends one `Msg::Thumb`, even when it skips a
-    stale epoch, so no slot leaks.
+  `start_thumbs` caps concurrent decodes at one (Low), two (Balanced), or four (High),
+  limited by pool size. It drops queued cells that have scrolled out of view. A listing
+  generation prevents late thumbnails from being assigned to a reordered row. Jobs are
+  counted until their one `Msg::Thumb` reply even if the source changed in the meantime.
 - Key contexts on the root: `RapidImg` normally, `RapidImgPalette` while the jump palette is
   open, `RapidImgSettings` on the settings page (only Escape/Ctrl+, bound), and
   `RapidImgCapture` (nothing bound) while a rebind waits, so the keystroke reaches

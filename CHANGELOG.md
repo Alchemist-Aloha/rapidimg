@@ -11,6 +11,7 @@ All notable changes to this project are documented here. Format:
 - rapidimg draws its text in your desktop font. New settings `theme.font` (default `"noctalia"`; also `"kde"`, `"gnome"`, `"system"` or a family name) and `theme.font_size` (points; `0` follows the desktop). With Noctalia it uses the shell font and text scale, and follows changes live. This also removes the startup warning about `.SystemUIFont`.
 - SVG and SVGZ vector images (resvg). They render at the size the screen needs, re-render at up to 4096 px when you zoom in, and show the document's own size in the info panel. Text uses the system fonts.
 - New setting `general.launch_view` (Settings → Viewing → "Open folders and archives in") picks whether a folder or archive opens in image view or the thumbnail grid. `--gallery` still forces the grid.
+- **Settings → Performance → Memory aggressiveness** changes image and thumbnail cache sizes and neighbor preloading live. Low uses less RAM; High keeps more images ready for browsing.
 
 ### Changed
 
@@ -19,6 +20,7 @@ All notable changes to this project are documented here. Format:
 - Still WebP decodes with libwebp's threaded mode, about a third faster (24 MP: 119 → 80 ms).
 - Neighbouring images are prefetched only after the first image is on screen, so they never compete with it.
 - Shrinking an opaque image to screen size skips alpha premultiplication, about 44% faster (24 MP → 2560 px: 31 → 18 ms), with identical pixels. This speeds up every navigation to an image that isn't cached yet.
+- Gallery previews decode only the first frame of an animated image. Neighbor preloads prioritize the closest files and limit concurrent decodes.
 - Opening a folder now starts on its first image instead of the thumbnail grid. Set `general.launch_view = "gallery"` for the old behavior.
 
 ### Fixed

@@ -475,6 +475,15 @@ impl Opened {
 
 /// Open and list an image's directory, a directory, or an archive.
 pub fn open_location(path: &Path, include_archives: bool) -> Result<Opened> {
+    open_location_with(path, include_archives, false)
+}
+
+/// Open a neighbor without eagerly loading a streamed tar or decoding a solid archive.
+pub fn preload_location(path: &Path, include_archives: bool) -> Result<Opened> {
+    open_location_with(path, include_archives, true)
+}
+
+fn open_location_with(path: &Path, include_archives: bool, preload: bool) -> Result<Opened> {
     let path =
         std::fs::canonicalize(path).with_context(|| format!("{} not found", path.display()))?;
     if path.is_dir() {
@@ -487,7 +496,7 @@ pub fn open_location(path: &Path, include_archives: bool) -> Result<Opened> {
                 .into_iter()
                 .find(|p| p.is_file())
         {
-            return open_location(&first, include_archives);
+            return open_location_with(&first, include_archives, preload);
         }
         return Ok(Opened {
             source: std::sync::Arc::new(src),
@@ -495,7 +504,10 @@ pub fn open_location(path: &Path, include_archives: bool) -> Result<Opened> {
             select: None,
         });
     }
-    if is_archive_path(&path) {
+    if let Some(kind) = archive_kind(&path) {
+        if preload && !matches!(kind, ArchiveKind::Zip | ArchiveKind::Tar) {
+            bail!("{} requires opening on demand", path.display());
+        }
         return Opened::list(std::sync::Arc::new(ArchiveSource::open(&path)?), None);
     }
     let dir = path

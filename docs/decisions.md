@@ -3,6 +3,14 @@
 Short records of choices that differ from `specs.md` or that a future reader would question.
 Newest first. Add an entry whenever you deviate from the spec or pick between real options.
 
+## 2026-12-09: Memory presets rather than a process-wide RAM ceiling
+
+Keep the displayed image and visible thumbnails usable even when their pixels exceed a
+cache budget. Use live decoded-pixel budgets and cap speculative jobs instead of promising
+a whole-process limit; codecs and opened archives may allocate their own buffers. Existing
+explicit cache and neighbor counts override presets. Preload only random-access siblings:
+streamed tar and solid archive contents are opened on demand, not retained speculatively.
+
 ## 2026-12-08: Dock explicitly opened image information
 
 The spec puts the info card over the image. The Material 3 viewer gives explicit metadata

@@ -33,12 +33,28 @@ impl<K: Hash + Eq + Clone, V: Weigh> ByteLru<K, V> {
     /// Insert and return evicted values (so the caller can free their GPU textures).
     /// `pinned` entries are never evicted.
     pub fn insert(&mut self, k: K, v: V, pinned: impl Fn(&K) -> bool) -> Vec<V> {
+        if v.bytes() > self.limit && !pinned(&k) {
+            return vec![v];
+        }
         self.used += v.bytes();
         let mut out = Vec::new();
         if let Some(old) = self.map.put(k, v) {
             self.used -= old.bytes();
             out.push(old);
         }
+        self.trim(pinned, &mut out);
+        out
+    }
+
+    /// Apply a changed RAM budget immediately, retaining pinned entries.
+    pub fn set_limit(&mut self, limit: usize, pinned: impl Fn(&K) -> bool) -> Vec<V> {
+        self.limit = limit;
+        let mut out = Vec::new();
+        self.trim(pinned, &mut out);
+        out
+    }
+
+    fn trim(&mut self, pinned: impl Fn(&K) -> bool, out: &mut Vec<V>) {
         let mut skipped = Vec::new();
         while self.used > self.limit {
             let Some((k, v)) = self.map.pop_lru() else {
@@ -53,10 +69,10 @@ impl<K: Hash + Eq + Clone, V: Weigh> ByteLru<K, V> {
         }
         // Pinned entries go back as least-recent so they are first to leave once unpinned.
         for (k, v) in skipped {
+            // Retain the key for demote after transferring ownership to the cache.
             self.map.push(k.clone(), v);
             self.map.demote(&k);
         }
-        out
     }
 
     pub fn drain(&mut self) -> Vec<V> {
@@ -89,5 +105,17 @@ mod tests {
         let ev = c.insert(3, 60, |k| *k == 2 || *k == 3);
         assert!(ev.is_empty());
         assert!(c.contains(&2) && c.contains(&3));
+    }
+
+    #[test]
+    fn lowering_budget_trims_and_oversized_candidate_does_not_flush_the_cache() {
+        let mut c: ByteLru<u32, usize> = ByteLru::new(150);
+        c.insert(1, 75, |_| false);
+        c.insert(2, 50, |_| false);
+        assert_eq!(c.set_limit(40, |k| *k == 1), vec![50]);
+        assert_eq!(c.insert(3, 60, |k| *k == 1), vec![60]);
+        assert!(c.contains(&1));
+        assert!(!c.contains(&3));
+        assert_eq!(c.set_limit(40, |_| false), vec![75]);
     }
 }

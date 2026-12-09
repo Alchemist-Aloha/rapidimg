@@ -4,7 +4,7 @@ File: `$XDG_CONFIG_HOME/rapidimg/rapidimg.toml` (usually `~/.config/rapidimg/rap
 Every key is optional.
 
 - **Live reload:** the file is watched. Saving it applies the change without a restart, except
-  `performance.*`, `general.start_fullscreen` and `general.borderless`, which need a restart.
+  `performance.decode_threads`, `general.start_fullscreen` and `general.borderless`, which need a restart.
   `general.launch_view` only matters at launch.
 - **Invalid file:** at startup it is logged and defaults apply. While running it is logged and
   toasted once, and the current settings stay.
@@ -31,11 +31,12 @@ Every key is optional.
 | `overlay.floating_opacity` | `100` | Floating card background opacity in percent, from 10 to 100 |
 | `toolbar.show` | `"mouse"` | Bottom toolbar: `mouse` (pointer movement of more than 8 px over the image shows it; it hides after `overlay.hide_delay_ms` idle), `always`, `key` (hidden until `toggle_pill`) |
 | `toolbar.opacity` | `100` | Toolbar background opacity in percent, from 10 to 100 |
-| `navigation.folder_boundary` | `"next_folder"` | At first/last image: `stop`, `wrap` (repeat folder), `next_folder`. With `next_folder`, the neighbouring folder and its first image (last, going back) load in the background when you are within `prefetch_ahead` / `prefetch_behind` images of the end |
+| `navigation.folder_boundary` | `"next_folder"` | At first/last image: `stop`, `wrap` (repeat folder), `next_folder`. With `next_folder`, nearby directories and random-access ZIP/TAR archives can preload in the background |
 | `navigation.scroll_action` | `"zoom"` | Wheel: `zoom` (to cursor) or `navigate`; `Ctrl`+wheel always zooms |
-| `navigation.prefetch_ahead` | `2` | Images decoded ahead |
-| `navigation.prefetch_behind` | `1` | Images decoded behind |
-| `performance.cache_limit_mb` | `512` | Decoded-texture cache budget. Images are cached at screen size (a 24 MP photo takes about 17 MB on a 1440p monitor); source-resolution textures (zoom past fit, 100%) take their full size |
+| `navigation.prefetch_ahead` | from preset | Override the number of images preloaded ahead |
+| `navigation.prefetch_behind` | from preset | Override the number of images preloaded behind |
+| `performance.memory_aggressiveness` | `"balanced"` | `low`, `balanced`, or `high`. Changes cache and preload behavior live; see [Memory presets](#memory-presets) |
+| `performance.cache_limit_mb` | from preset | Override the decoded image cache budget in MiB. `0` retains only the displayed image and disables image preloading |
 | `performance.decode_threads` | `0` | Decode pool size; `0` = cores − 1 |
 | `performance.upscale_filter` | `"linear"` | `linear`, `nearest` (accepted; GPUI currently always samples linearly) |
 | `raw.mode` | `"preview_then_full"` | `preview_then_full`, `full_only`, `preview_only` |
@@ -50,6 +51,23 @@ Every key is optional.
 | `theme.canvas_background` | `"surface"` | `surface`, `pure_black`, `checkerboard` (fullscreen is always black) |
 | `theme.font` | `"noctalia"` | UI font, see [Fonts](#fonts) |
 | `theme.font_size` | `0` | UI font size in points, applied to body text; `0` follows `theme.font`'s source |
+
+## Memory presets
+
+In **Settings → Performance → Memory aggressiveness**, pick how much RAM rapidimg
+can use to keep recently viewed and upcoming images ready.
+
+| Preset | Image cache | Thumbnail cache | Preload ahead / behind | Concurrent preloads / thumbnails |
+| --- | ---: | ---: | ---: | ---: |
+| Low | 128 MiB | 32 MiB | 0 / 0 | 0 / 1 |
+| Balanced | 512 MiB | 128 MiB | 2 / 1 | 1 / 2 |
+| High | 1,024 MiB | 256 MiB | 4 / 2 | 2 / 4 |
+
+Explicit `cache_limit_mb`, `prefetch_ahead`, and `prefetch_behind` in the TOML file override
+their preset values. With explicit prefetch counts, Low allows one speculative decode.
+A lower budget evicts cached images immediately without unloading the open image or visible
+gallery cells. These are decoded pixel budgets, not whole-process RAM limits: in-progress
+decoders, archive data, the GPU, and a single large image may use additional memory.
 
 ## Keybindings
 

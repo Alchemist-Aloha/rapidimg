@@ -37,8 +37,8 @@ pub struct Decoded {
     pub more: Vec<(Vec<u8>, u32)>,
     pub info: ImageInfo,
     pub stage: Stage,
-    /// Width a `Want::Full` decode would have, when it differs from `width` before any
-    /// shrinking (SVG, rendered to the screen). Lets the viewer ask for more on zoom.
+    /// Width a `Want::Full` decode would have when this texture was rendered or shrunk
+    /// to fit the screen. Lets the viewer ask for more on zoom.
     pub full_width: Option<u32>,
 }
 
@@ -81,8 +81,8 @@ impl Decoded {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Want {
-    /// Whatever shows fastest given `raw.mode` (embedded preview for RAW). The viewer
-    /// shrinks it to the screen ([`shrink_to_cover`]).
+    /// Whatever shows fastest given `raw.mode` (embedded preview for RAW); screen-sized when
+    /// a display size is known.
     Fast,
     /// Source resolution; for RAW also the full sensor development.
     Full,
@@ -195,8 +195,8 @@ fn contain<T>(name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
         .unwrap_or_else(|_| Err(anyhow!("decoder panicked on {name}")))
 }
 
-/// Decode for display. `cancel` aborts long RAW developments. `cover` is the device-pixel box
-/// the result must cover (the screen); vector images render to it instead of a fixed size.
+/// Decode for display. `cancel` aborts long RAW developments. A `Want::Fast` result covers
+/// the screen's device-pixel box when known, without enlarging a smaller raster.
 pub fn decode(
     bytes: &[u8],
     name: &str,
@@ -236,10 +236,17 @@ fn decode_unguarded(
         d.full_width = (full > d.width).then_some(full);
         d
     } else {
-        decode_plain(bytes, fmt, cfg.heif.prefer_10bit)?
+        decode_plain(bytes, fmt, cfg.heif.prefer_10bit, false)?
     };
     d.info.file_size = bytes.len() as u64;
     limit_size(&mut d, MAX_TEXTURE, false);
+    if let (Want::Fast, Some((w, h))) = (want, cover) {
+        let source_width = d.width;
+        if shrink_to_cover(&mut d, w, h) {
+            d.full_width.get_or_insert(source_width);
+        }
+    }
+    // Resize channel-independent RGBA first; only swizzle the pixels we actually keep.
     d.frames_mut().for_each(|f| rgba_to_bgra(f));
     Ok(d)
 }
@@ -256,9 +263,8 @@ fn thumbnail_unguarded(bytes: &[u8], name: &str, max_side: u32) -> Result<Decode
     } else if fmt == Fmt::Svg {
         decode_svg(bytes, |_, _| max_side)?
     } else {
-        decode_plain(bytes, fmt, false)?
+        decode_plain(bytes, fmt, false, true)?
     };
-    d.more.clear(); // grid cells show the first frame
     limit_size(&mut d, max_side, true);
     rgba_to_bgra(&mut d.bgra);
     Ok(d)
@@ -283,7 +289,7 @@ fn rgba(width: u32, height: u32, rgba: Vec<u8>, format: &'static str) -> Decoded
     }
 }
 
-fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
+fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool, first_frame_only: bool) -> Result<Decoded> {
     use zune_core::bytestream::ZCursor;
     use zune_core::colorspace::ColorSpace as ZCs;
     use zune_core::options::DecoderOptions;
@@ -314,7 +320,7 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
         Fmt::Gif => {
             use image::AnimationDecoder;
             let dec = image::codecs::gif::GifDecoder::new(Cursor::new(b))?;
-            collect_anim(dec.into_frames(), "GIF")?
+            collect_anim(dec.into_frames(), "GIF", first_frame_only)?
         }
         Fmt::Png => {
             let mut dec = png::Decoder::new(Cursor::new(b));
@@ -326,7 +332,7 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
                 use image::AnimationDecoder;
                 drop(r);
                 let dec = image::codecs::png::PngDecoder::new(Cursor::new(b))?.apng()?;
-                return collect_anim(dec.into_frames(), "APNG");
+                return collect_anim(dec.into_frames(), "APNG", first_frame_only);
             }
             let mut buf = vec![
                 0;
@@ -346,8 +352,12 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
                     .output_buffer_size()
                     .ok_or_else(|| anyhow!("webp too large"))?;
                 let c = if dec.has_alpha() { 4 } else { 3 };
-                let n = (dec.num_frames() as usize)
-                    .min((MAX_ANIM_BYTES / (w as usize * h as usize * 4).max(1)).max(1));
+                let n = if first_frame_only {
+                    1
+                } else {
+                    (dec.num_frames() as usize)
+                        .min((MAX_ANIM_BYTES / (w as usize * h as usize * 4).max(1)).max(1))
+                };
                 let mut frames = Vec::with_capacity(n);
                 for _ in 0..n {
                     let mut buf = vec![0; size];
@@ -569,7 +579,11 @@ fn decode_svg(b: &[u8], side: impl FnOnce(f32, f32) -> u32) -> Result<Decoded> {
     Ok(d)
 }
 
-fn collect_anim(frames: image::Frames<'_>, format: &'static str) -> Result<Decoded> {
+fn collect_anim(
+    frames: image::Frames<'_>,
+    format: &'static str,
+    first_frame_only: bool,
+) -> Result<Decoded> {
     let mut out = Vec::new();
     let (mut w, mut h, mut bytes) = (0, 0, 0usize);
     for f in frames {
@@ -579,8 +593,8 @@ fn collect_anim(frames: image::Frames<'_>, format: &'static str) -> Result<Decod
         (w, h) = buf.dimensions();
         bytes += buf.len();
         out.push((buf.into_raw(), n / d.max(1)));
-        // shortcut: frames past the memory cap are dropped, so very long animations stop early.
-        if bytes > MAX_ANIM_BYTES {
+        // Gallery never shows later frames. Otherwise stop at the animation memory cap.
+        if first_frame_only || bytes > MAX_ANIM_BYTES {
             break;
         }
     }
@@ -1216,12 +1230,8 @@ fn rgba_to_bgra(px: &mut [u8]) {
     });
 }
 
-/// Downscale so neither side exceeds `max`. `thumb` trades a little quality for speed:
-/// super-sampling picks nearest pixels down to 3× the target before filtering, ~10× faster
-/// than a full Lanczos3 pass over 24 MP.
-/// Shrink `d` (never enlarge) to the smallest size that still covers a `screen_w`×`screen_h`
-/// box, so Fit and Fill on that screen never magnify it. Returns whether it shrank.
-pub fn shrink_to_cover(d: &mut Decoded, screen_w: u32, screen_h: u32) -> bool {
+/// Shrink to the smallest size that still covers `screen_w`×`screen_h`, without enlarging.
+fn shrink_to_cover(d: &mut Decoded, screen_w: u32, screen_h: u32) -> bool {
     let s = (f64::from(screen_w) / f64::from(d.width.max(1)))
         .max(f64::from(screen_h) / f64::from(d.height.max(1)));
     if s >= 1. {
@@ -1330,6 +1340,54 @@ pub fn orient(px: &[u8], w: u32, h: u32, o: u32) -> (Vec<u8>, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animated_thumbnail_matches_first_frame() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+                encoder
+                    .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                        8,
+                        8,
+                        image::Rgba(color),
+                    )))
+                    .unwrap();
+            }
+        }
+        let full = decode(
+            &bytes,
+            "a.gif",
+            Want::Full,
+            &config::Config::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        let thumb = thumbnail(&bytes, "a.gif", 256).unwrap();
+        assert_eq!(full.more.len(), 1);
+        assert_eq!(thumb.bgra, full.bgra);
+        assert_ne!(thumb.bgra, full.more[0].0);
+        assert!(thumb.more.is_empty());
+    }
+
+    #[test]
+    fn screen_decode_keeps_source_width_and_resize_pixels() {
+        let bytes = include_bytes!("../tests/fixtures/pngsuite-rgb8.png");
+        let cfg = config::Config::default();
+        let screen = decode(bytes, "rgb.png", Want::Fast, &cfg, None, Some((16, 16))).unwrap();
+        let full = decode(bytes, "rgb.png", Want::Full, &cfg, None, Some((16, 16))).unwrap();
+        assert_eq!(
+            (screen.width, screen.height, screen.full_width),
+            (16, 16, Some(32))
+        );
+        assert_eq!((full.width, full.height), (32, 32));
+        assert_eq!(
+            screen.bgra,
+            resize(&full.bgra, 32, 32, 16, 16, false).unwrap()
+        );
+    }
 
     #[test]
     fn screen_copy_covers_the_screen() {
