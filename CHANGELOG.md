@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format:
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
 ### Added
 
 - With `folder_boundary = "next_folder"`, the next folder is listed and its first image decoded in the background once you are within `prefetch_ahead` images of the end. Stepping past the last image then shows it at once. Going backwards near the start does the same for the previous folder's last image.
@@ -13,14 +15,14 @@ All notable changes to this project are documented here. Format:
 ### Changed
 
 - Gallery thumbnails fill in top-down as each one decodes, instead of arriving in one burst. The first ones show sooner. Cells you scroll past quickly are no longer decoded.
-
 - Redesigned the viewer, gallery, jump palette and settings with Material 3 tonal surfaces and controls that follow the active color scheme.
 - Pointer movement anywhere over the image now shows the toolbar, not only movement near the bottom edge. It hides after the idle delay. Movement of 8 px or less is ignored, so a bumped desk or a jittery mouse doesn't bring it back. The new `toolbar.show` setting can keep it always visible, or hidden until the `b` key. The new `toolbar.opacity` setting sets its background opacity.
 - Information can be a side panel or a floating card that you drag by its header (`overlay.style`), and the card has its own opacity (`overlay.floating_opacity`). The panel edge is configurable separately for wide and tall windows (`overlay.landscape_position`, default right; `overlay.portrait_position`, default top). The old switch to a bottom panel in windows narrower than 760 px is gone.
 - Large images are decoded, uploaded and cached at screen size, so zoomed-out views look sharper and more neighbours stay ready. On a 1440p monitor a 24 MP photo takes about 17 MB instead of 96 MB. Full resolution loads when you zoom in, go to 100% or double-click. Set `view.full_resolution_delay_ms` (Settings → Viewing → Full resolution) to also load it after you stay on an image that long. Zoom percentages stay relative to the original image.
 - Settings choices are dropdown menus. Each row shows its current value in a menu button instead of a row of buttons. Rows read as a Material 3 list, with color-scheme section headings and dividers between groups.
 - Menus follow the active color scheme, including their hover highlight. Arrow keys and Enter pick an option, and Escape closes only the menu.
-- The canvas toolbar appears on demand. Opening or pinning Information puts metadata beside the image, or below it in a narrow window, without covering the image.
+- Opening or pinning Information as a side panel puts metadata beside the image without covering it.
+- Updated dependencies to their latest releases; the optional `system-libheif` build now uses `libheif-rs` 3.
 
 ## [0.1.0] - 2026-12-08
 
@@ -71,5 +73,6 @@ All notable changes to this project are documented here. Format:
 - `--decode-check` headless canary; `log`/`env_logger` logging (`RUST_LOG`).
 - Packaging: PKGBUILD, `.deb`, AppImage; GitHub Actions building and verifying all three.
 
-[Unreleased]: https://github.com/Alchemist-Aloha/rapidimg/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Alchemist-Aloha/rapidimg/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Alchemist-Aloha/rapidimg/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Alchemist-Aloha/rapidimg/releases/tag/v0.1.0

@@ -113,6 +113,12 @@ overshoots the window edge, which is clamped only at render.
 Opacity settings are integer percentages, not floats. `toml_edit` would otherwise write f32
 round-off such as `0.8999999761581543` into the user's file.
 
+## 2026-12-08: `ashpd` stays on 0.13 in the 0.2.0 dependency upgrade
+
+Every other direct dependency moved to its newest release. `ashpd` 0.14 is out, but
+`gpui-pre-linux`, `gpui-base` and `oo7` pin 0.13. Moving rapidimg alone would compile a
+second portal and zbus stack only to read the accent color. Bump it when GPUI does.
+
 ## 2026-12-08: cap concurrent gallery thumbnail jobs at half the pool
 
 Each `Msg::Thumb` already re-rendered the grid. Thumbnails still looked as if they waited for each

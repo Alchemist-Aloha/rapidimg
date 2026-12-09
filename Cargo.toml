@@ -1,6 +1,6 @@
 [package]
 name = "rapidimg"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Wayland-only, GPU-accelerated image viewer with archive, RAW and HEIF support"
 license = "MIT"
@@ -55,7 +55,7 @@ xz2 = "0.1"
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "bzip2"] }
 trash = "5"
 smallvec = "1"
-libheif-rs = { version = "2", optional = true }
+libheif-rs = { version = "3", optional = true }
 unrar = { version = "0.5", optional = true }
 
 [dev-dependencies]
