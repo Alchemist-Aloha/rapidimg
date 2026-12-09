@@ -261,6 +261,37 @@ impl Viewer {
         cx.notify();
     }
 
+    /// Toggle keyboard focus between the gallery folder tree and the main viewer.
+    pub(super) fn focus_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.gallery {
+            return;
+        }
+        if self.tree.focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
+        let width = self.workspace(window.viewport_size()).content.width;
+        if width < px(480.) {
+            return;
+        }
+        if !self.tree.open {
+            self.tree.open = true;
+        }
+        if self.tree.cursor.is_none() && !self.tree.rows.is_empty() {
+            let active = self.source.location();
+            self.tree.cursor = Some(
+                self.tree
+                    .rows
+                    .iter()
+                    .position(|r| r.path == active)
+                    .unwrap_or(0),
+            );
+        }
+        window.focus(&self.tree.focus, cx);
+        cx.notify();
+    }
+
     /// Panel width for a gallery `width`; zero when closed or the window is too narrow.
     pub(super) fn tree_width(&self, width: Pixels) -> Pixels {
         if !self.tree.open || width < px(480.) {
@@ -304,15 +335,15 @@ impl Viewer {
                             };
                             material::icon_button(("tree-toggle", i), label, chevron, &p, false, cx)
                                 .aria_expanded(r.expanded)
-                                .w(px(24.))
-                                .h(px(24.))
+                                .w(px(28.))
+                                .h(px(28.))
                                 .on_click(cx.listener(move |v, _, _, cx| {
                                     cx.stop_propagation();
                                     v.toggle_tree(&path, cx);
                                 }))
                                 .into_any_element()
                         } else {
-                            div().w(px(24.)).flex_none().into_any_element()
+                            div().w(px(28.)).flex_none().into_any_element()
                         };
                         // Moved into the click handler.
                         let path = r.path.clone();

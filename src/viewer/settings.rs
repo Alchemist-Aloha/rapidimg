@@ -151,8 +151,13 @@ impl Form<'_> {
             .label(current)
             .dropdown_caret(true)
             .accessibility_label(format!("{title}: {current}"));
+        let anchor = if self.compact {
+            Anchor::TopLeft
+        } else {
+            Anchor::TopRight
+        };
         let row = settings_row(title, self.p, self.compact).child(
-            trigger.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            trigger.dropdown_menu_with_anchor(anchor, move |menu, _, _| {
                 opts.iter()
                     .fold(menu.min_w(px(200.)), |menu, &(val, label)| {
                         // Entity handles are cheap refcounts; each item's handler owns one.

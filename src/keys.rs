@@ -40,7 +40,8 @@ actions!(
         MoveDown,
         Confirm,
         PaletteBackspace,
-        OpenSettings
+        OpenSettings,
+        FocusTree
     ]
 );
 
@@ -96,6 +97,7 @@ fn defaults() -> Vec<(&'static str, Box<dyn Action>, &'static [&'static str])> {
         ("move_down", Box::new(MoveDown), &["down", "j"]),
         ("confirm", Box::new(Confirm), &["enter"]),
         ("settings", Box::new(OpenSettings), &["ctrl-,"]),
+        ("focus_tree", Box::new(FocusTree), &["f6", "shift-tab"]),
     ]
 }
 

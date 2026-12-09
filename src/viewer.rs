@@ -329,6 +329,8 @@ pub struct Viewer {
     gallery: bool,
     gallery_scroll: UniformListScrollHandle,
     gallery_cols: usize,
+    /// Memoized middle-truncated gallery labels for `(tile, rem_size)`, cleared on listing change.
+    gallery_labels: (f32, f32, HashMap<usize, SharedString>),
     /// Canvas loading indicator: the entry key being waited for, and its show delay. The
     /// indicator appears once the timer has run (`None`), so fast decodes never flash it.
     wait: Option<(String, Option<Task<()>>)>,
@@ -354,6 +356,8 @@ pub struct Viewer {
     accent: Option<Hsla>,
     /// Portal `org.gnome.desktop.interface font-name`, used by `theme.font = "gnome"`.
     gnome_font: Option<String>,
+    /// Portal `org.gnome.desktop.interface enable-animations == false` (prefers reduced motion).
+    reduced_motion: bool,
     /// The watcher covers `rapidimg.toml` (its directory existed when armed).
     watching_config: bool,
     /// Last parse error of `rapidimg.toml`; one save fires several events, report it once.
@@ -475,6 +479,24 @@ impl Viewer {
                 }
                 Err(e) => log::debug!("no portal GNOME font: {e}"),
             }
+            match settings
+                .read::<bool>("org.gnome.desktop.interface", "enable-animations")
+                .await
+            {
+                Ok(enable) => {
+                    let ok = this.update(cx, |v, cx| {
+                        let reduced = !enable;
+                        if v.reduced_motion != reduced {
+                            v.reduced_motion = reduced;
+                            cx.notify();
+                        }
+                    });
+                    if ok.is_err() {
+                        return;
+                    }
+                }
+                Err(e) => log::debug!("no portal animation preference: {e}"),
+            }
             if let Ok(mut changes) = settings.receive_accent_color_changed().await {
                 while let Some(c) = changes.next().await {
                     if !set(c, cx) {
@@ -532,6 +554,7 @@ impl Viewer {
             gallery: matches!(&boot.0, Launch::Gallery(_)),
             gallery_scroll: UniformListScrollHandle::new(),
             gallery_cols: 6,
+            gallery_labels: (0., 0., HashMap::new()),
             wait: None,
             tree: tree::FolderTree::new(cx),
             tile_slider,
@@ -544,6 +567,7 @@ impl Viewer {
             checker_tex: None,
             accent: None,
             gnome_font: None,
+            reduced_motion: false,
             watching_config: false,
             config_err: None,
             pill_toggled: false,
@@ -606,6 +630,7 @@ impl Viewer {
         };
         self.source = initial.source;
         self.entries = initial.entries;
+        self.gallery_labels.2.clear();
         self.total_bytes = self.entries.iter().map(|e| e.size).sum();
         if let Some((tex, err)) = initial.image {
             self.on_msg(
@@ -649,6 +674,7 @@ impl Viewer {
             self.source = Arc::new(DirSource::new(dir));
             self.total_bytes = entry.size;
             self.entries = vec![entry];
+            self.gallery_labels.2.clear();
             self.set_index(0, cx);
             at = At::Name(name);
         }
@@ -994,6 +1020,7 @@ impl Viewer {
                     }
                 }
                 self.entries = entries;
+                self.gallery_labels.2.clear();
                 self.total_bytes = self.entries.iter().map(|e| e.size).sum();
                 self.refresh_palette();
                 self.source_ready();
@@ -2005,6 +2032,9 @@ impl Viewer {
     fn on_toggle_gallery(&mut self, _: &ToggleGallery, _: &mut Window, cx: &mut Context<Self>) {
         self.set_gallery(!self.gallery, cx);
     }
+    fn on_focus_tree(&mut self, _: &FocusTree, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_tree(window, cx);
+    }
     fn set_gallery(&mut self, on: bool, cx: &mut Context<Self>) {
         self.gallery = on;
         if on {
@@ -2169,6 +2199,7 @@ impl Viewer {
             .flatten();
         if let Some(i) = gone {
             let removed = self.entries.remove(i);
+            self.gallery_labels.2.clear();
             self.total_bytes = self.total_bytes.saturating_sub(removed.size);
             self.rekey_thumbs(|&j| match j.cmp(&i) {
                 std::cmp::Ordering::Less => Some(j),
@@ -2900,8 +2931,12 @@ impl Viewer {
         }
         let rows = self.entries.len().div_ceil(cols);
         // Grow tile height when desktop font scale exceeds 16 px rem so labels never crush thumbnails.
-        let extra_label = (f32::from(window.rem_size()) - 16.).max(0.) * (0.75 * 1.618 * 2.);
+        let rem = f32::from(window.rem_size());
+        let extra_label = (rem - 16.).max(0.) * (0.75 * 1.618 * 2.);
         let tile_h = tile + extra_label;
+        if (self.gallery_labels.0 - tile).abs() > 0.5 || (self.gallery_labels.1 - rem).abs() > 0.1 {
+            self.gallery_labels = (tile, rem, HashMap::new());
+        }
         let p = *p;
         let list = uniform_list(
             "gallery",
@@ -2916,6 +2951,16 @@ impl Viewer {
                                 let thumb = this.thumbs.get(&i).map(|t| t.0.clone());
                                 let selected = i == this.index;
                                 let label = base_name(&this.entries[i].name);
+                                // Cached SharedString (Arc clone) per visible entry so scrolling
+                                // doesn't re-shape labels on every frame.
+                                let display = this
+                                    .gallery_labels
+                                    .2
+                                    .entry(i)
+                                    .or_insert_with(|| {
+                                        two_line_middle(label, px(tile - 20.), window, cx)
+                                    })
+                                    .clone();
                                 v_flex()
                                     .id(("cell", i))
                                     .role(gpui_kit::accesskit::Role::GridCell)
@@ -2971,16 +3016,7 @@ impl Viewer {
                                                     .into_any_element(),
                                             }),
                                     )
-                                    .child(
-                                        two_lines(div().flex_none().w_full())
-                                            // Tile minus p_2 padding and the 2 px border.
-                                            .child(two_line_middle(
-                                                label,
-                                                px(tile - 20.),
-                                                window,
-                                                cx,
-                                            )),
-                                    )
+                                    .child(two_lines(div().flex_none().w_full()).child(display))
                                     .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
                                         v.set_index(i, cx);
                                         if e.click_count() >= 2 {
@@ -3794,6 +3830,7 @@ impl Render for Viewer {
             .on_action(cx.listener(Self::on_confirm))
             .on_action(cx.listener(Self::on_palette_backspace))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_focus_tree))
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
                 if v.settings_key_down(e, window, cx) {
                     return;
@@ -3944,7 +3981,13 @@ impl Render for Viewer {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(
+                                .child(if self.reduced_motion {
+                                    pill(&p)
+                                        .id("canvas-loading")
+                                        .role(gpui_kit::accesskit::Role::Status)
+                                        .child("Loading…")
+                                        .into_any_element()
+                                } else {
                                     // M3 contained loading indicator: readable over any photo.
                                     div()
                                         .size(px(56.))
@@ -3962,8 +4005,9 @@ impl Render for Viewer {
                                                     36.,
                                                 )))
                                                 .accessibility_label("Loading image"),
-                                        ),
-                                ),
+                                        )
+                                        .into_any_element()
+                                }),
                         )
                     })
                     .when_some(self.render_toolbar(&p, window, cx), |d, toolbar| {

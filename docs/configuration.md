@@ -95,6 +95,7 @@ trash = []            # unbind
 | `flip_h` / `flip_v` | `x` / `y` | |
 | `toggle_raw` | `shift-e` | Embedded preview ↔ full development |
 | `toggle_gallery` | `g` `tab` | Middle-click too |
+| `focus_tree` | `f6` `shift-tab` | Move keyboard focus between the gallery grid and folder tree |
 | `toggle_info` / `toggle_pill` | `i` / `b` | Show Information per `overlay.trigger` / flip the toolbar from its `toolbar.show` default (pin, hide or show) |
 | `settings` | `ctrl-,` | Settings page; `escape` or `ctrl-,` closes it |
 | `fullscreen` | `f11` | |
