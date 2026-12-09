@@ -60,6 +60,8 @@ pub struct View {
     pub default_size: DisplaySize,
     /// Pause on a screen-size copy before its source resolution loads; 0 = only on zoom.
     pub full_resolution_delay_ms: u64,
+    /// Gallery thumbnail card edge in logical px; use through [`tile_size`].
+    pub gallery_tile_size: u32,
 }
 
 impl Default for View {
@@ -67,6 +69,7 @@ impl Default for View {
         Self {
             default_size: DisplaySize::Shrink,
             full_resolution_delay_ms: 0,
+            gallery_tile_size: 168,
         }
     }
 }
@@ -159,6 +162,14 @@ impl Default for Toolbar {
             opacity: 100,
         }
     }
+}
+
+/// Gallery card size range offered by the slider; thumbnails decode at 256 px.
+pub const TILE_SIZES: std::ops::RangeInclusive<u32> = 96..=256;
+
+/// `view.gallery_tile_size` clamped to [`TILE_SIZES`].
+pub fn tile_size(px: u32) -> f32 {
+    px.clamp(*TILE_SIZES.start(), *TILE_SIZES.end()) as f32
 }
 
 /// Percent opacity setting (clamped to 10–100) as an alpha factor.
@@ -544,6 +555,7 @@ color_space = "display_p3"
 canvas_background = "checkerboard"
 [view]
 default_size = "fit_width"
+gallery_tile_size = 9000
 [overlay]
 trigger = "hold"
 style = "floating"
@@ -577,6 +589,11 @@ next = ["n"]
         assert_eq!(c.toolbar.show, ToolbarShow::Always);
         assert_eq!(c.toolbar.opacity, 100);
         assert_eq!((alpha(0), alpha(80), alpha(255)), (0.1, 0.8, 1.));
+        assert_eq!(Config::default().view.gallery_tile_size, 168);
+        assert_eq!(
+            (tile_size(c.view.gallery_tile_size), tile_size(0)),
+            (256., 96.)
+        );
     }
 
     #[test]

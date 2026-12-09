@@ -5,15 +5,16 @@
 //! channel drained on the UI thread (`Msg`). Every job carries the source `epoch`, so results
 //! from a folder the user already left are dropped. See `docs/architecture.md`.
 
+mod settings;
+
 use crate::cache::{ByteLru, Weigh};
 use crate::config::{
-    self, Boundary, CanvasBg, Config, DisplaySize, DockSide, Edit, InfoStyle, LaunchView,
-    MemoryAggressiveness, MemoryPolicy, OverlayTrigger, RawMode, ScrollAction, SortBy, ThemeMode,
-    ToolbarShow,
+    self, Boundary, CanvasBg, Config, DisplaySize, DockSide, Edit, InfoStyle, MemoryPolicy,
+    OverlayTrigger, RawMode, ScrollAction, SortBy, ToolbarShow,
 };
 use crate::decode::{self, ImageInfo, Stage, Want};
 use crate::keys::{self, *};
-use crate::material::{self, Emphasis};
+use crate::material;
 use crate::palette::{self, Palette};
 use crate::source::{self, DirSource, MediaEntry, MediaSource};
 use anyhow::Context as _;
@@ -23,9 +24,11 @@ use futures::channel::oneshot;
 use futures::future::{Either, ready};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, h_flex, v_flex};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use settings::SettingsState;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,7 +36,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 
 const THUMB: u32 = 256;
-const CELL: f32 = 180.;
+/// Gallery grid side inset and the smallest gap between cards (logical px).
+const GRID_INSET: f32 = 12.;
+const GRID_MIN_GAP: f32 = 8.;
 /// Logical pixels the pointer must travel before it shows a hidden toolbar (ignores jitter).
 const TOOLBAR_DEAD_ZONE: f32 = 8.;
 
@@ -214,12 +219,6 @@ struct PaletteState {
     scroll: ScrollHandle,
 }
 
-struct SettingsState {
-    /// Action whose next keystroke becomes its binding.
-    capture: Option<&'static str>,
-    scroll: ScrollHandle,
-}
-
 pub struct Viewer {
     cfg: Arc<Config>,
     focus: FocusHandle,
@@ -280,6 +279,10 @@ pub struct Viewer {
     gallery: bool,
     gallery_scroll: UniformListScrollHandle,
     gallery_cols: usize,
+    /// Gallery card size slider (top bar popover).
+    tile_slider: Entity<SliderState>,
+    /// Card size while the slider is dragged; saved to `view.gallery_tile_size` on release.
+    tile_drag: Option<f32>,
     /// Info overlay pinned by the key (toggle and mouse triggers).
     show_info: bool,
     /// Hold trigger: the key is down.
@@ -287,6 +290,8 @@ pub struct Viewer {
     /// Mouse trigger: shown until this hide timer fires.
     info_mouse: Option<Task<()>>,
     settings: Option<SettingsState>,
+    /// Icon-only Settings rail preference for this app session.
+    settings_rail_collapsed: bool,
     /// Portal accent color, used by the GNOME scheme.
     accent: Option<Hsla>,
     /// Portal `org.gnome.desktop.interface font-name`, used by `theme.font = "gnome"`.
@@ -301,6 +306,8 @@ pub struct Viewer {
     pill_hover: bool,
     /// Mouse mode: toolbar shown until this hide timer fires.
     toolbar_mouse: Option<Task<()>>,
+    /// Toolbar filename column width from the last layout, for two-line middle truncation.
+    toolbar_name_w: std::rc::Rc<std::cell::Cell<Pixels>>,
     /// Where the pointer was first seen while the toolbar was hidden (dead-zone origin).
     toolbar_anchor: Option<Point<Pixels>>,
     /// Floating Information card position (window coordinates); `None` = top-right default.
@@ -317,6 +324,7 @@ pub struct Viewer {
     _dir_watcher: Option<notify::RecommendedWatcher>,
     _theme_watcher: Option<notify::RecommendedWatcher>,
     _appearance: Option<Subscription>,
+    _tile_slider: Subscription,
     _accent: Task<()>,
 }
 
@@ -336,6 +344,28 @@ impl Viewer {
         window.focus(&focus, cx);
 
         let appearance = cx.observe_window_appearance(window, |v, _, cx| v.reload_theme(cx));
+        let tile_slider = cx.new(|_| {
+            SliderState::new()
+                .min(*config::TILE_SIZES.start() as f32)
+                .max(*config::TILE_SIZES.end() as f32)
+                .step(8.)
+                .default_value(config::tile_size(cfg.view.gallery_tile_size))
+        });
+        let tile_sub = cx.subscribe(&tile_slider, |v, _, e: &SliderEvent, cx| match e {
+            SliderEvent::Change(s) => {
+                v.tile_drag = Some(s.end());
+                cx.notify();
+            }
+            SliderEvent::Release(s) => {
+                let size = s.end().round() as u32;
+                v.tile_drag = None;
+                let edit = (
+                    vec!["view".to_string(), "gallery_tile_size".to_string()],
+                    config::item(&size),
+                );
+                v.save(vec![edit], |c| c.view.gallery_tile_size = size, cx);
+            }
+        });
         // The portal accent (GNOME scheme): read once, then follow changes.
         let accent = cx.spawn(async move |this, cx| {
             use ashpd::desktop::settings::Settings;
@@ -439,10 +469,13 @@ impl Viewer {
             gallery: matches!(&boot.0, Launch::Gallery(_)),
             gallery_scroll: UniformListScrollHandle::new(),
             gallery_cols: 6,
+            tile_slider,
+            tile_drag: None,
             show_info: false,
             info_held: false,
             info_mouse: None,
             settings: None,
+            settings_rail_collapsed: false,
             accent: None,
             gnome_font: None,
             watching_config: false,
@@ -450,6 +483,7 @@ impl Viewer {
             pill_toggled: false,
             pill_hover: false,
             toolbar_mouse: None,
+            toolbar_name_w: Default::default(),
             toolbar_anchor: None,
             info_pos: None,
             info_drag: None,
@@ -461,6 +495,7 @@ impl Viewer {
             _dir_watcher: None,
             _theme_watcher: None,
             _appearance: Some(appearance),
+            _tile_slider: tile_sub,
             _accent: accent,
         };
         this.arm_watcher();
@@ -1891,18 +1926,44 @@ impl Viewer {
             ToolbarShow::Key => self.pill_toggled,
         }
     }
-    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = None;
-        self.settings = Some(SettingsState {
-            capture: None,
-            scroll: ScrollHandle::new(),
-        });
-        window.focus(&self.focus, cx);
-        cx.notify();
-    }
     fn on_toggle_pill(&mut self, _: &TogglePill, _: &mut Window, cx: &mut Context<Self>) {
         self.pill_toggled = !self.pill_toggled;
         cx.notify();
+    }
+    /// Toolbar button: cycle `toolbar.show` (mouse → always → key) and save it.
+    fn cycle_toolbar_show(&mut self, cx: &mut Context<Self>) {
+        let next = match self.cfg.toolbar.show {
+            ToolbarShow::Mouse => ToolbarShow::Always,
+            ToolbarShow::Always => ToolbarShow::Key,
+            ToolbarShow::Key => ToolbarShow::Mouse,
+        };
+        let edit = (
+            vec!["toolbar".to_string(), "show".to_string()],
+            config::item(&next),
+        );
+        self.save(vec![edit], |c| c.toolbar.show = next, cx);
+        let text = match next {
+            ToolbarShow::Mouse => "Toolbar shows when the mouse moves".to_string(),
+            ToolbarShow::Always => "Toolbar always shown".to_string(),
+            ToolbarShow::Key => match keys::keys_for(&self.cfg, "toggle_pill").first() {
+                Some(k) => format!("Toolbar hidden — press {} to show", k.to_uppercase()),
+                None => "Toolbar hidden".to_string(),
+            },
+        };
+        self.flash_edge(&text, cx);
+    }
+    /// Information header button: switch `overlay.style` between panel and floating card.
+    fn toggle_info_style(&mut self, cx: &mut Context<Self>) {
+        let next = match self.cfg.overlay.style {
+            InfoStyle::Panel => InfoStyle::Floating,
+            InfoStyle::Floating => InfoStyle::Panel,
+        };
+        let edit = (
+            vec!["overlay".to_string(), "style".to_string()],
+            config::item(&next),
+        );
+        self.info_drag = None;
+        self.save(vec![edit], |c| c.overlay.style = next, cx);
     }
     fn on_fullscreen(&mut self, _: &Fullscreen, w: &mut Window, _: &mut Context<Self>) {
         w.toggle_fullscreen();
@@ -2312,6 +2373,62 @@ fn fuzzy_score(q: &str, s: &str) -> Option<i64> {
 
 // ---------------------------------------------------------------- rendering
 
+/// Gallery columns and gap between cards: as many `tile`-wide cards as fit `width` with at
+/// least `GRID_MIN_GAP` between them, the leftover width spread evenly into the gaps.
+fn grid(width: f32, tile: f32) -> (usize, f32) {
+    let avail = (width - 2. * GRID_INSET).max(tile);
+    let cols = ((avail + GRID_MIN_GAP) / (tile + GRID_MIN_GAP))
+        .floor()
+        .max(1.) as usize;
+    let gap = if cols > 1 {
+        (avail - cols as f32 * tile) / (cols - 1) as f32
+    } else {
+        0.
+    };
+    (cols, gap)
+}
+
+/// Two lines of small text, height reserved so rows of tiles stay aligned; the end is cut
+/// if wrapping still needs a third line.
+fn two_lines(d: Div) -> Div {
+    d.text_xs()
+        .h(rems(0.75 * 1.618 * 2.))
+        .line_clamp(2)
+        .text_ellipsis()
+}
+
+/// `text` with its middle replaced by `…` so it fills at most two lines of `width`.
+/// shortcut: measured on one unwrapped line with a 10% allowance for word-wrap slack; a name
+/// that still wraps to three lines loses its end to the clamp. Shape per line if that shows.
+fn two_line_middle(text: &str, width: Pixels, window: &Window, cx: &App) -> SharedString {
+    let size = window.rem_size() * 0.75;
+    let mut font = window.text_style().font();
+    if let Some(family) = &cx.global::<crate::font::UiFont>().family {
+        // SharedString: an Arc clone.
+        font.family = family.clone();
+    }
+    let runs = [TextRun {
+        len: text.len(),
+        font: font.clone(),
+        ..Default::default()
+    }];
+    let mut wrapper = cx.text_system().line_wrapper(font, size);
+    let (cut, _) = wrapper.truncate_line(
+        SharedString::from(text.to_string()),
+        width * 1.8,
+        "…",
+        &runs,
+        TruncateFrom::Middle,
+    );
+    cut
+}
+
+/// The last path component of an entry name (entries are relative paths in recursive
+/// folders and archives).
+fn base_name(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
+}
+
 fn pill(p: &Palette) -> Div {
     h_flex()
         .gap_3()
@@ -2358,50 +2475,6 @@ const SORTS: &[(SortBy, &str)] = &[
     (SortBy::Size, "Size"),
     (SortBy::Random, "Random"),
 ];
-
-/// Background opacity choices in percent (toolbar and floating Information).
-const OPACITIES: &[(u8, &str)] = &[
-    (100, "Opaque"),
-    (90, "90%"),
-    (80, "80%"),
-    (70, "70%"),
-    (60, "60%"),
-    (50, "50%"),
-    (40, "40%"),
-];
-
-const FULL_RES_DELAYS: &[(u64, &str)] = &[
-    (0, "Only when zooming in"),
-    (500, "After 0.5 s on an image"),
-    (1000, "After 1 s on an image"),
-    (2000, "After 2 s on an image"),
-    (5000, "After 5 s on an image"),
-];
-
-const SIDES: &[(DockSide, &str)] = &[
-    (DockSide::Right, "Right"),
-    (DockSide::Left, "Left"),
-    (DockSide::Top, "Top"),
-    (DockSide::Bottom, "Bottom"),
-];
-
-const SIZES: &[(DisplaySize, &str)] = &[
-    (DisplaySize::Shrink, "Fit (no upscale)"),
-    (DisplaySize::Fit, "Fit"),
-    (DisplaySize::FitWidth, "Fit width"),
-    (DisplaySize::FitHeight, "Fit height"),
-    (DisplaySize::Fill, "Fill"),
-    (DisplaySize::Actual, "100%"),
-];
-
-/// `toggle_info` -> `Toggle info`
-fn action_label(name: &str) -> String {
-    let s = name.replace('_', " ");
-    let mut c = s.chars();
-    c.next()
-        .map(|f| f.to_uppercase().chain(c).collect())
-        .unwrap_or_default()
-}
 
 /// Whether a released key is the last key of one of these bindings (`ctrl-i`, `g g`, `i`).
 fn is_bound(bindings: &[&str], key: &str) -> bool {
@@ -2452,23 +2525,6 @@ fn icon_action<A: Action + Clone>(
         .on_click(move |_, window, cx| window.dispatch_action(Box::new(action.clone()), cx))
 }
 
-/// One Material 3 list row of the settings page: headline on the left, control on the right.
-fn settings_row(title: &str, p: &Palette) -> Div {
-    h_flex()
-        .min_h(px(48.))
-        .gap_4()
-        .flex_wrap()
-        .justify_between()
-        .items_center()
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(140.))
-                .text_color(p.on_surface)
-                .child(title.to_string()),
-        )
-}
-
 impl Viewer {
     fn render_canvas(&mut self, p: &Palette, window: &mut Window) -> AnyElement {
         let img = self.shown.as_ref().map(|s| s.view.clone());
@@ -2515,8 +2571,21 @@ impl Viewer {
         .into_any_element()
     }
 
-    fn render_gallery(&mut self, p: &Palette, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
-        let cols = ((f32::from(width) - 24.) / CELL).floor().max(1.) as usize;
+    fn render_gallery(
+        &mut self,
+        p: &Palette,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let saved = config::tile_size(self.cfg.view.gallery_tile_size);
+        let tile = self.tile_drag.unwrap_or(saved);
+        // Follow a file reload; a drag in progress owns the slider.
+        if self.tile_drag.is_none() && self.tile_slider.read(cx).value().end() != saved {
+            self.tile_slider
+                .update(cx, |s, cx| s.set_value(saved, window, cx));
+        }
+        let (cols, gap) = grid(f32::from(width), tile);
         if self.gallery_cols != cols {
             self.gallery_cols = cols;
             self.gallery_scroll
@@ -2527,7 +2596,7 @@ impl Viewer {
         let list = uniform_list(
             "gallery",
             rows,
-            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 this.gallery_visible = range.start * cols..range.end * cols;
                 let rows = range
                     .map(|row| {
@@ -2536,11 +2605,11 @@ impl Viewer {
                                 this.request_thumb(i);
                                 let thumb = this.thumbs.get(&i).map(|t| t.0.clone());
                                 let selected = i == this.index;
-                                let name = this.entries[i].name.clone();
                                 v_flex()
                                     .id(("cell", i))
-                                    .w(px(CELL - 12.))
-                                    .h(px(CELL - 12.))
+                                    .flex_none()
+                                    .w(px(tile))
+                                    .h(px(tile))
                                     .p_2()
                                     .gap_1()
                                     .rounded_xl()
@@ -2583,16 +2652,19 @@ impl Viewer {
                                             }),
                                     )
                                     .child(
-                                        div()
-                                            .w_full()
-                                            .text_xs()
+                                        two_lines(div().flex_none().w_full())
                                             .text_color(if selected {
                                                 p.on_secondary_container
                                             } else {
                                                 p.on_surface_variant
                                             })
-                                            .truncate()
-                                            .child(name),
+                                            // Tile minus p_2 padding and the 2 px border.
+                                            .child(two_line_middle(
+                                                base_name(&this.entries[i].name),
+                                                px(tile - 20.),
+                                                window,
+                                                cx,
+                                            )),
                                     )
                                     .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
                                         v.set_index(i, cx);
@@ -2602,7 +2674,11 @@ impl Viewer {
                                     }))
                             })
                             .collect::<Vec<_>>();
-                        h_flex().h(px(CELL)).px_3().gap_3().children(cells)
+                        h_flex()
+                            .h(px(tile + GRID_INSET))
+                            .px(px(GRID_INSET))
+                            .gap(px(gap))
+                            .children(cells)
                     })
                     .collect();
                 this.start_thumbs();
@@ -2630,7 +2706,9 @@ impl Viewer {
                                 div()
                                     .text_lg()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("Gallery"),
+                                    .truncate()
+                                    .text_ellipsis_middle()
+                                    .child(self.source.source_label()),
                             )
                             .child(
                                 div()
@@ -2639,10 +2717,48 @@ impl Viewer {
                                     .child(format!("{} images", self.entries.len())),
                             ),
                     )
-                    .child(self.viewer_tools(&p, cx)),
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(self.tile_size_popover(&p, tile, cx))
+                            .child(self.viewer_tools(&p, cx)),
+                    ),
             )
             .child(list)
             .into_any_element()
+    }
+
+    /// Top-bar icon button opening a card-size slider.
+    fn tile_size_popover(&self, p: &Palette, tile: f32, cx: &Context<Self>) -> Popover {
+        let slider = self.tile_slider.clone();
+        let p = *p;
+        Popover::new("tile-size")
+            .anchor(Anchor::TopRight)
+            .trigger(material::icon_button(
+                "tile-size-trigger",
+                "Card size",
+                IconName::LayoutGrid,
+                &p,
+                false,
+                cx,
+            ))
+            .content(move |_, _, _| {
+                v_flex()
+                    .w(px(240.))
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .text_sm()
+                            .child(div().text_color(p.on_surface).child("Card size"))
+                            .child(
+                                div()
+                                    .text_color(p.on_surface_variant)
+                                    .child(format!("{tile:.0} px")),
+                            ),
+                    )
+                    .child(Slider::new(&slider).accessibility_label("Card size"))
+            })
     }
 
     fn viewer_tools(&self, p: &Palette, cx: &Context<Self>) -> Div {
@@ -2701,6 +2817,10 @@ impl Viewer {
         }
         let e = self.entries.get(self.index)?;
         let zoom = (self.effective_zoom(window) * self.shown_scale() * 100.).round();
+        // The name column's width is only known after layout; use last frame's.
+        let measured = self.toolbar_name_w.clone();
+        let name_w = measured.get();
+        let name = base_name(&e.name);
         let status = h_flex()
             .w_full()
             .min_w_0()
@@ -2712,21 +2832,32 @@ impl Viewer {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_color(p.on_surface)
-                    .child(e.name.clone()),
+                    .child(two_lines(div().w_full()).text_color(p.on_surface).child(
+                        if name_w > px(0.) {
+                            two_line_middle(name, name_w, window, cx)
+                        } else {
+                            SharedString::from(name.to_string())
+                        },
+                    ))
+                    .on_children_prepainted(move |b, window, _| {
+                        if let Some(b) = b.first()
+                            && (b.size.width - measured.get()).abs() > px(0.5)
+                        {
+                            measured.set(b.size.width);
+                            window.refresh();
+                        }
+                    }),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .child(format!("{} / {}", self.index + 1, self.entries.len())),
-            )
-            .child(div().flex_none().child(format!("{zoom}%")))
             .when(self.source.is_archive(), |d| {
                 d.child(
-                    badge(self.source.source_label(), p, false)
-                        .max_w(px(108.))
-                        .truncate(),
+                    two_lines(div().flex_none().max_w(px(108.)))
+                        .text_color(p.on_surface_variant)
+                        .child(two_line_middle(
+                            &self.source.source_label(),
+                            px(108.),
+                            window,
+                            cx,
+                        )),
                 )
             });
         let status = match self.shown.as_ref().map(|s| s.base.stage) {
@@ -2741,6 +2872,13 @@ impl Viewer {
                     .as_ref()
                     .is_none_or(|s| s.key.0 != self.key(self.index)),
             |d| d.child(div().flex_none().text_color(p.primary).child("Loading…")),
+        );
+        let status = status.child(
+            v_flex()
+                .flex_none()
+                .items_end()
+                .child(format!("{} / {}", self.index + 1, self.entries.len()))
+                .child(format!("{zoom}%")),
         );
         Some(
             material::toolbar(p)
@@ -2797,7 +2935,19 @@ impl Viewer {
                                     cx,
                                 )),
                         )
-                        .child(self.viewer_tools(p, cx)),
+                        .child(self.viewer_tools(p, cx).child({
+                            let (label, icon) = match self.cfg.toolbar.show {
+                                ToolbarShow::Mouse => {
+                                    ("Toolbar: show on mouse movement", IconName::MousePointer)
+                                }
+                                ToolbarShow::Always => ("Toolbar: always shown", IconName::Pin),
+                                ToolbarShow::Key => {
+                                    ("Toolbar: hidden, toggle with key", IconName::EyeOff)
+                                }
+                            };
+                            material::icon_button("toolbar-show", label, icon, p, false, cx)
+                                .on_click(cx.listener(|v, _, _, cx| v.cycle_toolbar_show(cx)))
+                        })),
                 ),
         )
     }
@@ -2912,31 +3062,52 @@ impl Viewer {
                     .font_weight(FontWeight::MEDIUM)
                     .child("Information"),
             )
-            .child(
-                material::icon_button(
-                    "close-info",
-                    "Close information",
-                    IconName::Close,
-                    p,
-                    false,
-                    cx,
-                )
-                .on_click(cx.listener(|v, _, window, cx| {
-                    v.show_info = false;
-                    v.info_held = false;
-                    v.info_mouse = None;
-                    window.focus(&v.focus, cx);
-                    cx.notify();
-                })),
-            );
+            .child({
+                let (label, icon) = match self.cfg.overlay.style {
+                    InfoStyle::Panel => ("Float as card", IconName::PictureInPicture2),
+                    InfoStyle::Floating => ("Dock as panel", IconName::PanelRight),
+                };
+                h_flex()
+                    .gap_1()
+                    .child(
+                        material::icon_button("info-style", label, icon, p, false, cx)
+                            .on_click(cx.listener(|v, _, _, cx| v.toggle_info_style(cx))),
+                    )
+                    .child(
+                        material::icon_button(
+                            "close-info",
+                            "Close information",
+                            IconName::Close,
+                            p,
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|v, _, window, cx| {
+                            v.show_info = false;
+                            v.info_held = false;
+                            v.info_mouse = None;
+                            window.focus(&v.focus, cx);
+                            cx.notify();
+                        })),
+                    )
+            });
         Some(if let Some(dock) = workspace.dock {
-            outer
+            // M3 side/bottom sheet: one divider on the edge that faces the image.
+            let divided = if dock.left() > px(0.) {
+                outer.border_l_1()
+            } else if dock.top() > px(0.) {
+                outer.border_t_1()
+            } else if workspace.origin.x > px(0.) {
+                outer.border_r_1()
+            } else {
+                outer.border_b_1()
+            };
+            divided
                 .left(dock.left())
                 .top(dock.top())
                 .w(dock.size.width)
                 .h(dock.size.height)
                 .bg(p.surface_container)
-                .border_1()
                 .border_color(p.outline_variant)
                 .child(header)
                 .child(card.flex_1())
@@ -3006,387 +3177,6 @@ impl Viewer {
         true
     }
 
-    /// Change one key binding (`None` resets it to the default) and persist it.
-    fn rebind(&mut self, name: &'static str, keys: Option<Vec<String>>, cx: &mut Context<Self>) {
-        let edit = (
-            vec!["keys".to_string(), name.to_string()],
-            keys.as_ref().and_then(config::item),
-        );
-        self.save(
-            vec![edit],
-            |c| match keys {
-                Some(k) => {
-                    c.keys.insert(name.to_string(), k);
-                }
-                None => {
-                    c.keys.remove(name);
-                }
-            },
-            cx,
-        );
-    }
-
-    /// A settings row whose menu button lists mutually exclusive options; picking one writes
-    /// `section.key`.
-    fn choice_row<T: Copy + PartialEq + serde::Serialize + 'static>(
-        title: &'static str,
-        path: [&'static str; 2],
-        cur: T,
-        opts: &'static [(T, &'static str)],
-        set: fn(&mut Config, T),
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        // A value typed into the file that the menu doesn't offer.
-        let current = opts.iter().find(|o| o.0 == cur).map_or("Custom", |o| o.1);
-        let viewer = cx.entity();
-        let trigger = material::button(
-            SharedString::from(format!("{}.{}", path[0], path[1])),
-            p,
-            Emphasis::Outlined,
-            cx,
-        )
-        .label(current)
-        .dropdown_caret(true)
-        .accessibility_label(format!("{title}: {current}"));
-        settings_row(title, p).child(trigger.dropdown_menu_with_anchor(
-            Anchor::TopRight,
-            move |menu, _, _| {
-                opts.iter()
-                    .fold(menu.min_w(px(200.)), |menu, &(val, label)| {
-                        // Entity handles are cheap refcounts; each item's handler owns one.
-                        let viewer = viewer.clone();
-                        menu.item(PopupMenuItem::new(label).checked(val == cur).on_click(
-                            move |_, _, cx| {
-                                let edit = (
-                                    vec![path[0].to_string(), path[1].to_string()],
-                                    config::item(&val),
-                                );
-                                viewer.update(cx, |v, cx| v.save(vec![edit], |c| set(c, val), cx));
-                            },
-                        ))
-                    })
-            },
-        ))
-    }
-
-    fn render_settings(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let st = self.settings.as_ref()?;
-        let c = &self.cfg;
-        let subheader = |t: &'static str| {
-            div()
-                .pt_4()
-                .pb_1()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.primary)
-                .child(t)
-        };
-        let divider = || div().mt_2().h(px(1.)).flex_none().bg(p.outline_variant);
-        let mut keys_list = v_flex();
-        for (n, (name, _)) in keys::default_keys().into_iter().enumerate() {
-            let capturing = st.capture == Some(name);
-            let bound = keys::keys_for(c, name).join("  ");
-            let label = if capturing {
-                "Press a key… (Esc cancels)".to_string()
-            } else if bound.is_empty() {
-                "Unbound".to_string()
-            } else {
-                bound
-            };
-            let reset = c.keys.contains_key(name).then(|| {
-                material::button(("reset", n), p, Emphasis::Text, cx)
-                    .label("Reset")
-                    .on_click(cx.listener(move |v, _, _, cx| v.rebind(name, None, cx)))
-            });
-            let r = settings_row(&action_label(name), p).child(
-                h_flex().gap_1().children(reset).child(
-                    material::button(
-                        ("bind", n),
-                        p,
-                        if capturing {
-                            Emphasis::Tonal
-                        } else {
-                            Emphasis::Outlined
-                        },
-                        cx,
-                    )
-                    .label(label)
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        if let Some(s) = &mut v.settings {
-                            s.capture = Some(name);
-                        }
-                        window.focus(&v.focus, cx);
-                        cx.notify();
-                    })),
-                ),
-            );
-            keys_list = keys_list.child(r);
-        }
-        let card = material::dialog(p)
-            .flex()
-            .flex_col()
-            .id("settings")
-            .track_scroll(&st.scroll)
-            .overflow_y_scroll()
-            .w(px(720.))
-            .max_w_full()
-            .max_h_full()
-            .text_sm()
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Settings"),
-                            )
-                            .child(
-                                material::button("done-settings", p, Emphasis::Filled, cx)
-                                    .label("Done")
-                                    .on_click(cx.listener(|v, _, window, cx| {
-                                        v.settings = None;
-                                        window.focus(&v.focus, cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.on_surface_variant)
-                            .truncate()
-                            .child(format!("Saved to {}", config::config_path().display())),
-                    ),
-            )
-            .child(subheader("Viewing"))
-            .child(Self::choice_row(
-                "Default size",
-                ["view", "default_size"],
-                c.view.default_size,
-                SIZES,
-                |c, v| c.view.default_size = v,
-                p,
-                cx,
-            ))
-            .child(Self::choice_row(
-                "Open folders and archives in",
-                ["general", "launch_view"],
-                c.general.launch_view,
-                &[
-                    (LaunchView::Image, "Image view"),
-                    (LaunchView::Gallery, "Gallery"),
-                ],
-                |c, v| c.general.launch_view = v,
-                p,
-                cx,
-            ))
-            .child(Self::choice_row(
-                "Full resolution",
-                ["view", "full_resolution_delay_ms"],
-                c.view.full_resolution_delay_ms,
-                FULL_RES_DELAYS,
-                |c, v| c.view.full_resolution_delay_ms = v,
-                p,
-                cx,
-            ))
-            .child(Self::choice_row(
-                "Mouse wheel",
-                ["navigation", "scroll_action"],
-                c.navigation.scroll_action,
-                &[
-                    (ScrollAction::Zoom, "Zoom"),
-                    (ScrollAction::Navigate, "Next / previous"),
-                ],
-                |c, v| c.navigation.scroll_action = v,
-                p,
-                cx,
-            ))
-            .child(Self::choice_row(
-                "At folder end",
-                ["navigation", "folder_boundary"],
-                c.navigation.folder_boundary,
-                &[
-                    (Boundary::NextFolder, "Go to next folder"),
-                    (Boundary::Wrap, "Repeat this folder"),
-                    (Boundary::Stop, "Stop"),
-                ],
-                |c, v| c.navigation.folder_boundary = v,
-                p,
-                cx,
-            ))
-            .child(Self::choice_row(
-                "Sort by",
-                ["general", "sort_by"],
-                c.general.sort_by,
-                SORTS,
-                |c, v| c.general.sort_by = v,
-                p,
-                cx,
-            ))
-            .child(Self::choice_row(
-                "Order",
-                ["general", "sort_descending"],
-                c.general.sort_descending,
-                &[(false, "Ascending"), (true, "Descending")],
-                |c, v| c.general.sort_descending = v,
-                p,
-                cx,
-            ))
-            .child(divider())
-            .child(subheader("Performance"))
-            .child(Self::choice_row(
-                "Memory aggressiveness",
-                ["performance", "memory_aggressiveness"],
-                c.performance.memory_aggressiveness,
-                &[
-                    (MemoryAggressiveness::Low, "Low — save RAM"),
-                    (MemoryAggressiveness::Balanced, "Balanced"),
-                    (MemoryAggressiveness::High, "High — preload more"),
-                ],
-                |c, v| c.performance.memory_aggressiveness = v,
-                p,
-                cx,
-            ))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.on_surface_variant)
-                    .child(format!(
-                        "{} image cache · {} thumbnails · {} ahead / {} behind",
-                        human_size(self.memory.image_bytes as u64),
-                        human_size(self.memory.thumb_bytes as u64),
-                        self.memory.ahead,
-                        self.memory.behind,
-                    )),
-            )
-            .child(divider())
-            .child(subheader("Toolbar"))
-            .child(Self::choice_row(
-                "Show",
-                ["toolbar", "show"],
-                c.toolbar.show,
-                &[
-                    (ToolbarShow::Mouse, "When the mouse moves"),
-                    (ToolbarShow::Always, "Always"),
-                    (ToolbarShow::Key, "Hidden, toggle with key"),
-                ],
-                |c, v| c.toolbar.show = v,
-                p,
-                cx,
-            ))
-            .child(Self::choice_row(
-                "Opacity",
-                ["toolbar", "opacity"],
-                c.toolbar.opacity,
-                OPACITIES,
-                |c, v| c.toolbar.opacity = v,
-                p,
-                cx,
-            ))
-            .child(divider())
-            .child(subheader("Information"))
-            .child(Self::choice_row(
-                "Show",
-                ["overlay", "trigger"],
-                c.overlay.trigger,
-                &[
-                    (OverlayTrigger::Toggle, "Toggle with key"),
-                    (OverlayTrigger::Mouse, "On mouse movement"),
-                    (OverlayTrigger::Hold, "While key is held"),
-                ],
-                |c, v| c.overlay.trigger = v,
-                p,
-                cx,
-            ))
-            .child(Self::choice_row(
-                "Display as",
-                ["overlay", "style"],
-                c.overlay.style,
-                &[
-                    (InfoStyle::Panel, "Side panel"),
-                    (InfoStyle::Floating, "Floating card"),
-                ],
-                |c, v| c.overlay.style = v,
-                p,
-                cx,
-            ))
-            .when(c.overlay.style == InfoStyle::Floating, |d| {
-                d.child(Self::choice_row(
-                    "Card opacity",
-                    ["overlay", "floating_opacity"],
-                    c.overlay.floating_opacity,
-                    OPACITIES,
-                    |c, v| c.overlay.floating_opacity = v,
-                    p,
-                    cx,
-                ))
-            })
-            .when(c.overlay.style == InfoStyle::Panel, |d| {
-                d.child(Self::choice_row(
-                    "Panel in wide windows",
-                    ["overlay", "landscape_position"],
-                    c.overlay.landscape_position,
-                    SIDES,
-                    |c, v| c.overlay.landscape_position = v,
-                    p,
-                    cx,
-                ))
-                .child(Self::choice_row(
-                    "Panel in tall windows",
-                    ["overlay", "portrait_position"],
-                    c.overlay.portrait_position,
-                    SIDES,
-                    |c, v| c.overlay.portrait_position = v,
-                    p,
-                    cx,
-                ))
-            })
-            .child(divider())
-            .child(subheader("Appearance"))
-            .child(Self::choice_row(
-                "Color scheme",
-                ["theme", "source"],
-                palette::SCHEMES
-                    .iter()
-                    .find(|s| s.0 == c.theme.source)
-                    .map_or("noctalia", |s| s.0),
-                palette::SCHEMES,
-                |c, v| c.theme.source = v.to_string(),
-                p,
-                cx,
-            ))
-            .child(Self::choice_row(
-                "Mode",
-                ["theme", "mode"],
-                c.theme.mode,
-                &[
-                    (ThemeMode::Auto, "Follow system"),
-                    (ThemeMode::Dark, "Dark"),
-                    (ThemeMode::Light, "Light"),
-                ],
-                |c, v| c.theme.mode = v,
-                p,
-                cx,
-            ))
-            .child(divider())
-            .child(subheader("Key bindings"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.on_surface_variant)
-                    .pb_2()
-                    .child("Click a binding, then press the new key. Reset restores the defaults."),
-            )
-            .child(keys_list);
-        Some(card)
-    }
-
     fn render_palette(&self, p: &Palette, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let st = self.palette.as_ref()?;
         let matches = self.palette_matches(&st.query);
@@ -3434,7 +3224,10 @@ impl Viewer {
                         .border_2()
                         .border_color(p.primary)
                         .bg(p.surface_container_highest)
-                        .child(IconName::Search)
+                        .child(
+                            gpui_kit::component::Icon::new(IconName::Search)
+                                .text_color(p.on_surface_variant),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -3539,7 +3332,7 @@ impl Render for Viewer {
         }
 
         let body = if self.gallery {
-            self.render_gallery(&p, workspace.content.width, cx)
+            self.render_gallery(&p, workspace.content.width, window, cx)
         } else {
             self.render_canvas(&p, window)
         };
@@ -3596,14 +3389,8 @@ impl Render for Viewer {
             .on_action(cx.listener(Self::on_confirm))
             .on_action(cx.listener(Self::on_palette_backspace))
             .on_action(cx.listener(Self::on_open_settings))
-            .on_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| {
-                if let Some(name) = v.settings.as_mut().and_then(|s| s.capture.take()) {
-                    cx.stop_propagation();
-                    if e.keystroke.key != "escape" {
-                        let ks = e.keystroke.unparse(OperatingSystem::Linux);
-                        v.rebind(name, Some(vec![ks]), cx);
-                    }
-                    cx.notify();
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
+                if v.settings_key_down(e, window, cx) {
                     return;
                 }
                 let Some(p) = &mut v.palette else { return };
@@ -3774,13 +3561,8 @@ impl Render for Viewer {
                                             .child(text)
                                             .when(undo, |d| {
                                                 d.child(
-                                                    div()
-                                                        .id("undo")
-                                                        .px_2()
-                                                        .rounded_full()
-                                                        .text_color(p.primary)
-                                                        .cursor_pointer()
-                                                        .child("Undo")
+                                                    material::inverse_text_button("undo", &p, cx)
+                                                        .label("Undo")
                                                         .on_click(cx.listener(|v, _, _, cx| {
                                                             v.undo_trash(cx)
                                                         })),
@@ -3797,34 +3579,21 @@ impl Render for Viewer {
                     .flatten(),
                 |d, info| d.child(info),
             )
-            .when_some(self.render_settings(&p, cx), |d, page| {
-                d.child(
-                    div()
-                        .id("settings-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .bg(p.shadow.opacity(0.45))
-                        .flex()
-                        .justify_center()
-                        .items_center()
-                        .p_6()
-                        // Clicks on the dimmed area close the page; the card stops propagation.
-                        .on_click(cx.listener(|v, _, window, cx| {
-                            v.settings = None;
-                            window.focus(&v.focus, cx);
-                            cx.notify();
-                        }))
-                        .child(page),
-                )
-            })
+            .children(self.render_settings(&p, window, cx))
             .when_some(self.render_palette(&p, cx), |d, pal| {
                 d.child(
                     div()
+                        .id("jump-backdrop")
                         .absolute()
                         .inset_0()
                         .occlude()
                         .bg(p.shadow.opacity(0.35))
+                        // The palette stops its own clicks, so this fires only outside it.
+                        .on_click(cx.listener(|v, _, window, cx| {
+                            v.palette = None;
+                            window.focus(&v.focus, cx);
+                            cx.notify();
+                        }))
                         .flex()
                         .justify_center()
                         .items_start()
@@ -3840,11 +3609,23 @@ impl Render for Viewer {
 #[cfg(test)]
 mod tests {
     use super::{
-        DockSide, Viewer, Workspace, action_label, fuzzy_score, is_bound, past_dead_zone,
-        utc_minutes,
+        DockSide, Viewer, Workspace, base_name, fuzzy_score, grid, is_bound, past_dead_zone,
+        settings::action_label, utc_minutes,
     };
     use gpui_kit::{Bounds, Pixels, Size, point, px, size};
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn gallery_grid_fills_width() {
+        // 1000 px: old 180 px pitch gave 5 columns and a ragged right edge.
+        let (cols, gap) = grid(1000., 168.);
+        assert_eq!(cols, 5);
+        assert!((5. * 168. + 4. * gap + 24. - 1000.).abs() < 1e-3);
+        assert_eq!(grid(1100., 168.).0, 6);
+        assert_eq!(grid(100., 168.), (1, 0.));
+        assert_eq!(base_name("a/b/c.jpg"), "c.jpg");
+        assert_eq!(base_name("c.jpg"), "c.jpg");
+    }
 
     #[test]
     fn fuzzy() {

@@ -3,6 +3,14 @@
 Short records of choices that differ from `specs.md` or that a future reader would question.
 Newest first. Add an entry whenever you deviate from the spec or pick between real options.
 
+## 2026-12-09: In-place toggles save to the config; snackbar action uses its own ink
+
+The toolbar show-mode button and the Information dock/float switch write `toolbar.show` and
+`overlay.style` like the Settings menus, so the choice survives a restart instead of being a
+session-only override. The trash snackbar sits on the inverse surface; the palette has no
+inverse primary, and `primary` on that fill fails contrast in dark schemes, so Undo uses the
+snackbar's `surface` ink with a state layer rather than an accent colour.
+
 ## 2026-12-09: Memory presets rather than a process-wide RAM ceiling
 
 Keep the displayed image and visible thumbnails usable even when their pixels exceed a

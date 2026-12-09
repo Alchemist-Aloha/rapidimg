@@ -8,8 +8,11 @@ Every key is optional.
   `general.launch_view` only matters at launch.
 - **Invalid file:** at startup it is logged and defaults apply. While running it is logged and
   toasted once, and the current settings stay.
-- **Settings page (`Ctrl+,`):** edits the common keys and writes them back to this file. It
-  changes only those keys and keeps your comments.
+- **Settings (`Ctrl+,`):** use the left rail to switch between Viewing, Performance, Appearance,
+  Interface, and Shortcuts. Changes apply immediately and preserve unrelated keys and comments.
+  The rail's top button switches to icons only and remembers the choice until rapidimg exits.
+  **Tab** and **Shift+Tab** move between controls. With a rail item focused, **↑ / ↓** switch pages.
+  **Interface** contains the Toolbar and Information panel controls.
 
 ## Reference
 
@@ -22,14 +25,15 @@ Every key is optional.
 | `general.borderless` | `false` | Request no decorations (tiling compositors) |
 | `general.launch_view` | `"image"` | View a folder or archive opens in at launch: `image` (first image) or `gallery` (thumbnail grid). `--gallery` always opens the grid, and an image file always opens in image view |
 | `view.default_size` | `"shrink"` | Size of each new image: `shrink` (fit, never upscale), `fit`, `fit_width`, `fit_height`, `fill` (cover), `actual` (100%) |
+| `view.gallery_tile_size` | `168` | Gallery card size in logical px, 96–256 (out-of-range values are clamped). The gallery's card-size slider sets it |
 | `view.full_resolution_delay_ms` | `0` | Pause on an image before its full resolution replaces the screen-size copy. `0` (default) disables the timer, so full resolution loads only when you zoom in or go to 100% |
 | `overlay.trigger` | `"toggle"` | When Information shows: `toggle` (the key turns it on and off), `mouse` (a temporary card on movement; the key pins it), `hold` (while the key is held) |
 | `overlay.hide_delay_ms` | `2500` | Idle time before the `mouse` Information card and the `mouse` toolbar hide |
-| `overlay.style` | `"panel"` | `panel`: a pane beside the image (the image region shrinks). `floating`: a card over the image that you move by dragging its header. In this release the card's position is not saved between runs |
+| `overlay.style` | `"panel"` | `panel`: a pane beside the image (the image region shrinks). `floating`: a card over the image that you move by dragging its header. In this release the card's position is not saved between runs. The header's dock/float button switches and saves this |
 | `overlay.landscape_position` | `"right"` | Panel edge when the window is at least as wide as it is tall: `left`, `right`, `top`, `bottom` |
 | `overlay.portrait_position` | `"top"` | Panel edge when the window is taller than it is wide |
 | `overlay.floating_opacity` | `100` | Floating card background opacity in percent, from 10 to 100 |
-| `toolbar.show` | `"mouse"` | Bottom toolbar: `mouse` (pointer movement of more than 8 px over the image shows it; it hides after `overlay.hide_delay_ms` idle), `always`, `key` (hidden until `toggle_pill`) |
+| `toolbar.show` | `"mouse"` | Bottom toolbar: `mouse` (pointer movement of more than 8 px over the image shows it; it hides after `overlay.hide_delay_ms` idle), `always`, `key` (hidden until `toggle_pill`). The toolbar's own show-mode button cycles and saves these |
 | `toolbar.opacity` | `100` | Toolbar background opacity in percent, from 10 to 100 |
 | `navigation.folder_boundary` | `"next_folder"` | At first/last image: `stop`, `wrap` (repeat folder), `next_folder`. With `next_folder`, nearby directories and random-access ZIP/TAR archives can preload in the background |
 | `navigation.scroll_action` | `"zoom"` | Wheel: `zoom` (to cursor) or `navigate`; `Ctrl`+wheel always zooms |
@@ -111,8 +115,8 @@ A panel changes fit sizes and gallery columns, but keeps manual zoom at the same
 shows the card-opacity row only for the floating style, and the two panel-position rows only for
 the panel style.
 
-On the settings page, click a binding and press the new key to replace that action's keys
-(written as `[keys] <action> = ["<key>"]`). **Reset** removes the override. To give an action
+On the **Shortcuts** page, select a binding and press the new key to replace that action's keys
+(written as `[keys] <action> = ["<key>"]`). **Esc** cancels capture; **Reset** removes the override. To give an action
 several keys, edit the file.
 
 ## Color schemes

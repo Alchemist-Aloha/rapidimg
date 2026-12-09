@@ -152,7 +152,7 @@ fn main() {
     let boot = viewer::boot(&cfg, &pool, path, gallery);
     log::debug!("startup: config and pool ready at {} ms", since_start());
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(material::Assets)
         .run(move |cx| {
             log::debug!("startup: GPUI app running at {} ms", since_start());
             gpui_kit::init(cx);

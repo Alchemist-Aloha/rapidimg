@@ -11,10 +11,20 @@ All notable changes to this project are documented here. Format:
 - rapidimg draws its text in your desktop font. New settings `theme.font` (default `"noctalia"`; also `"kde"`, `"gnome"`, `"system"` or a family name) and `theme.font_size` (points; `0` follows the desktop). With Noctalia it uses the shell font and text scale, and follows changes live. This also removes the startup warning about `.SystemUIFont`.
 - SVG and SVGZ vector images (resvg). They render at the size the screen needs, re-render at up to 4096 px when you zoom in, and show the document's own size in the info panel. Text uses the system fonts.
 - New setting `general.launch_view` (Settings → Viewing → "Open folders and archives in") picks whether a folder or archive opens in image view or the thumbnail grid. `--gallery` still forces the grid.
+- The toolbar has a button that cycles how it shows: on mouse movement, always, or hidden until the `toggle_pill` key (`B`). The choice is saved as `toolbar.show`.
+- A card-size slider in the gallery's top bar resizes thumbnail cards (96–256 px), saved as `view.gallery_tile_size`.
+- The Information panel and floating card have a header button that switches between the two styles (saved as `overlay.style`).
 - **Settings → Performance → Memory aggressiveness** changes image and thumbnail cache sizes and neighbor preloading live. Low uses less RAM; High keeps more images ready for browsing.
 
 ### Changed
 
+- Clicking outside the Jump to file search closes it.
+- Gallery cards fill the window width: a column is added whenever it fits with at least 8 px between cards, and the leftover width is spread into the gaps instead of a blank strip on the right.
+- The toolbar and gallery cards show only the file name, without its folder. File names in the toolbar and on gallery cards, and the archive name in the toolbar, use up to two lines; longer names keep their start and end and drop the middle (`IMG_2024…0042.jpg`).
+- The toolbar stacks the position (`3 / 120`) above the zoom percentage, to the right of the name.
+- The gallery header shows the folder or archive name instead of "Gallery", on one line with a middle ellipsis.
+- Material 3 consistency pass: Information and Settings section labels share one style (primary, medium weight); the docked Information panel draws only the divider that faces the image; the trash snackbar's Undo is a real text button; the search field's icon uses the variant ink.
+- Settings uses a collapsible Material 3 navigation rail with separate pages for Viewing, Performance, Appearance, Interface, and Shortcuts.
 - JPEG XL decodes through the system libjxl by default, about 3× faster than jxl-oxide (24 MP: 170 → 60 ms; first image on screen 369 → 261 ms). Packages now depend on `libjxl`; jxl-oxide remains the fallback and is used by `--no-default-features` builds.
 - AVIF decodes through the system libavif and dav1d by default, about 12–15% faster (24 MP: 140 → 124 ms). Packages now depend on `libavif`; avif-decode remains the fallback. Chroma is upsampled bilinearly, so hard colour edges look slightly softer than before.
 - Still WebP decodes with libwebp's threaded mode, about a third faster (24 MP: 119 → 80 ms).

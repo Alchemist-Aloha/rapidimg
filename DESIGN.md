@@ -54,7 +54,7 @@ typography:
   section-label:
     fontFamily: "system-ui, sans-serif"
     fontSize: "14px"
-    fontWeight: 600
+    fontWeight: 500
     lineHeight: 1.618
   query:
     fontFamily: "system-ui, sans-serif"
@@ -138,8 +138,23 @@ components:
     textColor: "{colors.on-surface}"
     rounded: "{rounded.raised}"
     typography: "{typography.body}"
-    padding: "{spacing.gutter}"
-    width: "720px"
+    width: "800px"
+    height: "640px"
+  settings-rail:
+    backgroundColor: "{colors.surface-container-high}"
+    textColor: "{colors.on-surface-variant}"
+    typography: "{typography.label}"
+    width: "88px"
+  settings-rail-collapsed:
+    backgroundColor: "{colors.surface-container-high}"
+    textColor: "{colors.on-surface-variant}"
+    width: "64px"
+  settings-rail-indicator:
+    backgroundColor: "{colors.secondary-container}"
+    textColor: "{colors.on-secondary-container}"
+    rounded: "{rounded.full}"
+    width: "56px"
+    height: "32px"
   jump-palette:
     backgroundColor: "{colors.surface-container-high}"
     textColor: "{colors.on-surface}"
@@ -215,9 +230,9 @@ When a source provides Material roles, keep them. Derive missing roles from the 
 
 Use GPUI's inherited system UI face; `system-ui, sans-serif` approximates it in the sidecar. There is no separate display face. The default line-height multiplier is about 1.618.
 
-- **Titles:** Settings is 20 px, Gallery 18 px, and Information 16 px, all medium weight.
+- **Titles:** Settings is 20 px, the gallery header (folder or archive name) 18 px, and Information 16 px, all medium weight.
 - **Query and results:** 16 px regular; the prompt and result names truncate to one line.
-- **Body and sections:** 14 px regular for settings and metadata; section labels and the Information filename are semibold. Metadata keys are muted and values align right.
+- **Body and sections:** 14 px regular for settings and metadata. Section labels in Information and Settings share one M3 list-subheader style: medium weight in `primary`. The Information filename is semibold. Metadata keys are muted and values align right.
 - **Labels:** 12 px regular for toolbar status, gallery names and count, source subtitles, badges and settings hints.
 
 ## Layout
@@ -228,8 +243,8 @@ Measurements are logical pixels. With no dock, canvas content uses the entire vi
 - **Mouse peek:** inset 12 px from the top and right, at 64% of content width (up to 256 px) and at most 56% of content height. It overlays rather than resizes the workspace. A pinned pane replaces the peek.
 - **Floating Information card:** 300 px wide, starting 12 px from the top and right. It stays where it was dragged, clamped so its header remains inside the window. It overlays the image without resizing it.
 - **Toolbar:** centered in the content region, 16 px above its lower edge, with 8 px side insets and a 440 px maximum width. By default any pointer movement over the image shows it until the idle delay passes, and it stays up while hovered. Settings can make it permanent or key-toggled. Zoom controls and viewer tools wrap as groups, below a single status line.
-- **Gallery:** a tonal header with title, count and shared viewer tools sits above a scrolling grid. Columns use `max(1, floor((content width − 24) / 180))`. Tiles are 168 px square, with a 180 px row pitch, 12 px side insets and 12 px between tiles.
-- **Task overlays:** Settings centers at up to 720 px with a 24 px backdrop inset. The jump palette centers horizontally at up to 560 px, 40 px from the top with 12 px side insets and 16 px below. Lists scroll rather than extend beyond the available height.
+- **Gallery:** a tonal header with the folder or archive name as its title (one line, middle ellipsis), count and shared viewer tools sits above a scrolling grid. Tiles are square at `view.gallery_tile_size` (168 px by default, 96–256 px from the header's card-size slider popover). Columns use `max(1, floor((content width − 24 + 8) / (tile + 8)))`; the leftover width is spread evenly into the horizontal gaps, so rows meet both 12 px side insets. Rows have a tile + 12 px pitch.
+- **Task overlays:** Settings centers at up to 800 × 640 px. The backdrop inset is 24 px, or 8 px below 600 px viewport width. The header and footer stay fixed; the 88 px rail (64 px collapsed) and page body scroll separately. The jump palette centers horizontally at up to 560 px, 40 px from the top with 12 px side insets and 16 px below.
 
 ## Elevation & Depth
 
@@ -237,7 +252,7 @@ Measurements are logical pixels. With no dock, canvas content uses the entire vi
 
 - **Medium GPUI shadow:** floating toolbar, mouse peek, floating Information card and viewer feedback. Two black 10% shadows: `0 4px 6px -1px` and `0 2px 4px -2px`.
 - **Large GPUI shadow:** Settings and jump palette. Two black 10% shadows: `0 10px 15px -3px` and `0 4px 6px -4px`.
-- **Scrims:** Settings dims the viewport at 45% shadow opacity; jump palette at 35%. Neither blurs the image. The dock is flat with a one-pixel outline and no scrim; the peek also has no scrim.
+- **Scrims:** Settings dims the viewport at 45% shadow opacity; jump palette at 35%. Clicking either scrim closes its surface. Neither blurs the image. The dock is flat with a one-pixel `outline-variant` divider on the edge facing the image and no scrim; the peek also has no scrim.
 
 ## Shapes
 
@@ -246,17 +261,18 @@ Raised toolbar and dialog surfaces have 28 px corners. The peek uses 16 px, whil
 ## Components
 
 - **Actions:** a Settings menu button or idle binding is outlined; key capture is filled tonal. Done is filled primary; Reset uses primary-colored text. Text buttons have 16 px horizontal padding. Icon actions are 36 × 40 px, with tooltips and accessible labels. Native button hover and press add an 8% or 12% foreground state layer, respectively.
-- **Floating toolbar:** a filename, position, zoom and contextual badges or loading status sit above grouped zoom, fit, gallery, jump, Information and Settings actions. Archive and RAW preview badges use the highest neutral container; full RAW uses the secondary container. Information uses a tonal button while visible. The background is `surface-container-high` at the configured opacity (100% by default); text keeps full-strength ink.
-- **Information:** the `Information` action pins or closes the dock; key toggle and key hold also open it according to the configured info overlay trigger. Mouse movement in mouse mode shows the compact, titleless peek, which hides after the configured idle delay (2500 ms by default). Both start with filename and source context; show image and EXIF details only for the matching canvas image. Gallery information stops at file and folder context. The floating style uses one card for every trigger. It has the same heading and close action as the panel, its heading is the drag handle (open-hand cursor), and its background uses `surface-container-high` at the configured card opacity.
-- **Gallery tile:** a contained thumbnail (or a neutral rectangular loading block) above a single truncated filename. Low tonal fill at rest, hover tint on unselected tiles, and tonal fill plus a primary outline for the current tile. Click selects; double-click or Enter opens the canvas.
+- **Floating toolbar:** a two-line filename (last path component only), then for archives the archive name as muted two-line text up to 108 px wide, then RAW and loading badges, then position stacked above zoom, all above grouped zoom, fit, gallery, jump, Information and Settings actions. The RAW preview badge uses the highest neutral container; full RAW uses the secondary container. Information uses a tonal button while visible. A final show-mode button (pointer, pin or eye-off icon) cycles mouse → always → key-toggled, saves `toolbar.show`, and flashes the new mode at the top. The background is `surface-container-high` at the configured opacity (100% by default); text keeps full-strength ink.
+- **Information:** the `Information` action pins or closes the dock; key toggle and key hold also open it according to the configured info overlay trigger. Mouse movement in mouse mode shows the compact, titleless peek, which hides after the configured idle delay (2500 ms by default). Both start with filename and source context; show image and EXIF details only for the matching canvas image. Gallery information stops at file and folder context. The floating style uses one card for every trigger. It has the same heading, dock/float switch and close action as the panel (the switch saves `overlay.style`), its heading is the drag handle (open-hand cursor), and its background uses `surface-container-high` at the configured card opacity.
+- **Gallery tile:** a contained thumbnail (or a neutral rectangular loading block) above a filename (last path component only) with two reserved lines, so thumbnails in a row stay aligned. Filenames that need more than two lines here and in the toolbar lose their middle, keeping the start and extension. Low tonal fill at rest, hover tint on unselected tiles, and tonal fill plus a primary outline for the current tile. Click selects; double-click or Enter opens the canvas.
 - **Jump palette:** a search icon, query display and close action share a rounded field with a two-pixel primary stroke. The keyboard-driven display reads “Jump to file…” until entered text replaces it. At most 12 matching rows are presented in a scrollable list; the current row is tonal, other rows respond to hover, and click or keyboard confirmation opens a result. No results shows “No matching files” below the field.
-- **Settings:** a scrollable dialog with a title, Done action and save-location note above a Material 3 list.
-  - Each group has a 14 px medium section heading in `primary`, and a one-pixel `outline-variant` divider separates groups.
-  - Rows are at least 48 px tall, with the label in `on-surface` on the left and the control on the right; a row wraps when the window is narrow.
+- **Settings:** a fixed Settings title and Done action sit above an 88 px left rail and a separate page surface on `surface-container`; the save location stays in the footer.
+  - Viewing, Performance, Appearance, Interface, and Shortcuts each have an icon destination. The active destination uses a 56 × 32 px secondary-container indicator. Interface groups Toolbar and Information and uses a layout icon.
+  - A fixed rail button toggles icon-only mode. Tooltips name destinations when labels are hidden; the selection pill and page title stay visible. Shortcuts uses a keyboard icon.
+  - Rows are at least 48 px tall at regular width, with the label on the left and control on the right. Below 600 px viewport width the rail stays left and each row puts the label above its control.
   - A setting with options is an outlined menu button showing its current value and a dropdown caret. It opens gpui-kit's menu on `surface-container`: at least 200 px wide, the current option checked, and the hover state layer as the highlight.
   - Key-binding rows put an optional Reset text button before the binding button.
   - Changes apply immediately; there is no Save bar.
-- **Feedback:** simple rounded messages for loading, errors, folder boundaries and undo, not permanent chrome. Boundary feedback lasts 1200 ms, and a toast lasts 5000 ms. Controls appear and dismiss without an authored transition.
+- **Feedback:** simple rounded messages for loading, errors, folder boundaries and undo, not permanent chrome. Boundary feedback lasts 1200 ms, and a toast lasts 5000 ms. The trash toast is an M3 snackbar on the inverse surface (`on-surface` fill, `surface` ink) with a 32 px text button for Undo in the same ink, since the scheme has no inverse primary. Controls appear and dismiss without an authored transition.
 
 The [sidecar](.impeccable/design.json) previews translate the native components to standalone HTML using the dark fallback. Browser focus outlines are preview affordances, not additional native styling. The swatch ramps illustrate the fallback colors; desktop themes supply roles, not fixed ramps.
 

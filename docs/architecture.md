@@ -200,6 +200,9 @@ thumbnails are pinned. Evicted textures go through `pending_drop` → `window.dr
   `RapidImgCapture` (nothing bound) while a rebind waits, so the keystroke reaches
   `on_key_down`. `keys::bind` clears and rebuilds the whole keymap on config changes,
   including gpui-kit's `PopupMenu` keys for the settings dropdowns.
+- `viewer::settings` renders only the selected page, with a scroll handle separate from the rail.
+  The rail can collapse to icons without unmounting the page or resetting its scroll.
+  Keyboard traversal stays in the dialog; capturing a shortcut returns focus to its binding.
 - `palette::apply` pushes the palette into the kit theme with `Theme::update`, which keeps the
   kit's paint tokens in step (`global_mut` would leave them stale).
 - `Workspace` partitions the viewport into media and the optional Information dock. The dock can

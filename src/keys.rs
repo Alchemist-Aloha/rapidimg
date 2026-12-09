@@ -158,16 +158,26 @@ pub fn bind(cfg: &Config, cx: &mut App) {
     ] {
         push(k, a, PALETTE_CONTEXT, cx);
     }
-    // The settings page is mouse-driven; only closing it is a key.
+    // Tab and rail arrows are handled by the dialog; menu-local bindings take precedence.
     for k in ["escape", "ctrl-,"] {
         push(k, Box::new(Escape), SETTINGS_CONTEXT, cx);
     }
-    // gpui-kit's own `PopupMenu` keys (settings dropdowns): the menu context is deeper than
-    // SETTINGS_CONTEXT, so Escape closes only the open menu.
+    // Restore the kit bindings removed by clear_key_bindings. Popover handles the
+    // focused trigger; the deeper PopupMenu context handles the open menu.
     {
         use gpui_kit::base::actions as kit;
+        for k in ["enter", "space"] {
+            push(
+                k,
+                Box::new(kit::Confirm { secondary: false }),
+                "Popover",
+                cx,
+            );
+        }
         for (k, a) in [
             ("escape", Box::new(kit::Cancel) as Box<dyn Action>),
+            ("tab", Box::new(kit::Cancel)),
+            ("shift-tab", Box::new(kit::Cancel)),
             ("enter", Box::new(kit::Confirm { secondary: false })),
             ("up", Box::new(kit::SelectUp)),
             ("down", Box::new(kit::SelectDown)),
