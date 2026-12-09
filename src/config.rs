@@ -18,6 +18,7 @@ pub struct Config {
     pub general: General,
     pub view: View,
     pub overlay: Overlay,
+    pub toolbar: Toolbar,
     pub navigation: Navigation,
     pub performance: Performance,
     pub raw: Raw,
@@ -57,12 +58,15 @@ pub enum DisplaySize {
 #[serde(default)]
 pub struct View {
     pub default_size: DisplaySize,
+    /// Pause on a screen-size copy before its source resolution loads; 0 = only on zoom.
+    pub full_resolution_delay_ms: u64,
 }
 
 impl Default for View {
     fn default() -> Self {
         Self {
             default_size: DisplaySize::Shrink,
+            full_resolution_delay_ms: 0,
         }
     }
 }
@@ -79,11 +83,39 @@ pub enum OverlayTrigger {
     Hold,
 }
 
+/// How Information is displayed.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InfoStyle {
+    /// A pane beside the image; the image area shrinks to make room.
+    Panel,
+    /// A draggable card over the image.
+    Floating,
+}
+
+/// Window edge for the Information panel.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DockSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Overlay {
     pub trigger: OverlayTrigger,
+    /// Idle time before the mouse-triggered Information card and toolbar hide.
     pub hide_delay_ms: u64,
+    pub style: InfoStyle,
+    /// Panel edge while the window is at least as wide as it is tall.
+    pub landscape_position: DockSide,
+    /// Panel edge while the window is taller than it is wide.
+    pub portrait_position: DockSide,
+    /// Floating card background opacity in percent (10–100).
+    pub floating_opacity: u8,
 }
 
 impl Default for Overlay {
@@ -91,8 +123,47 @@ impl Default for Overlay {
         Self {
             trigger: OverlayTrigger::Toggle,
             hide_delay_ms: 2500,
+            style: InfoStyle::Panel,
+            landscape_position: DockSide::Right,
+            portrait_position: DockSide::Top,
+            floating_opacity: 100,
         }
     }
+}
+
+/// When the floating toolbar (bottom navigation panel) is visible.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolbarShow {
+    /// Pointer movement over the image shows it; it hides after `overlay.hide_delay_ms` idle.
+    /// The `toggle_pill` key pins it.
+    Mouse,
+    /// Always shown; the `toggle_pill` key hides it.
+    Always,
+    /// Hidden until the `toggle_pill` key shows it.
+    Key,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Toolbar {
+    pub show: ToolbarShow,
+    /// Background opacity in percent (10–100).
+    pub opacity: u8,
+}
+
+impl Default for Toolbar {
+    fn default() -> Self {
+        Self {
+            show: ToolbarShow::Mouse,
+            opacity: 100,
+        }
+    }
+}
+
+/// Percent opacity setting (clamped to 10–100) as an alpha factor.
+pub fn alpha(percent: u8) -> f32 {
+    f32::from(percent.clamp(10, 100)) / 100.
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -320,6 +391,7 @@ pub fn item<T: Serialize>(v: &T) -> Option<toml_edit::Item> {
     match serde_json::to_value(v).ok()? {
         serde_json::Value::String(s) => Some(toml_edit::value(s)),
         serde_json::Value::Bool(b) => Some(toml_edit::value(b)),
+        serde_json::Value::Number(n) => n.as_i64().map(toml_edit::value),
         serde_json::Value::Array(a) => Some(toml_edit::value(
             a.iter()
                 .filter_map(|x| x.as_str())
@@ -399,6 +471,11 @@ canvas_background = "checkerboard"
 default_size = "fit_width"
 [overlay]
 trigger = "hold"
+style = "floating"
+portrait_position = "bottom"
+floating_opacity = 80
+[toolbar]
+show = "always"
 [keys]
 next = ["n"]
 "#,
@@ -411,9 +488,18 @@ next = ["n"]
         assert_eq!(c.keys["next"], vec!["n"]);
         assert_eq!(c.theme.canvas_background, CanvasBg::Checkerboard);
         assert_eq!(c.view.default_size, DisplaySize::FitWidth);
+        assert_eq!(c.view.full_resolution_delay_ms, 0);
         assert_eq!(c.overlay.trigger, OverlayTrigger::Hold);
         assert_eq!(item(&SortBy::Created).unwrap().as_str(), Some("created"));
         assert_eq!(item(&true).unwrap().as_bool(), Some(true));
+        assert_eq!(item(&80u8).unwrap().as_integer(), Some(80));
+        assert_eq!(c.overlay.style, InfoStyle::Floating);
+        assert_eq!(c.overlay.landscape_position, DockSide::Right);
+        assert_eq!(c.overlay.portrait_position, DockSide::Bottom);
+        assert_eq!(c.overlay.floating_opacity, 80);
+        assert_eq!(c.toolbar.show, ToolbarShow::Always);
+        assert_eq!(c.toolbar.opacity, 100);
+        assert_eq!((alpha(0), alpha(80), alpha(255)), (0.1, 0.8, 1.));
     }
 
     #[test]

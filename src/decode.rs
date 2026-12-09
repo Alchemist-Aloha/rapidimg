@@ -75,10 +75,11 @@ impl Decoded {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Want {
-    /// Whatever shows fastest given `raw.mode` (embedded preview for RAW).
+    /// Whatever shows fastest given `raw.mode` (embedded preview for RAW). The viewer
+    /// shrinks it to the screen ([`shrink_to_cover`]).
     Fast,
-    /// Full sensor development for RAW (same as `Fast` for other formats).
-    RawFull,
+    /// Source resolution; for RAW also the full sensor development.
+    Full,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +173,7 @@ pub fn decode(
 ) -> Result<Decoded> {
     let fmt = sniff(bytes, name).ok_or_else(|| anyhow!("unrecognised image format"))?;
     let mut d = if fmt == Fmt::Raw {
-        let full = want == Want::RawFull || cfg.raw.mode == RawMode::FullOnly;
+        let full = want == Want::Full || cfg.raw.mode == RawMode::FullOnly;
         decode_raw(bytes, full, cfg, cancel)?
     } else {
         decode_plain(bytes, fmt, cfg.heif.prefer_10bit)?
@@ -763,6 +764,20 @@ fn rgba_to_bgra(px: &mut [u8]) {
 /// Downscale so neither side exceeds `max`. `thumb` trades a little quality for speed:
 /// super-sampling picks nearest pixels down to 3× the target before filtering, ~10× faster
 /// than a full Lanczos3 pass over 24 MP.
+/// Shrink `d` (never enlarge) to the smallest size that still covers a `screen_w`×`screen_h`
+/// box, so Fit and Fill on that screen never magnify it. Returns whether it shrank.
+pub fn shrink_to_cover(d: &mut Decoded, screen_w: u32, screen_h: u32) -> bool {
+    let s = (f64::from(screen_w) / f64::from(d.width.max(1)))
+        .max(f64::from(screen_h) / f64::from(d.height.max(1)));
+    if s >= 1. {
+        return false;
+    }
+    let side = (f64::from(d.width.max(d.height)) * s).ceil() as u32;
+    let before = d.width;
+    limit_size(d, side, false);
+    d.width < before
+}
+
 fn limit_size(d: &mut Decoded, max: u32, thumb: bool) {
     if d.width <= max && d.height <= max {
         return;
@@ -839,6 +854,24 @@ pub fn orient(px: &[u8], w: u32, h: u32, o: u32) -> (Vec<u8>, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_copy_covers_the_screen() {
+        let img = |w, h| rgba(w, h, vec![7; (w * h * 4) as usize], "test");
+        // 3:2 landscape on a 16:9 screen: width is the binding side for Fill.
+        let mut d = img(600, 400);
+        assert!(shrink_to_cover(&mut d, 256, 144));
+        assert_eq!((d.width, d.height), (256, 171));
+        assert_eq!(d.bgra.len(), (256 * 171 * 4) as usize);
+        assert_eq!(d.info.width, 600, "info keeps the source size");
+        // Panorama: Fill needs the full height, so nothing to gain.
+        let mut d = img(1000, 100);
+        assert!(!shrink_to_cover(&mut d, 256, 144));
+        // Already smaller than the screen: never enlarged.
+        let mut d = img(100, 80);
+        assert!(!shrink_to_cover(&mut d, 256, 144));
+        assert_eq!(d.width, 100);
+    }
 
     #[test]
     fn orientation_maps_corners() {
@@ -945,7 +978,7 @@ mod tests {
         let raf = std::fs::read(dir.join("fujifilm-finepix-s5000.raf")).unwrap();
         let p = decode(&raf, "x.raf", Want::Fast, &cfg, None).unwrap();
         assert_eq!(p.stage, Stage::RawPreview);
-        let f = decode(&raf, "x.raf", Want::RawFull, &cfg, None).unwrap();
+        let f = decode(&raf, "x.raf", Want::Full, &cfg, None).unwrap();
         assert_eq!(f.stage, Stage::RawFull);
         assert!(f.width >= p.width);
     }
@@ -1034,6 +1067,10 @@ mod timings {
                 t.elapsed()
             );
             if f == "jpg" {
+                let mut d = super::decode(&b, &name, super::Want::Fast, &cfg, None).unwrap();
+                let t = std::time::Instant::now();
+                super::shrink_to_cover(&mut d, 2560, 1440);
+                eprintln!("      screen copy 24 MP -> 2560 wide {:.2?}", t.elapsed());
                 for fast in [false, true] {
                     let t = std::time::Instant::now();
                     super::resize(&full.bgra, full.width, full.height, 256, 171, fast).unwrap();

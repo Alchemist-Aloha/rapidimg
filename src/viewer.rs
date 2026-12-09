@@ -7,11 +7,12 @@
 
 use crate::cache::{ByteLru, Weigh};
 use crate::config::{
-    self, Boundary, CanvasBg, Config, DisplaySize, Edit, OverlayTrigger, RawMode, ScrollAction,
-    SortBy, ThemeMode,
+    self, Boundary, CanvasBg, Config, DisplaySize, DockSide, Edit, InfoStyle, OverlayTrigger,
+    RawMode, ScrollAction, SortBy, ThemeMode, ToolbarShow,
 };
 use crate::decode::{self, ImageInfo, Stage, Want};
 use crate::keys::{self, *};
+use crate::material::{self, Emphasis};
 use crate::palette::{self, Palette};
 use crate::source::{self, DirSource, MediaEntry, MediaSource};
 use anyhow::Context as _;
@@ -19,10 +20,12 @@ use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::channel::oneshot;
 use futures::future::{Either, ready};
-use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::base::{Disableable, h_flex, v_flex};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -30,6 +33,67 @@ use std::time::{Duration, SystemTime};
 
 const THUMB: u32 = 256;
 const CELL: f32 = 180.;
+/// Logical pixels the pointer must travel before it shows a hidden toolbar (ignores jitter).
+const TOOLBAR_DEAD_ZONE: f32 = 8.;
+
+/// The window split into the image region and the optional Information panel.
+struct Workspace {
+    /// Top-left of the image region in window coordinates.
+    origin: Point<Pixels>,
+    content: Size<Pixels>,
+    dock: Option<Bounds<Pixels>>,
+}
+
+impl Workspace {
+    fn new(viewport: Size<Pixels>, dock: Option<DockSide>) -> Self {
+        let Some(side) = dock else {
+            return Self {
+                origin: Point::default(),
+                content: viewport,
+                dock: None,
+            };
+        };
+        let w = (viewport.width * 0.33).min(px(344.));
+        let h = (viewport.height * 0.44).min(px(300.));
+        let (origin, content, pane) = match side {
+            DockSide::Right => (
+                Point::default(),
+                size(viewport.width - w, viewport.height),
+                Bounds::new(point(viewport.width - w, px(0.)), size(w, viewport.height)),
+            ),
+            DockSide::Left => (
+                point(w, px(0.)),
+                size(viewport.width - w, viewport.height),
+                Bounds::new(Point::default(), size(w, viewport.height)),
+            ),
+            DockSide::Bottom => (
+                Point::default(),
+                size(viewport.width, viewport.height - h),
+                Bounds::new(point(px(0.), viewport.height - h), size(viewport.width, h)),
+            ),
+            DockSide::Top => (
+                point(px(0.), h),
+                size(viewport.width, viewport.height - h),
+                Bounds::new(Point::default(), size(viewport.width, h)),
+            ),
+        };
+        Self {
+            origin,
+            content,
+            dock: Some(pane),
+        }
+    }
+
+    /// Window point -> image-region point.
+    fn local(&self, p: Point<Pixels>) -> Point<Pixels> {
+        p - self.origin
+    }
+
+    fn contains_canvas_point(&self, p: Point<Pixels>) -> bool {
+        let p = self.local(p);
+        p.x >= px(0.) && p.y >= px(0.) && p.x < self.content.width && p.y < self.content.height
+    }
+}
 
 type Key = (String, bool); // (location + entry name, is full RAW development)
 
@@ -38,6 +102,15 @@ struct Tex {
     img: Arc<RenderImage>,
     info: Arc<ImageInfo>,
     stage: Stage,
+    /// Width of this decode before the screen copy shrank it (`img` width when not shrunk).
+    source_w: u32,
+}
+
+impl Tex {
+    /// Texture pixels per source pixel: below 1 for a screen copy.
+    fn scale(&self) -> f32 {
+        self.img.size(0).width.0 as f32 / self.source_w.max(1) as f32
+    }
 }
 
 impl Weigh for Tex {
@@ -87,6 +160,20 @@ enum Msg {
     Config(Result<Config, String>),
     /// A settings-page write finished.
     Saved(Option<String>),
+    /// A sibling folder preloaded near a folder boundary (see `Viewer::preload_folder`).
+    Folder {
+        epoch: u64,
+        forward: bool,
+        listing: Option<(Arc<dyn MediaSource>, Vec<MediaEntry>)>,
+    },
+}
+
+/// A sibling folder listed ahead of time, so crossing a folder boundary skips the scan.
+struct Preload {
+    /// The location whose neighbour this is.
+    from: PathBuf,
+    /// `None` while listing, or when there is no such folder (the jump then scans as usual).
+    listing: Option<(Arc<dyn MediaSource>, Vec<MediaEntry>)>,
 }
 
 #[derive(Clone)]
@@ -120,6 +207,7 @@ struct Toast {
 struct PaletteState {
     query: String,
     sel: usize,
+    scroll: ScrollHandle,
 }
 
 struct SettingsState {
@@ -147,11 +235,20 @@ pub struct Viewer {
     inflight: HashSet<Key>,
     thumbs: ByteLru<usize, Thumb>,
     thumbs_inflight: HashSet<usize>,
+    /// Thumbnails wanted by the grid, in reading order, not yet started (see `start_thumbs`).
+    thumbs_queue: VecDeque<usize>,
+    /// Entry indices of the gallery rows laid out in the last frame.
+    gallery_visible: std::ops::Range<usize>,
     pending_drop: Vec<Arc<RenderImage>>,
     raw_cancel: Option<flashraw::CancelToken>,
-    raw_timer: Option<Task<()>>,
+    /// Pause timer before the shown entry's full decode (RAW development or source resolution).
+    full_timer: Option<Task<()>>,
     /// Shift+E pins the embedded RAW preview instead of the full development.
     raw_prefer_preview: bool,
+    /// Preloaded sibling folders, indexed by `forward as usize` (`next_folder` boundary only).
+    folders: [Option<Preload>; 2],
+    /// Device pixels a screen copy must cover (monitor, else window); `None` before a window.
+    screen: Option<(u32, u32)>,
 
     shown: Option<Shown>,
     mode: ViewMode,
@@ -181,8 +278,19 @@ pub struct Viewer {
     watching_config: bool,
     /// Last parse error of `rapidimg.toml`; one save fires several events, report it once.
     config_err: Option<String>,
-    pill_pinned: bool,
+    /// The `toggle_pill` key flipped the toolbar from its `toolbar.show` default.
+    pill_toggled: bool,
+    /// The pointer is over the toolbar (keeps a mouse-shown toolbar up).
     pill_hover: bool,
+    /// Mouse mode: toolbar shown until this hide timer fires.
+    toolbar_mouse: Option<Task<()>>,
+    /// Where the pointer was first seen while the toolbar was hidden (dead-zone origin).
+    toolbar_anchor: Option<Point<Pixels>>,
+    /// Floating Information card position (window coordinates); `None` = top-right default.
+    /// shortcut: not persisted across restarts; save it to the config if users ask.
+    info_pos: Option<Point<Pixels>>,
+    /// Card drag in progress: (pointer at press, card position at press).
+    info_drag: Option<(Point<Pixels>, Point<Pixels>)>,
     drag: Option<(Point<Pixels>, Point<Pixels>)>,
     scroll_accum: f32,
     palette: Option<PaletteState>,
@@ -268,10 +376,14 @@ impl Viewer {
             error: None,
             inflight: HashSet::new(),
             thumbs_inflight: HashSet::new(),
+            thumbs_queue: VecDeque::new(),
+            gallery_visible: 0..0,
             pending_drop: Vec::new(),
             raw_cancel: None,
-            raw_timer: None,
+            full_timer: None,
             raw_prefer_preview: false,
+            folders: [None, None],
+            screen: screen_px(window, cx),
             shown: None,
             mode: ViewMode::Preset(default_size),
             pan: Point::default(),
@@ -292,8 +404,12 @@ impl Viewer {
             accent: None,
             watching_config: false,
             config_err: None,
-            pill_pinned: false,
+            pill_toggled: false,
             pill_hover: false,
+            toolbar_mouse: None,
+            toolbar_anchor: None,
+            info_pos: None,
+            info_drag: None,
             drag: None,
             scroll_accum: 0.,
             palette: None,
@@ -374,17 +490,7 @@ impl Viewer {
 
     /// Open a file, directory or archive. `at` overrides which entry is shown first.
     fn open(&mut self, path: PathBuf, at: Option<At>, cx: &mut Context<Self>) {
-        self.epoch += 1;
-        self.epoch_atomic.store(self.epoch, Relaxed);
-        self.loading_source = true;
-        self.error = None;
-        if let Some(t) = self.raw_cancel.take() {
-            t.cancel()
-        }
-        self.inflight.clear();
-        self.thumbs_inflight.clear();
-        let dropped = self.thumbs.drain();
-        self.pending_drop.extend(dropped.into_iter().map(|t| t.0));
+        self.leave_source();
         let mut at = at.unwrap_or(At::First);
 
         // An explicitly opened image can decode before its directory is scanned.
@@ -401,6 +507,24 @@ impl Viewer {
         self.queue_listing(at, move |cfg| {
             source::open_location(&path, cfg.general.include_archives)
         });
+    }
+
+    /// Invalidate everything tied to the current source before switching to another one.
+    fn leave_source(&mut self) {
+        self.epoch += 1;
+        self.epoch_atomic.store(self.epoch, Relaxed);
+        self.loading_source = true;
+        self.error = None;
+        if let Some(t) = self.raw_cancel.take() {
+            t.cancel()
+        }
+        self.inflight.clear();
+        self.thumbs_inflight.clear();
+        self.thumbs_queue.clear();
+        let dropped = self.thumbs.drain();
+        self.pending_drop.extend(dropped.into_iter().map(|t| t.0));
+        // Their jobs carry the old epoch, so a pending preload would never complete.
+        self.folders = [None, None];
     }
 
     fn queue_listing(
@@ -554,19 +678,25 @@ impl Viewer {
             c.general.sort_descending,
             c.general.include_archives,
         ) {
+            self.folders = [None, None];
             self.rescan();
         }
         if old.theme != c.theme {
             self.arm_watcher();
             self.reload_theme(cx);
         }
-        if old.view != c.view {
+        if old.view.default_size != c.view.default_size {
             self.mode = ViewMode::Preset(c.view.default_size);
             self.pan = Point::default();
         }
         if old.overlay.trigger != c.overlay.trigger {
             self.info_held = false;
             self.info_mouse = None;
+        }
+        if old.toolbar.show != c.toolbar.show {
+            // The key toggle means "opposite of the default", so it restarts with the mode.
+            self.pill_toggled = false;
+            self.toolbar_mouse = None;
         }
         if old.performance != c.performance
             || (old.general.start_fullscreen, old.general.borderless)
@@ -594,17 +724,19 @@ impl Viewer {
     // ------------------------------------------------------------ loading
 
     fn source_ready(&mut self) {
-        self.loading_source = false;
-        log::info!(
-            "opened {} ({} images{})",
-            self.source.location().display(),
-            self.entries.len(),
-            if self.source.is_archive() {
-                ", archive"
-            } else {
-                ""
-            }
-        );
+        // Rescans of the open source (watcher, after a preloaded jump) stay quiet.
+        if std::mem::replace(&mut self.loading_source, false) {
+            log::info!(
+                "opened {} ({} images{})",
+                self.source.location().display(),
+                self.entries.len(),
+                if self.source.is_archive() {
+                    ", archive"
+                } else {
+                    ""
+                }
+            );
+        }
         if self.entries.is_empty() {
             self.shown = None;
             self.error = Some(format!("No images in {}", self.source.source_label()));
@@ -644,6 +776,7 @@ impl Viewer {
                 if entries != self.entries {
                     // Thumbnails are keyed by index, which a new listing invalidates.
                     self.thumbs_inflight.clear();
+                    self.thumbs_queue.clear();
                     let dropped = self.thumbs.drain();
                     self.pending_drop.extend(dropped.into_iter().map(|t| t.0));
                 }
@@ -652,7 +785,7 @@ impl Viewer {
                 if keep_current {
                     self.index = idx;
                     self.cur_atomic.store(idx, Relaxed);
-                    self.schedule_raw_full(cx);
+                    self.schedule_full(cx);
                     self.prefetch();
                 } else if !self.entries.is_empty() {
                     self.set_index(idx, cx);
@@ -702,9 +835,9 @@ impl Viewer {
                     let showing_full = self
                         .shown
                         .as_ref()
-                        .is_some_and(|s| s.key.0 == key.0 && s.base.stage == Stage::RawFull);
-                    // A late preview must not replace a full development that already landed.
-                    if !(showing_full && tex.stage == Stage::RawPreview && want_full) {
+                        .is_some_and(|s| s.key.0 == key.0 && s.key.1);
+                    // A late preview or screen copy must not replace a full decode on screen.
+                    if !(showing_full && !key.1 && want_full) {
                         self.display(key, tex, cx);
                     }
                 }
@@ -715,6 +848,7 @@ impl Viewer {
                     let ev = self.thumbs.insert(idx, Thumb(img), |_| false);
                     self.pending_drop.extend(ev.into_iter().map(|t| t.0));
                 }
+                self.start_thumbs();
             }
             Msg::Rescan { epoch } if epoch == self.epoch => self.rescan(),
             Msg::Theme => self.reload_theme(cx),
@@ -741,6 +875,25 @@ impl Viewer {
                 log::error!("saving settings failed: {e}");
                 self.toast("Couldn't save settings".into(), None, cx);
             }
+            Msg::Folder {
+                epoch,
+                forward,
+                listing,
+            } if epoch == self.epoch => {
+                if let Some((src, entries)) = &listing {
+                    let arrival = if forward {
+                        entries.first()
+                    } else {
+                        entries.last()
+                    };
+                    if let Some(e) = arrival {
+                        self.request_entry(src.clone(), e.clone());
+                    }
+                }
+                if let Some(p) = &mut self.folders[forward as usize] {
+                    p.listing = listing;
+                }
+            }
             _ => {}
         }
         cx.notify();
@@ -759,7 +912,7 @@ impl Viewer {
             if let Some(t) = self.raw_cancel.take() {
                 t.cancel()
             }
-            self.raw_timer = None;
+            self.full_timer = None;
             self.raw_prefer_preview = false;
             self.error = None;
         }
@@ -783,6 +936,15 @@ impl Viewer {
 
     fn prefetch(&mut self) {
         let n = self.entries.len();
+        if self.cfg.navigation.folder_boundary == Boundary::NextFolder && !self.gallery && n > 0 {
+            // Within the prefetch window of an end: the next step may cross into a sibling.
+            if self.index + self.cfg.navigation.prefetch_ahead >= n - 1 {
+                self.preload_folder(true);
+            }
+            if self.index <= self.cfg.navigation.prefetch_behind {
+                self.preload_folder(false);
+            }
+        }
         let (a, b) = (
             self.cfg.navigation.prefetch_ahead,
             self.cfg.navigation.prefetch_behind,
@@ -802,6 +964,87 @@ impl Viewer {
         }
     }
 
+    /// List the next (`forward`) or previous sibling folder on the pool; on arrival the image
+    /// shown first there is decoded into the cache. At most one job per direction and location.
+    fn preload_folder(&mut self, forward: bool) {
+        let from = self.source.location();
+        let slot = &mut self.folders[forward as usize];
+        if slot.as_ref().is_some_and(|p| p.from == from) {
+            return;
+        }
+        *slot = Some(Preload {
+            from: from.to_path_buf(),
+            listing: None,
+        });
+        let (tx, epoch, epoch_a, cfg) = (
+            self.tx.clone(),
+            self.epoch,
+            self.epoch_atomic.clone(),
+            self.cfg.clone(),
+        );
+        let from = from.to_path_buf();
+        self.pool.spawn(move || {
+            let done = |listing| {
+                let _ = tx.unbounded_send(Msg::Folder {
+                    epoch,
+                    forward,
+                    listing,
+                });
+            };
+            if epoch_a.load(Relaxed) != epoch {
+                return done(None);
+            }
+            let archives = cfg.general.include_archives;
+            let Some(path) = source::sibling_container(&from, forward, archives) else {
+                return done(None);
+            };
+            let mut opened = match source::open_location(&path, archives) {
+                Ok(o) => o,
+                Err(e) => {
+                    // The jump itself retries and reports it.
+                    log::debug!("preloading {} failed: {e:#}", path.display());
+                    return done(None);
+                }
+            };
+            sort_listing(&mut opened.entries, &cfg);
+            log::debug!(
+                "preloaded {} ({} images)",
+                path.display(),
+                opened.entries.len()
+            );
+            done(Some((opened.source, opened.entries)))
+        });
+    }
+
+    /// Decode the screen copy of an entry of another source (a preloaded folder) into the
+    /// cache, unless it is cached already. Skipped once the user leaves this source.
+    fn request_entry(&mut self, src: Arc<dyn MediaSource>, entry: MediaEntry) {
+        let key = (entry_key(src.location(), &entry.name), false);
+        if self.cache.contains(&key) || !self.inflight.insert(key.clone()) {
+            return;
+        }
+        let (cfg, tx, epoch, epoch_a, screen) = (
+            self.cfg.clone(),
+            self.tx.clone(),
+            self.epoch,
+            self.epoch_atomic.clone(),
+            self.screen,
+        );
+        self.pool.spawn(move || {
+            let (tex, err) = if epoch_a.load(Relaxed) == epoch {
+                decode_entry(src.as_ref(), &entry, Want::Fast, &cfg, None, screen)
+            } else {
+                (None, None)
+            };
+            let _ = tx.unbounded_send(Msg::Image {
+                key,
+                epoch,
+                tex,
+                err,
+            });
+        });
+    }
+
     fn in_window(cur: usize, idx: usize, n: usize, ahead: usize, behind: usize) -> bool {
         let fwd = (idx + n - cur) % n.max(1);
         let back = (cur + n - idx) % n.max(1);
@@ -812,7 +1055,7 @@ impl Viewer {
         let Some(entry) = self.entries.get(idx).cloned() else {
             return;
         };
-        let full = want == Want::RawFull;
+        let full = want == Want::Full;
         let key = (self.key(idx), full);
         if !self.inflight.insert(key.clone()) {
             return;
@@ -838,6 +1081,7 @@ impl Viewer {
             self.cfg.navigation.prefetch_ahead,
             self.cfg.navigation.prefetch_behind,
         );
+        let screen = self.screen.filter(|_| want == Want::Fast);
         self.pool.spawn(move || {
             let done = |tex, err| {
                 let _ = tx.unbounded_send(Msg::Image {
@@ -853,18 +1097,43 @@ impl Viewer {
             {
                 return done(None, None);
             }
-            let (tex, err) = decode_entry(src.as_ref(), &entry, want, &cfg, cancel);
+            let (tex, err) = decode_entry(src.as_ref(), &entry, want, &cfg, cancel, screen);
             done(tex, err)
         });
     }
 
+    /// Queue a grid cell's thumbnail; `start_thumbs` decodes it while it stays visible.
     fn request_thumb(&mut self, idx: usize) {
-        if self.thumbs.contains(&idx) || !self.thumbs_inflight.insert(idx) {
-            return;
+        if !self.thumbs.contains(&idx)
+            && !self.thumbs_inflight.contains(&idx)
+            && !self.thumbs_queue.contains(&idx)
+        {
+            self.thumbs_queue.push_back(idx);
         }
+    }
+
+    /// Start queued thumbnails in reading order, at most half the pool at a time. All visible
+    /// cells at once fight over memory bandwidth and land together (24 parallel 24 MP JPEGs:
+    /// ~350 ms each against 74 ms alone); half the pool shows the first ones ~50 ms sooner and
+    /// fills the grid top-down for ~30 ms more in total. Cells scrolled out of view are dropped;
+    /// the grid queues them again if they come back.
+    fn start_thumbs(&mut self) {
+        let limit = (self.pool.current_num_threads() / 2).max(2);
+        while self.thumbs_inflight.len() < limit
+            && let Some(idx) = self.thumbs_queue.pop_front()
+        {
+            if self.gallery && self.gallery_visible.contains(&idx) {
+                self.spawn_thumb(idx);
+            }
+        }
+    }
+
+    fn spawn_thumb(&mut self, idx: usize) {
         let Some(entry) = self.entries.get(idx).cloned() else {
             return;
         };
+        // Released by the job's `Msg::Thumb`; a leaked slot would stall the grid.
+        self.thumbs_inflight.insert(idx);
         let (src, tx, epoch, epoch_a) = (
             self.source.clone(),
             self.tx.clone(),
@@ -873,6 +1142,11 @@ impl Viewer {
         );
         self.pool.spawn(move || {
             if epoch_a.load(Relaxed) != epoch {
+                let _ = tx.unbounded_send(Msg::Thumb {
+                    epoch,
+                    idx,
+                    img: None,
+                });
                 return;
             }
             let img = src
@@ -919,7 +1193,7 @@ impl Viewer {
         if self.transformed() {
             self.retransform(cx);
         }
-        self.schedule_raw_full(cx);
+        self.schedule_full(cx);
         self.start_animation(cx);
         cx.notify();
     }
@@ -954,25 +1228,37 @@ impl Viewer {
         }));
     }
 
-    fn schedule_raw_full(&mut self, cx: &mut Context<Self>) {
+    /// After a pause on the shown entry, replace a RAW preview with the full development
+    /// (`raw.decode_delay_ms`) or a screen copy with source resolution
+    /// (`view.full_resolution_delay_ms`, 0 = off). A cached full decode shows at once.
+    fn schedule_full(&mut self, cx: &mut Context<Self>) {
         let Some(s) = &self.shown else { return };
-        if s.base.stage != Stage::RawPreview
-            || self.cfg.raw.mode != RawMode::PreviewThenFull
-            || self.raw_prefer_preview
-        {
-            return;
-        }
+        let delay_ms = match s.base.stage {
+            Stage::RawPreview
+                if self.cfg.raw.mode == RawMode::PreviewThenFull && !self.raw_prefer_preview =>
+            {
+                self.cfg.raw.decode_delay_ms
+            }
+            Stage::Final
+                if !s.key.1
+                    && s.base.scale() < 1.
+                    && self.cfg.view.full_resolution_delay_ms > 0 =>
+            {
+                self.cfg.view.full_resolution_delay_ms
+            }
+            _ => return,
+        };
         let k = (s.key.0.clone(), true);
         if let Some(t) = self.cache.get(&k).cloned() {
             return self.display(k, t, cx);
         }
         let (idx, epoch) = (self.index, self.epoch);
-        let delay = Duration::from_millis(self.cfg.raw.decode_delay_ms);
-        self.raw_timer = Some(cx.spawn(async move |this, cx| {
+        let delay = Duration::from_millis(delay_ms);
+        self.full_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |v, _| {
                 if v.epoch == epoch && v.index == idx && !v.gallery {
-                    v.request(idx, Want::RawFull);
+                    v.request(idx, Want::Full);
                 }
             });
         }));
@@ -1075,7 +1361,37 @@ impl Viewer {
     }
 
     fn jump_folder(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let loc = self.source.location().to_path_buf();
+        let from = self.source.location();
+        if let Some((source, entries)) = self.folders[forward as usize]
+            .take()
+            .filter(|p| p.from == from)
+            .and_then(|p| p.listing)
+        {
+            let label = source
+                .location()
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.leave_source();
+            let at = if forward { At::First } else { At::Last };
+            let epoch = self.epoch;
+            self.on_msg(
+                Msg::Opened {
+                    epoch,
+                    source,
+                    entries,
+                    at,
+                },
+                cx,
+            );
+            // shortcut: the listing may be minutes old; this rescan catches changes since.
+            // Random order would reshuffle on a rescan, so it keeps the preloaded listing.
+            if self.cfg.general.sort_by != SortBy::Random {
+                self.rescan();
+            }
+            return self.flash_edge(&label, cx);
+        }
+        let loc = from.to_path_buf();
         match source::sibling_container(&loc, forward, self.cfg.general.include_archives) {
             Some(next) => {
                 let label = next
@@ -1128,20 +1444,59 @@ impl Viewer {
 
     // ------------------------------------------------------------ view math
 
+    fn workspace(&self, viewport: Size<Pixels>) -> Workspace {
+        let o = &self.cfg.overlay;
+        let docked = o.style == InfoStyle::Panel
+            && self.entries.get(self.index).is_some()
+            && (self.show_info || self.info_held);
+        Workspace::new(
+            viewport,
+            docked.then_some(if viewport.width >= viewport.height {
+                o.landscape_position
+            } else {
+                o.portrait_position
+            }),
+        )
+    }
+
+    /// Texture pixels per source pixel of the image on screen (below 1 for a screen copy).
+    fn shown_scale(&self) -> f32 {
+        self.shown.as_ref().map_or(1., |s| s.base.scale())
+    }
+
+    /// Swap a screen copy for the source-resolution decode once it would be magnified
+    /// (zooming in, 100%, a window larger than the copy). RAW previews keep their own rules.
+    fn ensure_resolution(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(s) = &self.shown else { return };
+        if self.gallery
+            || s.key.1
+            || s.base.stage != Stage::Final
+            || s.base.scale() >= 1.
+            || self.effective_zoom(window) <= 1.001
+        {
+            return;
+        }
+        let full = (s.key.0.clone(), true);
+        match self.cache.get(&full).cloned() {
+            Some(t) => self.display(full, t, cx),
+            None => self.request(self.index, Want::Full),
+        }
+    }
+
     fn effective_zoom(&self, window: &Window) -> f32 {
         let Some(s) = &self.shown else { return 1. };
         let sz = s.view.size(0);
-        let vp = window.viewport_size();
+        let vp = self.workspace(window.viewport_size()).content;
         let sf = window.scale_factor();
         let fw = f32::from(vp.width) * sf / sz.width.0.max(1) as f32;
         let fh = f32::from(vp.height) * sf / sz.height.0.max(1) as f32;
         match self.mode {
-            ViewMode::Preset(DisplaySize::Shrink) => fw.min(fh).min(1.),
+            ViewMode::Preset(DisplaySize::Shrink) => fw.min(fh).min(1. / s.base.scale()),
             ViewMode::Preset(DisplaySize::Fit) => fw.min(fh),
             ViewMode::Preset(DisplaySize::FitWidth) => fw,
             ViewMode::Preset(DisplaySize::FitHeight) => fh,
             ViewMode::Preset(DisplaySize::Fill) => fw.max(fh),
-            ViewMode::Preset(DisplaySize::Actual) => 1.,
+            ViewMode::Preset(DisplaySize::Actual) => 1. / s.base.scale(),
             ViewMode::Zoom(z) => z,
         }
     }
@@ -1155,7 +1510,7 @@ impl Viewer {
     ) {
         let old = self.effective_zoom(window);
         let new = (old * factor).clamp(0.01, 64.);
-        let vp = window.viewport_size();
+        let vp = self.workspace(window.viewport_size()).content;
         let center = point(vp.width / 2., vp.height / 2.);
         let a = anchor.unwrap_or(center);
         // Keep the image point under the anchor fixed.
@@ -1177,13 +1532,13 @@ impl Viewer {
             && self.cfg.raw.mode != RawMode::PreviewOnly
             && !self.raw_prefer_preview
         {
-            self.raw_timer = None;
-            self.request(self.index, Want::RawFull);
+            self.full_timer = None;
+            self.request(self.index, Want::Full);
         }
     }
 
     fn pan_by(&mut self, dx: f32, dy: f32, window: &Window, cx: &mut Context<Self>) {
-        let vp = window.viewport_size();
+        let vp = self.workspace(window.viewport_size()).content;
         self.pan.x += vp.width * dx;
         self.pan.y += vp.height * dy;
         cx.notify();
@@ -1221,7 +1576,7 @@ impl Viewer {
         cx.notify();
     }
     fn on_actual(&mut self, _: &Actual, _: &mut Window, cx: &mut Context<Self>) {
-        self.mode = ViewMode::Zoom(1.);
+        self.mode = ViewMode::Zoom(1. / self.shown_scale());
         self.pan = Point::default();
         cx.notify();
     }
@@ -1275,8 +1630,8 @@ impl Viewer {
         } else if self.raw_prefer_preview {
             self.request(self.index, Want::Fast);
         } else {
-            self.raw_timer = None;
-            self.request(self.index, Want::RawFull);
+            self.full_timer = None;
+            self.request(self.index, Want::Full);
         }
         cx.notify();
     }
@@ -1301,38 +1656,71 @@ impl Viewer {
         }
         cx.notify();
     }
+    fn pin_info(&mut self, cx: &mut Context<Self>) {
+        self.show_info = !self.show_info;
+        self.info_held = false;
+        self.info_mouse = None;
+        cx.notify();
+    }
+
     fn info_visible(&self) -> bool {
-        match self.cfg.overlay.trigger {
-            OverlayTrigger::Toggle => self.show_info,
-            OverlayTrigger::Mouse => self.show_info || self.info_mouse.is_some(),
-            OverlayTrigger::Hold => self.info_held,
-        }
+        self.show_info
+            || match self.cfg.overlay.trigger {
+                OverlayTrigger::Toggle => false,
+                OverlayTrigger::Mouse => self.info_mouse.is_some(),
+                OverlayTrigger::Hold => self.info_held,
+            }
+    }
+    /// A task that runs `clear` and repaints after `overlay.hide_delay_ms` (replacing the task
+    /// restarts the countdown).
+    fn hide_later(&self, clear: fn(&mut Self), cx: &mut Context<Self>) -> Task<()> {
+        let delay = Duration::from_millis(self.cfg.overlay.hide_delay_ms);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |v, cx| {
+                clear(v);
+                cx.notify();
+            });
+        })
     }
     /// Mouse trigger: show the overlay and restart its hide timer.
     fn poke_info(&mut self, cx: &mut Context<Self>) {
-        let delay = Duration::from_millis(self.cfg.overlay.hide_delay_ms);
-        let was = self.info_mouse.is_some();
-        self.info_mouse = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            let _ = this.update(cx, |v, cx| {
-                v.info_mouse = None;
-                cx.notify();
-            });
-        }));
-        if !was {
+        let was = self
+            .info_mouse
+            .replace(self.hide_later(|v| v.info_mouse = None, cx));
+        if was.is_none() {
             cx.notify();
         }
     }
-    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+    /// Mouse toolbar mode: show the toolbar and restart its hide timer.
+    fn poke_toolbar(&mut self, cx: &mut Context<Self>) {
+        let was = self
+            .toolbar_mouse
+            .replace(self.hide_later(|v| v.toolbar_mouse = None, cx));
+        if was.is_none() {
+            cx.notify();
+        }
+    }
+    fn toolbar_visible(&self) -> bool {
+        match self.cfg.toolbar.show {
+            ToolbarShow::Mouse => {
+                self.pill_toggled || self.pill_hover || self.toolbar_mouse.is_some()
+            }
+            ToolbarShow::Always => !self.pill_toggled,
+            ToolbarShow::Key => self.pill_toggled,
+        }
+    }
+    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
         self.settings = Some(SettingsState {
             capture: None,
             scroll: ScrollHandle::new(),
         });
+        window.focus(&self.focus, cx);
         cx.notify();
     }
     fn on_toggle_pill(&mut self, _: &TogglePill, _: &mut Window, cx: &mut Context<Self>) {
-        self.pill_pinned = !self.pill_pinned;
+        self.pill_toggled = !self.pill_toggled;
         cx.notify();
     }
     fn on_fullscreen(&mut self, _: &Fullscreen, w: &mut Window, _: &mut Context<Self>) {
@@ -1400,8 +1788,9 @@ impl Viewer {
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
         cx.quit();
     }
-    fn on_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.take().is_some() || self.palette.take().is_some() {
+            window.focus(&self.focus, cx);
             cx.notify();
         } else if self.gallery {
             self.set_gallery(false, cx);
@@ -1409,16 +1798,19 @@ impl Viewer {
             cx.quit();
         }
     }
-    fn on_open_palette(&mut self, _: &OpenPalette, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = Some(PaletteState {
             query: String::new(),
             sel: 0,
+            scroll: ScrollHandle::new(),
         });
+        window.focus(&self.focus, cx);
         cx.notify();
     }
     fn on_move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = &mut self.palette {
             p.sel = p.sel.saturating_sub(1);
+            p.scroll.scroll_to_item(p.sel);
             cx.notify();
         } else if self.gallery {
             self.set_index(self.index.saturating_sub(self.gallery_cols), cx);
@@ -1431,6 +1823,7 @@ impl Viewer {
             .map(|p| self.palette_matches(&p.query).len().min(12));
         if let (Some(p), Some(len)) = (&mut self.palette, len) {
             p.sel = (p.sel + 1).min(len.saturating_sub(1));
+            p.scroll.scroll_to_item(p.sel);
             cx.notify();
         } else if self.gallery {
             let j = self.index + self.gallery_cols;
@@ -1439,8 +1832,9 @@ impl Viewer {
             }
         }
     }
-    fn on_confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.palette.take() {
+            window.focus(&self.focus, cx);
             if let Some(&i) = self.palette_matches(&p.query).get(p.sel) {
                 self.gallery = false;
                 self.set_index(i, cx);
@@ -1459,6 +1853,7 @@ impl Viewer {
         if let Some(p) = &mut self.palette {
             p.query.pop();
             p.sel = 0;
+            p.scroll.set_offset(Point::default());
             cx.notify();
         }
     }
@@ -1497,6 +1892,7 @@ fn decode_entry(
     want: Want,
     cfg: &Config,
     cancel: Option<flashraw::CancelToken>,
+    screen: Option<(u32, u32)>,
 ) -> (Option<Tex>, Option<String>) {
     let t = std::time::Instant::now();
     let res = src
@@ -1504,13 +1900,26 @@ fn decode_entry(
         .and_then(|b| decode::decode(&b, &entry.name, want, cfg, cancel));
     match res {
         Ok(mut d) => {
+            let (source_w, source_h) = (d.width, d.height);
+            let decoded_ms = t.elapsed().as_millis();
+            if let Some((w, h)) = screen
+                && decode::shrink_to_cover(&mut d, w, h)
+            {
+                log::debug!(
+                    "screen copy of {} {}x{} in {} ms",
+                    entry.name,
+                    d.width,
+                    d.height,
+                    t.elapsed().as_millis() - decoded_ms
+                );
+            }
             log::debug!(
                 "decoded {} {}x{} {:?} in {} ms",
                 entry.name,
-                d.width,
-                d.height,
+                source_w,
+                source_h,
                 d.stage,
-                t.elapsed().as_millis()
+                decoded_ms
             );
             match to_render(d.width, d.height, d.take_frames()) {
                 Some(img) => (
@@ -1518,6 +1927,7 @@ fn decode_entry(
                         img,
                         info: Arc::new(d.info),
                         stage: d.stage,
+                        source_w,
                     }),
                     None,
                 ),
@@ -1536,6 +1946,17 @@ fn decode_entry(
             (None, Some(format!("{}: {e:#}", entry.name)))
         }
     }
+}
+
+/// True once `pos` is more than `TOOLBAR_DEAD_ZONE` from `anchor`, which the first call sets.
+/// Resets the anchor when it fires, so the next hidden period measures afresh.
+fn past_dead_zone(anchor: &mut Option<Point<Pixels>>, pos: Point<Pixels>) -> bool {
+    let d = pos - *anchor.get_or_insert(pos);
+    let past = f32::from(d.x).hypot(f32::from(d.y)) > TOOLBAR_DEAD_ZONE;
+    if past {
+        *anchor = None;
+    }
+    past
 }
 
 /// Cache key of `name` in the source at `location` (see `Viewer::key`).
@@ -1627,13 +2048,30 @@ fn prepare_image(path: &Path, cfg: &Config) -> anyhow::Result<Initial> {
     };
     let image = entries
         .first()
-        .map(|entry| decode_entry(source.as_ref(), entry, Want::Fast, cfg, None));
+        // shortcut: no window yet, so the first image decodes at source resolution; it is
+        // still correct, just a larger texture. Persist the last screen size to shrink it too.
+        .map(|entry| decode_entry(source.as_ref(), entry, Want::Fast, cfg, None, None));
     Ok(Initial {
         source,
         entries,
         image,
         scan_pending,
     })
+}
+
+/// Device-pixel size a screen copy must cover: the window's monitor, else the window itself.
+fn screen_px(window: &Window, cx: &App) -> Option<(u32, u32)> {
+    let logical = window
+        .display(cx)
+        .map(|d| d.bounds().size)
+        .filter(|s| s.width > px(0.) && s.height > px(0.))
+        .unwrap_or_else(|| window.viewport_size());
+    let sf = window.scale_factor();
+    let (w, h) = (
+        (f32::from(logical.width) * sf).round() as u32,
+        (f32::from(logical.height) * sf).round() as u32,
+    );
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 /// BGRA pixels -> GPU-uploadable image (`None` if the buffer doesn't match the size).
@@ -1702,9 +2140,7 @@ fn pill(p: &Palette) -> Div {
         .px_4()
         .py_2()
         .rounded_full()
-        .bg(p.surface_container)
-        .border_1()
-        .border_color(p.outline_variant)
+        .bg(p.surface_container_high)
         .shadow_md()
         .text_color(p.on_surface)
         .text_sm()
@@ -1715,10 +2151,12 @@ fn badge(text: impl Into<SharedString>, p: &Palette, strong: bool) -> Div {
         .px_2()
         .rounded_full()
         .text_xs()
-        .when(strong, |d| d.bg(p.primary).text_color(p.on_primary))
+        .when(strong, |d| {
+            d.bg(p.secondary_container)
+                .text_color(p.on_secondary_container)
+        })
         .when(!strong, |d| {
-            d.border_1()
-                .border_color(p.outline_variant)
+            d.bg(p.surface_container_highest)
                 .text_color(p.on_surface_variant)
         })
         .child(text.into())
@@ -1741,6 +2179,32 @@ const SORTS: &[(SortBy, &str)] = &[
     (SortBy::Created, "Created"),
     (SortBy::Size, "Size"),
     (SortBy::Random, "Random"),
+];
+
+/// Background opacity choices in percent (toolbar and floating Information).
+const OPACITIES: &[(u8, &str)] = &[
+    (100, "Opaque"),
+    (90, "90%"),
+    (80, "80%"),
+    (70, "70%"),
+    (60, "60%"),
+    (50, "50%"),
+    (40, "40%"),
+];
+
+const FULL_RES_DELAYS: &[(u64, &str)] = &[
+    (0, "Only when zooming in"),
+    (500, "After 0.5 s on an image"),
+    (1000, "After 1 s on an image"),
+    (2000, "After 2 s on an image"),
+    (5000, "After 5 s on an image"),
+];
+
+const SIDES: &[(DockSide, &str)] = &[
+    (DockSide::Right, "Right"),
+    (DockSide::Left, "Left"),
+    (DockSide::Top, "Top"),
+    (DockSide::Bottom, "Bottom"),
 ];
 
 const SIZES: &[(DisplaySize, &str)] = &[
@@ -1798,48 +2262,33 @@ fn utc_minutes(t: SystemTime) -> String {
     )
 }
 
-fn chip(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    on: bool,
+fn icon_action<A: Action + Clone>(
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    action: A,
     p: &Palette,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px_3()
-        .py_1()
-        .rounded_full()
-        .border_1()
-        .cursor_pointer()
-        .when(on, |d| {
-            d.bg(p.primary)
-                .border_color(p.primary)
-                .text_color(p.on_primary)
-        })
-        .when(!on, |d| {
-            d.border_color(p.outline_variant).hover(|s| s.bg(p.hover))
-        })
-        .child(label.into())
+    cx: &App,
+) -> gpui_kit::component::button::Button {
+    material::icon_button(id, label, icon, p, false, cx)
+        .on_click(move |_, window, cx| window.dispatch_action(Box::new(action.clone()), cx))
 }
 
-fn settings_heading(t: &str, p: &Palette) -> Div {
-    div()
-        .pt_2()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.primary)
-        .child(t.to_string())
-}
-
+/// One Material 3 list row of the settings page: headline on the left, control on the right.
 fn settings_row(title: &str, p: &Palette) -> Div {
-    h_flex().gap_4().items_start().child(
-        div()
-            .w(px(130.))
-            .flex_none()
-            .pt_1()
-            .text_color(p.on_surface_variant)
-            .child(title.to_string()),
-    )
+    h_flex()
+        .min_h(px(48.))
+        .gap_4()
+        .flex_wrap()
+        .justify_between()
+        .items_center()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(140.))
+                .text_color(p.on_surface)
+                .child(title.to_string()),
+        )
 }
 
 impl Viewer {
@@ -1888,23 +2337,21 @@ impl Viewer {
         .into_any_element()
     }
 
-    fn render_gallery(
-        &mut self,
-        p: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let cols = ((f32::from(window.viewport_size().width) - 16.) / CELL)
-            .floor()
-            .max(1.) as usize;
-        self.gallery_cols = cols;
+    fn render_gallery(&mut self, p: &Palette, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let cols = ((f32::from(width) - 24.) / CELL).floor().max(1.) as usize;
+        if self.gallery_cols != cols {
+            self.gallery_cols = cols;
+            self.gallery_scroll
+                .scroll_to_item(self.index / cols, ScrollStrategy::Center);
+        }
         let rows = self.entries.len().div_ceil(cols);
         let p = *p;
-        uniform_list(
+        let list = uniform_list(
             "gallery",
             rows,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                range
+                this.gallery_visible = range.start * cols..range.end * cols;
+                let rows = range
                     .map(|row| {
                         let cells = (row * cols..((row + 1) * cols).min(this.entries.len()))
                             .map(|i| {
@@ -1916,16 +2363,27 @@ impl Viewer {
                                     .id(("cell", i))
                                     .w(px(CELL - 12.))
                                     .h(px(CELL - 12.))
-                                    .p_1()
+                                    .p_2()
                                     .gap_1()
-                                    .rounded_lg()
+                                    .rounded_xl()
+                                    .bg(if selected {
+                                        p.secondary_container
+                                    } else {
+                                        p.surface_container_low
+                                    })
                                     .border_2()
                                     .border_color(if selected {
                                         p.primary
                                     } else {
                                         gpui_kit::transparent_black()
                                     })
-                                    .hover(|s| s.bg(p.hover))
+                                    .hover(|s| {
+                                        s.bg(if selected {
+                                            p.secondary_container
+                                        } else {
+                                            p.hover
+                                        })
+                                    })
                                     .child(
                                         div()
                                             .flex_1()
@@ -1940,9 +2398,9 @@ impl Viewer {
                                                     .object_fit(ObjectFit::Contain)
                                                     .into_any_element(),
                                                 None => div()
-                                                    .size_8()
-                                                    .rounded_full()
-                                                    .bg(p.surface_container)
+                                                    .size_full()
+                                                    .rounded_lg()
+                                                    .bg(p.surface_container_highest)
                                                     .into_any_element(),
                                             }),
                                     )
@@ -1950,7 +2408,11 @@ impl Viewer {
                                         div()
                                             .w_full()
                                             .text_xs()
-                                            .text_color(p.on_surface_variant)
+                                            .text_color(if selected {
+                                                p.on_secondary_container
+                                            } else {
+                                                p.on_surface_variant
+                                            })
                                             .truncate()
                                             .child(name),
                                     )
@@ -1962,75 +2424,220 @@ impl Viewer {
                                     }))
                             })
                             .collect::<Vec<_>>();
-                        h_flex().h(px(CELL)).px_2().gap_3().children(cells)
+                        h_flex().h(px(CELL)).px_3().gap_3().children(cells)
                     })
-                    .collect()
+                    .collect();
+                this.start_thumbs();
+                rows
             }),
         )
         .track_scroll(&self.gallery_scroll)
-        .size_full()
-        .pt_2()
-        .into_any_element()
+        .flex_1()
+        .min_h_0()
+        .w_full();
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .gap_2()
+                    .flex_wrap()
+                    .justify_between()
+                    .bg(p.surface_container)
+                    .child(
+                        v_flex()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Gallery"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.on_surface_variant)
+                                    .child(format!("{} images", self.entries.len())),
+                            ),
+                    )
+                    .child(self.viewer_tools(&p, cx)),
+            )
+            .child(list)
+            .into_any_element()
     }
 
-    fn render_pill(&self, p: &Palette, window: &Window) -> Option<Div> {
-        if !(self.pill_pinned || self.pill_hover) {
+    fn viewer_tools(&self, p: &Palette, cx: &Context<Self>) -> Div {
+        h_flex()
+            .gap_1()
+            .child(icon_action(
+                "view-mode",
+                if self.gallery { "Canvas" } else { "Gallery" },
+                if self.gallery {
+                    IconName::Frame
+                } else {
+                    IconName::GalleryVerticalEnd
+                },
+                ToggleGallery,
+                p,
+                cx,
+            ))
+            .child(icon_action(
+                "find-file",
+                "Jump to file",
+                IconName::Search,
+                OpenPalette,
+                p,
+                cx,
+            ))
+            .child(
+                material::icon_button(
+                    "inspect-file",
+                    "Information",
+                    IconName::Info,
+                    p,
+                    self.info_visible(),
+                    cx,
+                )
+                .disabled(self.entries.get(self.index).is_none())
+                .on_click(cx.listener(|v, _, _, cx| v.pin_info(cx))),
+            )
+            .child(icon_action(
+                "open-settings",
+                "Settings",
+                IconName::Settings,
+                OpenSettings,
+                p,
+                cx,
+            ))
+    }
+
+    fn render_toolbar(
+        &self,
+        p: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if self.gallery || !self.toolbar_visible() {
             return None;
         }
         let e = self.entries.get(self.index)?;
-        let zoom = (self.effective_zoom(window) * 100.).round();
-        let mut pill = pill(p)
-            .child(div().max_w(px(420.)).truncate().child(e.name.clone()))
-            .child(div().text_color(p.on_surface_variant).child(format!(
-                "{} / {}",
-                self.index + 1,
-                self.entries.len()
-            )));
-        if !self.gallery {
-            pill = pill.child(
+        let zoom = (self.effective_zoom(window) * self.shown_scale() * 100.).round();
+        let status = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .px_2()
+            .text_xs()
+            .text_color(p.on_surface_variant)
+            .child(
                 div()
-                    .text_color(p.on_surface_variant)
-                    .child(format!("{zoom}%")),
-            );
-        }
-        if self.source.is_archive() {
-            pill = pill.child(badge(self.source.source_label(), p, false));
-        }
-        match self.shown.as_ref().map(|s| s.base.stage) {
-            Some(Stage::RawPreview) => pill = pill.child(badge("RAW (Preview)", p, false)),
-            Some(Stage::RawFull) => pill = pill.child(badge("RAW", p, true)),
-            _ => {}
-        }
-        if self
-            .shown
-            .as_ref()
-            .is_none_or(|s| s.key.0 != self.key(self.index))
-            && self.error.is_none()
-            && !self.gallery
-        {
-            pill = pill.child(div().text_color(p.primary).child("Loading…"));
-        }
-        Some(pill)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(p.on_surface)
+                    .child(e.name.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .child(format!("{} / {}", self.index + 1, self.entries.len())),
+            )
+            .child(div().flex_none().child(format!("{zoom}%")))
+            .when(self.source.is_archive(), |d| {
+                d.child(
+                    badge(self.source.source_label(), p, false)
+                        .max_w(px(108.))
+                        .truncate(),
+                )
+            });
+        let status = match self.shown.as_ref().map(|s| s.base.stage) {
+            Some(Stage::RawPreview) => status.child(badge("RAW (Preview)", p, false).flex_none()),
+            Some(Stage::RawFull) => status.child(badge("RAW", p, true).flex_none()),
+            _ => status,
+        };
+        let status = status.when(
+            self.error.is_none()
+                && self
+                    .shown
+                    .as_ref()
+                    .is_none_or(|s| s.key.0 != self.key(self.index)),
+            |d| d.child(div().flex_none().text_color(p.primary).child("Loading…")),
+        );
+        Some(
+            material::toolbar(p)
+                .id("toolbar")
+                .bg(p
+                    .surface_container_high
+                    .opacity(config::alpha(self.cfg.toolbar.opacity)))
+                .occlude()
+                .on_hover(cx.listener(|v, hovered: &bool, _, cx| {
+                    v.pill_hover = *hovered;
+                    // Leaving it starts the idle countdown afresh.
+                    if !*hovered && v.cfg.toolbar.show == ToolbarShow::Mouse {
+                        v.poke_toolbar(cx);
+                    }
+                    cx.notify();
+                }))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .max_w(px(440.))
+                .child(status)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_1()
+                        .justify_center()
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(icon_action(
+                                    "zoom-out",
+                                    "Zoom out",
+                                    IconName::Minus,
+                                    ZoomOut,
+                                    p,
+                                    cx,
+                                ))
+                                .child(icon_action(
+                                    "fit-image",
+                                    "Fit to window",
+                                    IconName::Maximize,
+                                    Fit,
+                                    p,
+                                    cx,
+                                ))
+                                .child(icon_action(
+                                    "zoom-in",
+                                    "Zoom in",
+                                    IconName::Plus,
+                                    ZoomIn,
+                                    p,
+                                    cx,
+                                )),
+                        )
+                        .child(self.viewer_tools(p, cx)),
+                ),
+        )
     }
 
     /// The info overlay: file name, position in the folder, folder totals, then image and EXIF
     /// details for the image on screen (the gallery shows only the file and folder parts).
-    fn render_info(&self, p: &Palette) -> Option<Div> {
+    fn render_info(&self, p: &Palette, workspace: &Workspace, cx: &Context<Self>) -> Option<Div> {
         let e = self.entries.get(self.index)?;
         let row = |k: &str, v: String| {
             h_flex()
-                .gap_4()
+                .flex_none()
+                .gap_3()
+                .items_start()
                 .justify_between()
                 .child(div().text_color(p.on_surface_variant).child(k.to_string()))
-                .child(div().text_right().child(v))
+                .child(div().min_w_0().text_right().child(v))
         };
-        let section = |t: &str| {
-            div()
-                .pt_2()
-                .text_xs()
-                .text_color(p.primary)
-                .child(t.to_string())
-        };
+        let section = |t: &str| material::section(t.to_string(), p);
         let n = self.entries.len();
         let total: u64 = self.entries.iter().map(|e| e.size).sum();
         let order = SORTS
@@ -2038,24 +2645,23 @@ impl Viewer {
             .find(|s| s.0 == self.cfg.general.sort_by)
             .map_or("", |s| s.1);
         let mut card = v_flex()
+            .id(("info-details", self.index))
+            .min_h_0()
+            .overflow_y_scroll()
             .gap_1()
-            .p_4()
-            .w(px(340.))
-            .max_h_full()
-            .rounded_xl()
-            .bg(p.surface_container.opacity(0.94))
-            .border_1()
-            .border_color(p.outline_variant)
-            .shadow_lg()
+            .px_4()
+            .pb_4()
             .text_sm()
-            .text_color(p.on_surface)
             .child(
                 div()
+                    .flex_none()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .line_clamp(2)
                     .child(e.name.clone()),
             )
             .child(
                 div()
+                    .flex_none()
                     .text_xs()
                     .text_color(p.on_surface_variant)
                     .child(self.source.source_label()),
@@ -2104,7 +2710,122 @@ impl Viewer {
                 card = card.child(row(k, v.clone()));
             }
         }
-        Some(card)
+        let outer = v_flex()
+            .absolute()
+            .occlude()
+            .overflow_hidden()
+            .text_color(p.on_surface)
+            .on_scroll(cx.listener(|v, _, _, cx| {
+                if v.cfg.overlay.trigger == OverlayTrigger::Mouse {
+                    v.poke_info(cx);
+                }
+                cx.stop_propagation();
+            }));
+        let header = h_flex()
+            .flex_none()
+            .justify_between()
+            .gap_2()
+            .pl_4()
+            .pr_2()
+            .py_1()
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Information"),
+            )
+            .child(
+                material::icon_button(
+                    "close-info",
+                    "Close information",
+                    IconName::Close,
+                    p,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|v, _, window, cx| {
+                    v.show_info = false;
+                    v.info_held = false;
+                    v.info_mouse = None;
+                    window.focus(&v.focus, cx);
+                    cx.notify();
+                })),
+            );
+        Some(if let Some(dock) = workspace.dock {
+            outer
+                .left(dock.left())
+                .top(dock.top())
+                .w(dock.size.width)
+                .h(dock.size.height)
+                .bg(p.surface_container)
+                .border_1()
+                .border_color(p.outline_variant)
+                .child(header)
+                .child(card.flex_1())
+        } else if self.cfg.overlay.style == InfoStyle::Floating {
+            // Never docked in this style, so the image region is the whole window.
+            let vp = workspace.content;
+            let w = px(300.).min(vp.width - px(24.)).max(px(160.));
+            let pos = self
+                .info_pos
+                .unwrap_or(point(vp.width - w - px(12.), px(12.)));
+            // Keep the header reachable after a window resize.
+            let pos = point(
+                pos.x.min(vp.width - w).max(px(0.)),
+                pos.y.min(vp.height - px(56.)).max(px(0.)),
+            );
+            outer
+                .left(pos.x)
+                .top(pos.y)
+                .w(w)
+                .max_h((vp.height - pos.y - px(12.)).max(px(56.)))
+                .rounded_2xl()
+                .bg(p
+                    .surface_container_high
+                    .opacity(config::alpha(self.cfg.overlay.floating_opacity)))
+                .shadow_md()
+                .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
+                    v.drag_info(e, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|v, _: &MouseUpEvent, _, _| v.info_drag = None),
+                )
+                .child(header.cursor(CursorStyle::OpenHand).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                        v.info_drag = Some((e.position, pos));
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(card)
+        } else {
+            outer
+                .top_3()
+                .right_3()
+                .w((workspace.content.width * 0.64).min(px(256.)))
+                .max_h(workspace.content.height * 0.56)
+                .pt_3()
+                .rounded_2xl()
+                .bg(p.surface_container_high)
+                .shadow_md()
+                .child(card)
+        })
+    }
+
+    /// Move the floating Information card while its header is dragged; true while dragging.
+    fn drag_info(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
+        let Some((start, pos0)) = self.info_drag else {
+            return false;
+        };
+        if e.pressed_button != Some(MouseButton::Left) {
+            // The release happened outside any listener (e.g. off the window).
+            self.info_drag = None;
+            return false;
+        }
+        self.info_pos = Some(pos0 + (e.position - start));
+        cx.notify();
+        true
     }
 
     /// Change one key binding (`None` resets it to the default) and persist it.
@@ -2127,39 +2848,63 @@ impl Viewer {
         );
     }
 
-    /// A row of mutually exclusive chips that writes `section.key` when one is clicked.
+    /// A settings row whose menu button lists mutually exclusive options; picking one writes
+    /// `section.key`.
     fn choice_row<T: Copy + PartialEq + serde::Serialize + 'static>(
         title: &'static str,
         path: [&'static str; 2],
         cur: T,
-        opts: &[(T, &'static str)],
+        opts: &'static [(T, &'static str)],
         set: fn(&mut Config, T),
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let chips = opts.iter().enumerate().map(|(n, &(val, label))| {
-            chip(
-                (SharedString::from(format!("{}.{}", path[0], path[1])), n),
-                label,
-                val == cur,
-                p,
-            )
-            .on_click(cx.listener(move |v, _, _, cx| {
-                let edit = (
-                    vec![path[0].to_string(), path[1].to_string()],
-                    config::item(&val),
-                );
-                v.save(vec![edit], |c| set(c, val), cx);
-            }))
-        });
-        settings_row(title, p).child(h_flex().flex_wrap().gap_1().children(chips))
+        // A value typed into the file that the menu doesn't offer.
+        let current = opts.iter().find(|o| o.0 == cur).map_or("Custom", |o| o.1);
+        let viewer = cx.entity();
+        let trigger = material::button(
+            SharedString::from(format!("{}.{}", path[0], path[1])),
+            p,
+            Emphasis::Outlined,
+            cx,
+        )
+        .label(current)
+        .dropdown_caret(true)
+        .accessibility_label(format!("{title}: {current}"));
+        settings_row(title, p).child(trigger.dropdown_menu_with_anchor(
+            Anchor::TopRight,
+            move |menu, _, _| {
+                opts.iter()
+                    .fold(menu.min_w(px(200.)), |menu, &(val, label)| {
+                        // Entity handles are cheap refcounts; each item's handler owns one.
+                        let viewer = viewer.clone();
+                        menu.item(PopupMenuItem::new(label).checked(val == cur).on_click(
+                            move |_, _, cx| {
+                                let edit = (
+                                    vec![path[0].to_string(), path[1].to_string()],
+                                    config::item(&val),
+                                );
+                                viewer.update(cx, |v, cx| v.save(vec![edit], |c| set(c, val), cx));
+                            },
+                        ))
+                    })
+            },
+        ))
     }
 
     fn render_settings(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let st = self.settings.as_ref()?;
         let c = &self.cfg;
-        let schemes: Vec<(&'static str, &'static str)> = palette::SCHEMES.to_vec();
-        let mut keys_list = v_flex().gap_1();
+        let subheader = |t: &'static str| {
+            div()
+                .pt_4()
+                .pb_1()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.primary)
+                .child(t)
+        };
+        let divider = || div().mt_2().h(px(1.)).flex_none().bg(p.outline_variant);
+        let mut keys_list = v_flex();
         for (n, (name, _)) in keys::default_keys().into_iter().enumerate() {
             let capturing = st.capture == Some(name);
             let bound = keys::keys_for(c, name).join("  ");
@@ -2170,73 +2915,93 @@ impl Viewer {
             } else {
                 bound
             };
-            let mut r =
-                h_flex()
-                    .gap_2()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_color(p.on_surface_variant)
-                            .child(action_label(name)),
+            let reset = c.keys.contains_key(name).then(|| {
+                material::button(("reset", n), p, Emphasis::Text, cx)
+                    .label("Reset")
+                    .on_click(cx.listener(move |v, _, _, cx| v.rebind(name, None, cx)))
+            });
+            let r = settings_row(&action_label(name), p).child(
+                h_flex().gap_1().children(reset).child(
+                    material::button(
+                        ("bind", n),
+                        p,
+                        if capturing {
+                            Emphasis::Tonal
+                        } else {
+                            Emphasis::Outlined
+                        },
+                        cx,
                     )
-                    .child(h_flex().gap_1().child(
-                        chip(("bind", n), label, capturing, p).on_click(cx.listener(
-                            move |v, _, _, cx| {
-                                if let Some(s) = &mut v.settings {
-                                    s.capture = Some(name);
-                                }
-                                cx.notify();
-                            },
-                        )),
-                    ));
-            if c.keys.contains_key(name) {
-                r = r.child(
-                    chip(("reset", n), "Reset", false, p)
-                        .on_click(cx.listener(move |v, _, _, cx| v.rebind(name, None, cx))),
-                );
-            }
+                    .label(label)
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        if let Some(s) = &mut v.settings {
+                            s.capture = Some(name);
+                        }
+                        window.focus(&v.focus, cx);
+                        cx.notify();
+                    })),
+                ),
+            );
             keys_list = keys_list.child(r);
         }
-        let card = v_flex()
+        let card = material::dialog(p)
+            .flex()
+            .flex_col()
             .id("settings")
             .track_scroll(&st.scroll)
             .overflow_y_scroll()
             .w(px(720.))
             .max_w_full()
             .max_h_full()
-            .gap_3()
-            .p_5()
-            .rounded_xl()
-            .bg(p.surface_container)
-            .border_1()
-            .border_color(p.outline_variant)
-            .shadow_lg()
             .text_sm()
-            .text_color(p.on_surface)
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
-                h_flex()
-                    .justify_between()
+                v_flex()
+                    .gap_1()
                     .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Settings"),
+                        h_flex()
+                            .gap_2()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Settings"),
+                            )
+                            .child(
+                                material::button("done-settings", p, Emphasis::Filled, cx)
+                                    .label("Done")
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.settings = None;
+                                        window.focus(&v.focus, cx);
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(p.on_surface_variant)
+                            .truncate()
                             .child(format!("Saved to {}", config::config_path().display())),
                     ),
             )
-            .child(settings_heading("Viewing", p))
+            .child(subheader("Viewing"))
             .child(Self::choice_row(
                 "Default size",
                 ["view", "default_size"],
                 c.view.default_size,
                 SIZES,
                 |c, v| c.view.default_size = v,
+                p,
+                cx,
+            ))
+            .child(Self::choice_row(
+                "Full resolution",
+                ["view", "full_resolution_delay_ms"],
+                c.view.full_resolution_delay_ms,
+                FULL_RES_DELAYS,
+                |c, v| c.view.full_resolution_delay_ms = v,
                 p,
                 cx,
             ))
@@ -2283,7 +3048,32 @@ impl Viewer {
                 p,
                 cx,
             ))
-            .child(settings_heading("Info overlay", p))
+            .child(divider())
+            .child(subheader("Toolbar"))
+            .child(Self::choice_row(
+                "Show",
+                ["toolbar", "show"],
+                c.toolbar.show,
+                &[
+                    (ToolbarShow::Mouse, "When the mouse moves"),
+                    (ToolbarShow::Always, "Always"),
+                    (ToolbarShow::Key, "Hidden, toggle with key"),
+                ],
+                |c, v| c.toolbar.show = v,
+                p,
+                cx,
+            ))
+            .child(Self::choice_row(
+                "Opacity",
+                ["toolbar", "opacity"],
+                c.toolbar.opacity,
+                OPACITIES,
+                |c, v| c.toolbar.opacity = v,
+                p,
+                cx,
+            ))
+            .child(divider())
+            .child(subheader("Information"))
             .child(Self::choice_row(
                 "Show",
                 ["overlay", "trigger"],
@@ -2297,7 +3087,51 @@ impl Viewer {
                 p,
                 cx,
             ))
-            .child(settings_heading("Appearance", p))
+            .child(Self::choice_row(
+                "Display as",
+                ["overlay", "style"],
+                c.overlay.style,
+                &[
+                    (InfoStyle::Panel, "Side panel"),
+                    (InfoStyle::Floating, "Floating card"),
+                ],
+                |c, v| c.overlay.style = v,
+                p,
+                cx,
+            ))
+            .when(c.overlay.style == InfoStyle::Floating, |d| {
+                d.child(Self::choice_row(
+                    "Card opacity",
+                    ["overlay", "floating_opacity"],
+                    c.overlay.floating_opacity,
+                    OPACITIES,
+                    |c, v| c.overlay.floating_opacity = v,
+                    p,
+                    cx,
+                ))
+            })
+            .when(c.overlay.style == InfoStyle::Panel, |d| {
+                d.child(Self::choice_row(
+                    "Panel in wide windows",
+                    ["overlay", "landscape_position"],
+                    c.overlay.landscape_position,
+                    SIDES,
+                    |c, v| c.overlay.landscape_position = v,
+                    p,
+                    cx,
+                ))
+                .child(Self::choice_row(
+                    "Panel in tall windows",
+                    ["overlay", "portrait_position"],
+                    c.overlay.portrait_position,
+                    SIDES,
+                    |c, v| c.overlay.portrait_position = v,
+                    p,
+                    cx,
+                ))
+            })
+            .child(divider())
+            .child(subheader("Appearance"))
             .child(Self::choice_row(
                 "Color scheme",
                 ["theme", "source"],
@@ -2305,7 +3139,7 @@ impl Viewer {
                     .iter()
                     .find(|s| s.0 == c.theme.source)
                     .map_or("noctalia", |s| s.0),
-                &schemes,
+                palette::SCHEMES,
                 |c, v| c.theme.source = v.to_string(),
                 p,
                 cx,
@@ -2323,57 +3157,116 @@ impl Viewer {
                 p,
                 cx,
             ))
-            .child(settings_heading("Key bindings", p))
+            .child(divider())
+            .child(subheader("Key bindings"))
             .child(
                 div()
                     .text_xs()
                     .text_color(p.on_surface_variant)
+                    .pb_2()
                     .child("Click a binding, then press the new key. Reset restores the defaults."),
             )
             .child(keys_list);
         Some(card)
     }
 
-    fn render_palette(&self, p: &Palette) -> Option<Div> {
+    fn render_palette(&self, p: &Palette, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let st = self.palette.as_ref()?;
         let matches = self.palette_matches(&st.query);
         let sel = st.sel.min(matches.len().saturating_sub(1));
         let list = matches.iter().take(12).enumerate().map(|(n, &i)| {
             div()
-                .px_3()
-                .py_1()
-                .rounded_lg()
-                .truncate()
-                .when(n == sel, |d| d.bg(p.primary).text_color(p.on_primary))
-                .child(self.entries[i].name.clone())
+                .id(("jump-result", n))
+                .cursor_pointer()
+                .px_4()
+                .py_2()
+                .rounded_xl()
+                .when(n == sel, |d| {
+                    d.bg(p.secondary_container)
+                        .text_color(p.on_secondary_container)
+                })
+                .when(n != sel, |d| d.hover(|s| s.bg(p.hover)))
+                .child(div().truncate().child(self.entries[i].name.clone()))
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    if let Some(state) = &mut v.palette {
+                        state.sel = n;
+                    }
+                    v.on_confirm(&Confirm, window, cx);
+                }))
         });
         Some(
-            v_flex()
+            material::dialog(p)
+                .id("jump-palette")
+                .flex()
+                .flex_col()
                 .w(px(560.))
                 .max_w_full()
-                .gap_1()
+                .max_h_full()
+                .gap_2()
                 .p_3()
-                .rounded_xl()
-                .bg(p.surface_container)
-                .border_1()
-                .border_color(p.outline_variant)
-                .shadow_lg()
-                .text_color(p.on_surface)
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .border_1()
+                    h_flex()
+                        .flex_none()
+                        .gap_3()
+                        .min_w_0()
+                        .pl_4()
+                        .pr_1()
+                        .py_1()
+                        .rounded_full()
+                        .border_2()
                         .border_color(p.primary)
-                        .child(if st.query.is_empty() {
-                            "Jump to file…".to_string()
-                        } else {
-                            st.query.clone()
-                        })
-                        .when(st.query.is_empty(), |d| d.text_color(p.on_surface_variant)),
+                        .bg(p.surface_container_highest)
+                        .child(IconName::Search)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .when(st.query.is_empty(), |d| d.text_color(p.on_surface_variant))
+                                .child(if st.query.is_empty() {
+                                    "Jump to file…".to_string()
+                                } else {
+                                    st.query.clone()
+                                }),
+                        )
+                        .child(
+                            material::icon_button(
+                                "close-search",
+                                "Close search",
+                                IconName::Close,
+                                p,
+                                false,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                |v, _, window, cx| {
+                                    v.palette = None;
+                                    window.focus(&v.focus, cx);
+                                    cx.notify();
+                                },
+                            )),
+                        ),
                 )
-                .children(list),
+                .child(
+                    v_flex()
+                        .id("search-results")
+                        .track_scroll(&st.scroll)
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .gap_1()
+                        .when(matches.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .px_4()
+                                    .py_3()
+                                    .text_sm()
+                                    .text_color(p.on_surface_variant)
+                                    .child("No matching files"),
+                            )
+                        })
+                        .children(list),
+                ),
         )
     }
 }
@@ -2392,7 +3285,10 @@ impl Render for Viewer {
                 log::debug!("startup: image rendered at {} ms", crate::since_start())
             });
         }
+        self.screen = screen_px(window, cx).or(self.screen);
+        self.ensure_resolution(window, cx);
         let p = *cx.global::<Palette>();
+        let workspace = self.workspace(window.viewport_size());
         let pure_black =
             window.is_fullscreen() || self.cfg.theme.canvas_background == CanvasBg::PureBlack;
         let bg = if pure_black && !self.gallery {
@@ -2410,7 +3306,7 @@ impl Render for Viewer {
         }
 
         let body = if self.gallery {
-            self.render_gallery(&p, window, cx)
+            self.render_gallery(&p, workspace.content.width, cx)
         } else {
             self.render_canvas(&p, window)
         };
@@ -2488,6 +3384,7 @@ impl Render for Viewer {
                 {
                     p.query.push_str(ch);
                     p.sel = 0;
+                    p.scroll.set_offset(Point::default());
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -2506,10 +3403,11 @@ impl Render for Viewer {
                         return;
                     }
                     if e.click_count == 2 {
-                        v.mode = if matches!(v.mode, ViewMode::Zoom(z) if (z - 1.).abs() < 1e-3) {
+                        let actual = 1. / v.shown_scale();
+                        v.mode = if matches!(v.mode, ViewMode::Zoom(z) if (z - actual).abs() < 1e-3 * actual) {
                             ViewMode::Preset(v.cfg.view.default_size)
                         } else {
-                            ViewMode::Zoom(1.)
+                            ViewMode::Zoom(actual)
                         };
                         v.pan = Point::default();
                         v.maybe_full_on_zoom(1.01);
@@ -2521,7 +3419,10 @@ impl Render for Viewer {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|v, _: &MouseUpEvent, _, _| v.drag = None),
+                cx.listener(|v, _: &MouseUpEvent, _, _| {
+                    v.drag = None;
+                    v.info_drag = None;
+                }),
             )
             .on_mouse_down(
                 MouseButton::Middle,
@@ -2531,13 +3432,23 @@ impl Render for Viewer {
                 }),
             )
             .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, window, cx| {
-                if v.cfg.overlay.trigger == OverlayTrigger::Mouse && v.settings.is_none() {
-                    v.poke_info(cx);
+                if v.drag_info(e, cx) {
+                    return;
                 }
-                let near = e.position.y > window.viewport_size().height - px(96.);
-                if near != v.pill_hover {
-                    v.pill_hover = near;
-                    cx.notify();
+                let workspace = v.workspace(window.viewport_size());
+                let inside = workspace.contains_canvas_point(e.position);
+                if inside && v.settings.is_none() && v.palette.is_none() {
+                    if v.cfg.overlay.trigger == OverlayTrigger::Mouse {
+                        v.poke_info(cx);
+                    }
+                    // A shown toolbar stays up on any movement; a hidden one needs the dead zone.
+                    if v.cfg.toolbar.show == ToolbarShow::Mouse
+                        && !v.gallery
+                        && (v.toolbar_mouse.is_some()
+                            || past_dead_zone(&mut v.toolbar_anchor, e.position))
+                    {
+                        v.poke_toolbar(cx);
+                    }
                 }
                 if let (Some((start, pan0)), Some(MouseButton::Left)) = (v.drag, e.pressed_button) {
                     v.pan = pan0 + (e.position - start);
@@ -2550,7 +3461,8 @@ impl Render for Viewer {
                 }
                 let dy = f32::from(e.delta.pixel_delta(px(20.)).y);
                 if e.modifiers.control || v.cfg.navigation.scroll_action == ScrollAction::Zoom {
-                    v.zoom_at(1.0015f32.powf(dy), Some(e.position), window, cx);
+                    let at = v.workspace(window.viewport_size()).local(e.position);
+                    v.zoom_at(1.0015f32.powf(dy), Some(at), window, cx);
                 } else {
                     v.scroll_accum += dy;
                     if v.scroll_accum.abs() >= 40. {
@@ -2560,78 +3472,96 @@ impl Render for Viewer {
                     }
                 }
             }))
-            .child(body)
-            .when_some(message, |d, m| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(pill(&p).child(m)),
-                )
-            })
-            .when_some(
-                self.info_visible().then(|| self.render_info(&p)).flatten(),
-                |d, card| d.child(div().absolute().top_4().left_4().child(card)),
+            .child(
+                div()
+                    .absolute()
+                    .left(workspace.origin.x)
+                    .top(workspace.origin.y)
+                    .w(workspace.content.width)
+                    .h(workspace.content.height)
+                    .overflow_hidden()
+                    .child(body)
+                    .when_some(message, |d, m| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if self.error.is_some() {
+                                    pill(&p)
+                                        .bg(p.error_container)
+                                        .text_color(p.on_error_container)
+                                        .child(m)
+                                } else {
+                                    pill(&p).child(m)
+                                }),
+                        )
+                    })
+                    .when_some(self.render_toolbar(&p, window, cx), |d, toolbar| {
+                        d.child(
+                            h_flex()
+                                .absolute()
+                                .bottom_4()
+                                .left_2()
+                                .right_2()
+                                .justify_center()
+                                .child(toolbar),
+                        )
+                    })
+                    .when_some(self.edge.as_ref().map(|e| e.0.clone()), |d, text| {
+                        d.child(
+                            h_flex()
+                                .absolute()
+                                .top_4()
+                                .left_0()
+                                .right_0()
+                                .justify_center()
+                                .child(pill(&p).child(text)),
+                        )
+                    })
+                    .when_some(
+                        self.toast
+                            .as_ref()
+                            .map(|t| (t.text.clone(), t.undo.is_some())),
+                        |d, (text, undo)| {
+                            d.child(
+                                h_flex()
+                                    .absolute()
+                                    .bottom_20()
+                                    .left_0()
+                                    .right_0()
+                                    .justify_center()
+                                    .child(
+                                        pill(&p)
+                                            .bg(p.on_surface)
+                                            .text_color(p.surface)
+                                            .child(text)
+                                            .when(undo, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("undo")
+                                                        .px_2()
+                                                        .rounded_full()
+                                                        .text_color(p.primary)
+                                                        .cursor_pointer()
+                                                        .child("Undo")
+                                                        .on_click(cx.listener(|v, _, _, cx| {
+                                                            v.undo_trash(cx)
+                                                        })),
+                                                )
+                                            }),
+                                    ),
+                            )
+                        },
+                    ),
             )
-            .when_some(self.render_pill(&p, window), |d, pill| {
-                d.child(
-                    h_flex()
-                        .absolute()
-                        .bottom_4()
-                        .left_0()
-                        .right_0()
-                        .justify_center()
-                        .child(pill),
-                )
-            })
-            .when_some(self.edge.as_ref().map(|e| e.0.clone()), |d, text| {
-                d.child(
-                    h_flex()
-                        .absolute()
-                        .top_4()
-                        .left_0()
-                        .right_0()
-                        .justify_center()
-                        .child(pill(&p).child(text)),
-                )
-            })
             .when_some(
-                self.toast
-                    .as_ref()
-                    .map(|t| (t.text.clone(), t.undo.is_some())),
-                |d, (text, undo)| {
-                    d.child(
-                        h_flex()
-                            .absolute()
-                            .bottom_20()
-                            .left_0()
-                            .right_0()
-                            .justify_center()
-                            .child(
-                                pill(&p)
-                                    .bg(p.on_surface)
-                                    .text_color(p.surface)
-                                    .child(text)
-                                    .when(undo, |d| {
-                                        d.child(
-                                            div()
-                                                .id("undo")
-                                                .px_2()
-                                                .rounded_full()
-                                                .text_color(p.primary)
-                                                .cursor_pointer()
-                                                .child("Undo")
-                                                .on_click(
-                                                    cx.listener(|v, _, _, cx| v.undo_trash(cx)),
-                                                ),
-                                        )
-                                    }),
-                            ),
-                    )
-                },
+                self.info_visible()
+                    .then(|| self.render_info(&p, &workspace, cx))
+                    .flatten(),
+                |d, info| d.child(info),
             )
             .when_some(self.render_settings(&p, cx), |d, page| {
                 d.child(
@@ -2639,28 +3569,34 @@ impl Render for Viewer {
                         .id("settings-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .bg(p.shadow.opacity(0.45))
                         .flex()
                         .justify_center()
                         .items_center()
                         .p_6()
                         // Clicks on the dimmed area close the page; the card stops propagation.
-                        .on_click(cx.listener(|v, _, _, cx| {
+                        .on_click(cx.listener(|v, _, window, cx| {
                             v.settings = None;
+                            window.focus(&v.focus, cx);
                             cx.notify();
                         }))
                         .child(page),
                 )
             })
-            .when_some(self.render_palette(&p), |d, pal| {
+            .when_some(self.render_palette(&p, cx), |d, pal| {
                 d.child(
                     div()
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .bg(p.shadow.opacity(0.35))
                         .flex()
                         .justify_center()
-                        .pt(px(80.))
+                        .items_start()
+                        .pt(px(40.))
+                        .pb_4()
+                        .px_3()
                         .child(pal),
                 )
             })
@@ -2669,7 +3605,11 @@ impl Render for Viewer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Viewer, action_label, fuzzy_score, is_bound, utc_minutes};
+    use super::{
+        DockSide, Viewer, Workspace, action_label, fuzzy_score, is_bound, past_dead_zone,
+        utc_minutes,
+    };
+    use gpui_kit::{Bounds, Pixels, Size, point, px, size};
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
@@ -2677,6 +3617,36 @@ mod tests {
         assert!(fuzzy_score("ch2", "ch02/001.jpg").is_some());
         assert!(fuzzy_score("zz", "ch02/001.jpg").is_none());
         assert!(fuzzy_score("001", "ch02/001.jpg") > fuzzy_score("001", "0a0b1.jpg"));
+    }
+
+    #[test]
+    fn info_pane_stays_outside_the_media_region() {
+        let vp = size(px(1280.), px(840.));
+        for side in [
+            DockSide::Left,
+            DockSide::Right,
+            DockSide::Top,
+            DockSide::Bottom,
+        ] {
+            let ws = Workspace::new(vp, Some(side));
+            let pane = ws.dock.unwrap();
+            let media = Bounds::new(ws.origin, ws.content);
+            assert!(!media.intersects(&pane), "{side:?}");
+            // Together they tile the viewport.
+            let area = |s: Size<Pixels>| f32::from(s.width) * f32::from(s.height);
+            assert_eq!(area(ws.content) + area(pane.size), area(vp), "{side:?}");
+            assert!(ws.contains_canvas_point(ws.origin));
+            assert!(!ws.contains_canvas_point(pane.center()));
+        }
+        let top = Workspace::new(vp, Some(DockSide::Top));
+        assert_eq!(
+            top.local(point(px(10.), top.origin.y)),
+            point(px(10.), px(0.))
+        );
+
+        let hidden = Workspace::new(vp, None);
+        assert_eq!(hidden.content, vp);
+        assert!(hidden.dock.is_none());
     }
 
     #[test]
@@ -2689,6 +3659,15 @@ mod tests {
             "2026-12-08 20:27 UTC"
         );
         assert_eq!(action_label("toggle_info"), "Toggle info");
+    }
+
+    #[test]
+    fn dead_zone_ignores_jitter() {
+        let mut a = None;
+        assert!(!past_dead_zone(&mut a, point(px(100.), px(100.))));
+        assert!(!past_dead_zone(&mut a, point(px(105.), px(104.))));
+        assert!(past_dead_zone(&mut a, point(px(109.), px(100.))));
+        assert_eq!(a, None);
     }
 
     #[test]

@@ -117,7 +117,7 @@ pub fn keys_for<'a>(cfg: &'a Config, name: &str) -> Vec<&'a str> {
 
 /// Replace all keybindings with the defaults plus `cfg.keys` overrides.
 pub fn bind(cfg: &Config, cx: &mut App) {
-    // Also drops gpui-kit's component bindings; rapidimg uses no kit text inputs or menus.
+    // Also drops gpui-kit's component bindings; the settings dropdown menus get theirs back below.
     cx.clear_key_bindings();
     let ctx = |s: &str| {
         gpui_kit::KeyBindingContextPredicate::parse(s)
@@ -161,6 +161,19 @@ pub fn bind(cfg: &Config, cx: &mut App) {
     // The settings page is mouse-driven; only closing it is a key.
     for k in ["escape", "ctrl-,"] {
         push(k, Box::new(Escape), SETTINGS_CONTEXT, cx);
+    }
+    // gpui-kit's own `PopupMenu` keys (settings dropdowns): the menu context is deeper than
+    // SETTINGS_CONTEXT, so Escape closes only the open menu.
+    {
+        use gpui_kit::base::actions as kit;
+        for (k, a) in [
+            ("escape", Box::new(kit::Cancel) as Box<dyn Action>),
+            ("enter", Box::new(kit::Confirm { secondary: false })),
+            ("up", Box::new(kit::SelectUp)),
+            ("down", Box::new(kit::SelectDown)),
+        ] {
+            push(k, a, "PopupMenu", cx);
+        }
     }
     cx.bind_keys(bindings);
 }

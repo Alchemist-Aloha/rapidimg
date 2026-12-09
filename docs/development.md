@@ -58,7 +58,8 @@ never log file contents, EXIF GPS coordinates or other personal data at `info` o
 
 - **Decode and thumbnail timings:**
   `cargo test --release timings -- --ignored --nocapture` decodes and thumbnails the 24 MP
-  fixtures and prints release-mode times.
+  fixtures, times a 2560 px screen copy, and prints release-mode times. With
+  `RUST_LOG=rapidimg=debug`, every decode logs `screen copy of … in N ms` when it was shrunk.
 - **Startup phases:** with `RUST_LOG=rapidimg=debug`, rapidimg prints `startup: … at N ms` from
   process start: app running, window created, first frame, and the first render containing
   the image (not a compositor presentation timestamp).
@@ -91,5 +92,5 @@ update `README.md`, `docs/configuration.md` if configurable, and `CHANGELOG.md`.
 - Free textures with `window.drop_image` (via `pending_drop`); dropping the `Arc` alone does
   not release atlas space.
 - `cx.spawn(async move |this, cx| …)` tasks are cancelled when the `Task` is dropped; store
-  them in a field (`raw_timer`, `anim_task`, `transform_task`) to control lifetime.
+  them in a field (`full_timer`, `anim_task`, `transform_task`) to control lifetime.
 - `paint_image` has no transform; rotation happens on the CPU.

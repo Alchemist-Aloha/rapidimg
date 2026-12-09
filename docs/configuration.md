@@ -20,13 +20,20 @@ Every key is optional.
 | `general.include_archives` | `true` | Archives count as sibling folders; a folder holding only archives opens the first |
 | `general.borderless` | `false` | Request no decorations (tiling compositors) |
 | `view.default_size` | `"shrink"` | Size of each new image: `shrink` (fit, never upscale), `fit`, `fit_width`, `fit_height`, `fill` (cover), `actual` (100%) |
-| `overlay.trigger` | `"toggle"` | Info overlay: `toggle` (key on/off), `mouse` (on movement; key pins), `hold` (while key held) |
-| `overlay.hide_delay_ms` | `2500` | `mouse` trigger: idle time before hiding |
-| `navigation.folder_boundary` | `"next_folder"` | At first/last image: `stop`, `wrap` (repeat folder), `next_folder` |
+| `view.full_resolution_delay_ms` | `0` | Pause on an image before its full resolution replaces the screen-size copy. `0` (default) disables the timer, so full resolution loads only when you zoom in or go to 100% |
+| `overlay.trigger` | `"toggle"` | When Information shows: `toggle` (the key turns it on and off), `mouse` (a temporary card on movement; the key pins it), `hold` (while the key is held) |
+| `overlay.hide_delay_ms` | `2500` | Idle time before the `mouse` Information card and the `mouse` toolbar hide |
+| `overlay.style` | `"panel"` | `panel`: a pane beside the image (the image region shrinks). `floating`: a card over the image that you move by dragging its header. In this release the card's position is not saved between runs |
+| `overlay.landscape_position` | `"right"` | Panel edge when the window is at least as wide as it is tall: `left`, `right`, `top`, `bottom` |
+| `overlay.portrait_position` | `"top"` | Panel edge when the window is taller than it is wide |
+| `overlay.floating_opacity` | `100` | Floating card background opacity in percent, from 10 to 100 |
+| `toolbar.show` | `"mouse"` | Bottom toolbar: `mouse` (pointer movement of more than 8 px over the image shows it; it hides after `overlay.hide_delay_ms` idle), `always`, `key` (hidden until `toggle_pill`) |
+| `toolbar.opacity` | `100` | Toolbar background opacity in percent, from 10 to 100 |
+| `navigation.folder_boundary` | `"next_folder"` | At first/last image: `stop`, `wrap` (repeat folder), `next_folder`. With `next_folder`, the neighbouring folder and its first image (last, going back) load in the background when you are within `prefetch_ahead` / `prefetch_behind` images of the end |
 | `navigation.scroll_action` | `"zoom"` | Wheel: `zoom` (to cursor) or `navigate`; `Ctrl`+wheel always zooms |
 | `navigation.prefetch_ahead` | `2` | Images decoded ahead |
 | `navigation.prefetch_behind` | `1` | Images decoded behind |
-| `performance.cache_limit_mb` | `512` | Decoded-texture cache budget |
+| `performance.cache_limit_mb` | `512` | Decoded-texture cache budget. Images are cached at screen size (a 24 MP photo takes about 17 MB on a 1440p monitor); source-resolution textures (zoom past fit, 100%) take their full size |
 | `performance.decode_threads` | `0` | Decode pool size; `0` = cores − 1 |
 | `performance.upscale_filter` | `"linear"` | `linear`, `nearest` (accepted; GPUI currently always samples linearly) |
 | `raw.mode` | `"preview_then_full"` | `preview_then_full`, `full_only`, `preview_only` |
@@ -62,7 +69,7 @@ trash = []            # unbind
 | `flip_h` / `flip_v` | `x` / `y` | |
 | `toggle_raw` | `shift-e` | Embedded preview ↔ full development |
 | `toggle_gallery` | `g` `tab` | Middle-click too |
-| `toggle_info` / `toggle_pill` | `i` / `b` | Info overlay behaviour follows `overlay.trigger` |
+| `toggle_info` / `toggle_pill` | `i` / `b` | Show Information per `overlay.trigger` / flip the toolbar from its `toolbar.show` default (pin, hide or show) |
 | `settings` | `ctrl-,` | Settings page; `escape` or `ctrl-,` closes it |
 | `fullscreen` | `f11` | |
 | `trash` / `undo` | `delete` / `ctrl-z` `u` | Directories only; undo restores from the trash |
@@ -73,6 +80,14 @@ trash = []            # unbind
 | `quit` | `q` | |
 
 `g` is both a binding and the start of `g g`: GPUI waits briefly for the second key.
+
+By default, moving the pointer over the image reveals the toolbar, and it hides again after
+`overlay.hide_delay_ms` of stillness. It stays up while the pointer is on it. The toolbar's
+Information button pins Information, either as a panel on the configured edge or as the floating
+card. In panel style, the `mouse` trigger shows only a temporary card until Information is pinned.
+A panel changes fit sizes and gallery columns, but keeps manual zoom at the same scale. Settings
+shows the card-opacity row only for the floating style, and the two panel-position rows only for
+the panel style.
 
 On the settings page, click a binding and press the new key to replace that action's keys
 (written as `[keys] <action> = ["<key>"]`). **Reset** removes the override. To give an action
@@ -104,6 +119,11 @@ several keys, edit the file.
 
 Roles used: `surface`, `surface_container`, `outline_variant`, `shadow`, `on_surface`,
 `on_surface_variant`, `primary`, `on_primary`, `hover`, `on_hover`, `error`.
+Schemes can also supply `surface_container_low`, `surface_container_high`,
+`surface_container_highest`, `outline`, `secondary_container`, `on_secondary_container`,
+`error_container` and `on_error_container`. Missing roles are derived from the selected palette.
+Filled buttons keep the palette's primary color and use a contrasting label when the supplied
+`on_primary` would be hard to read.
 
 ## Environment
 

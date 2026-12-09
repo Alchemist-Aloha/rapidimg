@@ -45,7 +45,7 @@ zune-qoi = "0.5"
 zune-psd = "0.5"
 zune-hdr = "0.5"
 flashraw = "0.7"
-fast_image_resize = "6"
+fast_image_resize = { version = "6", features = ["rayon"] }
 kamadak-exif = "0.6"
 zip = { version = "9", default-features = false, features = ["deflate", "deflate64", "bzip2", "zstd", "lzma", "xz"] }
 tar = { version = "0.4", default-features = false }

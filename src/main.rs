@@ -7,6 +7,7 @@ mod cache;
 mod config;
 mod decode;
 mod keys;
+mod material;
 mod palette;
 mod source;
 mod viewer;
@@ -36,7 +37,7 @@ fn decode_check(paths: &[PathBuf]) -> bool {
     let check = |label: String, bytes: &[u8], name: &str| {
         let mut wants = vec![decode::Want::Fast];
         if source::is_raw_name(name) {
-            wants.push(decode::Want::RawFull);
+            wants.push(decode::Want::Full);
         }
         for want in wants {
             let t = std::time::Instant::now();

@@ -13,6 +13,7 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 | `decode.rs` | Magic-byte sniffing, per-format decoders, EXIF, orientation, resize, animation frames | `config`, `source` |
 | `cache.rs` | `ByteLru`: byte-bounded LRU with pinning, returns evicted values | — |
 | `palette.rs` | Color schemes (Noctalia, KDE `kdeglobals`, GNOME, built-ins), Material 3 role mapping, gpui-kit theme push | `config` |
+| `material.rs` | Material 3 button variants, tonal toolbar, dialog and section primitives | `palette`, gpui-kit |
 | `keys.rs` | Actions (`actions!`), default keymap, `[keys]` overrides, key contexts, rebinding | `config` |
 | `config.rs` | `rapidimg.toml` schema with defaults, `read`, comment-preserving `write` (`toml_edit`) | — |
 
@@ -55,6 +56,17 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 - **Cancellation:** before decoding, a job checks `cur_atomic` against the prefetch window and
   bails if the user has moved on. Full RAW developments also carry a `flashraw::CancelToken`
   that `set_index` cancels.
+- **Folder preload:** with the `next_folder` boundary, `prefetch` calls `preload_folder` once
+  the index is within `prefetch_ahead` of the last entry, or within `prefetch_behind` of the first.
+  A pool job finds the sibling (`sibling_container`), lists and sorts it, and replies with
+  `Msg::Folder`. The listing goes into `Viewer::folders` (previous [0] / next [1]), stamped
+  with the location it neighbours. If the arrival image (first, or last going back) is not cached,
+  `request_entry` decodes its screen copy. Its cache key carries the sibling's location, so it sits
+  in the shared cache. `jump_folder` takes a matching listing and skips the scan:
+  `leave_source` → `Msg::Opened` → a cache hit. It then rescans to pick up changes, except
+  with random sort, which would reshuffle the order. Otherwise it falls back to the synchronous
+  sibling lookup and `open()`. `leave_source` and sort/archive config changes clear the slots;
+  the epoch makes in-flight preload replies stale.
 - **Small UI-thread work** (rotate/flip re-layout of pixels) uses `cx.background_spawn`.
 - **Watcher thread (`notify`):** one watcher covers `~/.config/rapidimg/` (config and
   `colors.toml`), Noctalia, Luciole and, for the KDE scheme, `~/.config` itself (only
@@ -72,6 +84,7 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 | --- | --- | --- |
 | `Opened` / `OpenFailed` / `Rescan` | open/rescan jobs, folder watcher | new listing |
 | `Image` / `Thumb` | decode jobs | cache + display |
+| `Folder` | folder preload job | keep the sibling listing; decode its arrival image into the cache |
 | `Theme` | watcher | `reload_theme` |
 | `Config(Result)` | watcher | `apply_config` (or one error toast) |
 | `Saved(Option<err>)` | settings write job | re-arm watcher after first save, or error toast |
@@ -86,6 +99,10 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
    decoders don't already orient (JPEG/PNG/WebP/TIFF…, not HEIF/JXL/RAW display output).
 4. `limit_size` downsamples anything over `MAX_TEXTURE` (16384 px) once.
 5. RGBA → BGRA in place (GPUI `RenderImage` is BGRA).
+6. Viewer side (`decode_entry`): a `Want::Fast` result is shrunk with `shrink_to_cover` (Lanczos3
+   through `fast_image_resize` on rayon). It ends up at the smallest size that still covers
+   `Viewer::screen`, the monitor in device pixels, or the window if the monitor is unknown.
+   `Tex::source_w` keeps the width before shrinking.
 
 JPEG XL: jxl-oxide renders float planes on rayon's global pool. `jxl_rgba` converts them to
 RGBA8 in parallel rows. jxl-oxide's own `ImageStream` does that one sample at a time and takes
@@ -94,16 +111,45 @@ RGBA8 in parallel rows. jxl-oxide's own `ImageStream` does that one sample at a 
 Animations (GIF, APNG, animated WebP) come back as fully composited frames
 (`Decoded::more`), capped at `MAX_ANIM_BYTES`; the viewer advances `frame` on a timer task.
 
+### Screen copy, then source resolution
+
+Ordinary requests (`Want::Fast`: navigation and prefetch) produce a screen copy. A 24 MP image
+on a 2560 × 1440 monitor becomes 2560 × 1707: about 17 MB instead of 96 MB to copy, upload
+and cache. The GPU then rarely shrinks the copy by more than 2× (it samples bilinearly without
+mipmaps, so larger shrink ratios shimmer).
+
+`ViewMode::Zoom` is in device pixels per texture pixel, so source-relative zoom divides by
+`Tex::scale()` (`Viewer::shown_scale`). That covers 100% (`actual`, double-click), the
+`shrink` preset's no-upscale cap and the toolbar's percentage.
+
+Each render, `ensure_resolution` checks whether a screen copy would be magnified (zoom in,
+100%, a window bigger than the monitor the copy was made for). If so, it shows the cached
+`(key, true)` source-resolution decode, or requests it with `Want::Full`. The swap uses the
+same width-ratio zoom rescale as RAW, so the view doesn't jump. The source-resolution texture
+stays on screen when you zoom back out.
+
+Pausing also loads source resolution. `display()` calls `schedule_full`, which arms `full_timer`
+for `view.full_resolution_delay_ms`; `0` skips the timer. When the timer fires and the index and
+epoch are unchanged, it requests `Want::Full`. `set_index` drops the timer, so flipping past an
+image never starts its full decode. The same timer handles the RAW development, using
+`raw.decode_delay_ms`.
+
+The launch image is decoded before any window exists, so it keeps source resolution.
+
 ### Two-stage RAW
 
-`Want::Fast` returns the embedded JPEG preview (`Stage::RawPreview`). `display()` schedules a
-`Want::RawFull` request after `raw.decode_delay_ms`, or immediately when zooming past 100%.
-The full frame is cached under `(key, true)` and swapped in with zoom rescaled by the width
-ratio so the view doesn't jump.
+`Want::Fast` returns the embedded JPEG preview (`Stage::RawPreview`), shrunk like any screen
+copy. `display()` schedules a `Want::Full` request after `raw.decode_delay_ms`, or immediately
+when zooming past 100% of the preview texture. The full development is never shrunk. It is
+cached under `(key, true)` and swapped in with zoom rescaled by the width ratio, so the view
+doesn't jump.
 
 ## Cache
 
-`ByteLru<(String, bool), Tex>` keyed by `"<location>\0<entry name>"` plus "is full RAW".
+`ByteLru<(String, bool), Tex>` keyed by `"<location>\0<entry name>"` plus "full resolution"
+(`Want::Full`: source size, and the full development for RAW). `(key, false)` holds the screen
+copy or RAW preview. A screen copy or preview that arrives late never replaces the `(key, true)`
+texture on screen.
 Weight = width × height × 4 × frames. The current entry is pinned. Evicted textures are pushed
 to `pending_drop` and released with `window.drop_image` at the start of the next render, which
 frees their GPU atlas space. Gallery thumbnails use a separate 128 MiB `ByteLru<usize, Thumb>`.
@@ -113,17 +159,35 @@ frees their GPU atlas space. Gallery thumbnails use a separate 128 MiB `ByteLru<
 - Canvas: a GPUI `canvas()` element calls `window.paint_image(bounds, image_bounds, …)`;
   zoom is device pixels per image pixel, so 100% is 1:1 on fractional-scale outputs.
 - Rotation/flip are CPU re-layouts of the base texture (GPUI sprites can't be transformed).
-- Overlays (bottom pill, EXIF card, toast, edge pill, palette) are plain `div`s styled from
-  the `Palette` global; gpui-kit's `Theme` is updated too so kit components match.
-- Gallery: `uniform_list` of rows; visible rows request thumbnails lazily.
+- The canvas toolbar, gallery controls and dialogs share Material 3 components. Missing
+  tonal-container roles are derived once when resolving the selected desktop or built-in scheme.
+- Gallery: `uniform_list` of rows. The rows laid out in a frame queue their thumbnails
+  (`request_thumb` → `thumbs_queue`, in reading order) and record `gallery_visible`.
+  `start_thumbs` runs at most half the pool's threads of thumbnail jobs at once, and again
+  after each `Msg::Thumb`. It drops queued cells that have scrolled out of view.
+  - **Why a cap:** started all together, the visible decodes compete for memory bandwidth and
+    land in one burst.
+  - **Exactly one message:** every thumbnail job sends one `Msg::Thumb`, even when it skips a
+    stale epoch, so no slot leaks.
 - Key contexts on the root: `RapidImg` normally, `RapidImgPalette` while the jump palette is
   open, `RapidImgSettings` on the settings page (only Escape/Ctrl+, bound), and
   `RapidImgCapture` (nothing bound) while a rebind waits, so the keystroke reaches
-  `on_key_down`. `keys::bind` clears and rebuilds the whole keymap on config changes.
-- Info overlay visibility: `show_info` (key toggle/pin), `info_mouse` (hide-timer task for the
-  mouse trigger), `info_held` (set by the action, cleared by `on_key_up` of the bound key).
-- View size: `ViewMode::Preset(DisplaySize)` is recomputed from the window every frame;
-  `ViewMode::Zoom` is a fixed device-pixel ratio after the user zooms.
+  `on_key_down`. `keys::bind` clears and rebuilds the whole keymap on config changes,
+  including gpui-kit's `PopupMenu` keys for the settings dropdowns.
+- `palette::apply` pushes the palette into the kit theme with `Theme::update`, which keeps the
+  kit's paint tokens in step (`global_mut` would leave them stale).
+- `Workspace` partitions the viewport into media and the optional Information dock. The dock can
+  be on any edge (from `overlay.*_position` by aspect ratio), so the media region has an
+  `origin`. Window-coordinate pointer positions go through `Workspace::local` before canvas math
+  such as the zoom anchor. The floating Information card never docks; its position lives in
+  `Viewer::info_pos`, and the drag is tracked on both the card and the root, because GPUI only
+  sends mouse-move events to the element under the pointer.
+- Toolbar visibility: `toolbar_visible()` combines `toolbar.show` with the `toggle_pill` flip,
+  pointer hover and a mouse idle timer (`hide_later`, shared with the Information card). While
+  the toolbar is hidden, the pointer must move more than `TOOLBAR_DEAD_ZONE` (8 logical px)
+  from where it was first seen (`toolbar_anchor`, `past_dead_zone`) to show it. Gallery
+  columns, preset zoom, cursor anchoring and keyboard pan all use the media size. Manual zoom
+  stays a fixed device-pixel ratio. A pointer-triggered info card does not change the layout.
 
 ## Theme
 

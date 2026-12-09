@@ -9,15 +9,31 @@ use std::path::{Path, PathBuf};
 pub struct Palette {
     pub surface: Hsla,
     pub surface_container: Hsla,
+    /// Low-emphasis neutral container.
+    pub surface_container_low: Hsla,
+    /// Raised neutral container.
+    pub surface_container_high: Hsla,
+    /// Highest-emphasis neutral container.
+    pub surface_container_highest: Hsla,
+    /// Visible neutral stroke for outlined controls.
+    pub outline: Hsla,
     pub outline_variant: Hsla,
     pub shadow: Hsla,
     pub on_surface: Hsla,
     pub on_surface_variant: Hsla,
     pub primary: Hsla,
     pub on_primary: Hsla,
+    /// Tonal fill for secondary and selected controls.
+    pub secondary_container: Hsla,
+    /// Text and icons on `secondary_container`.
+    pub on_secondary_container: Hsla,
     pub hover: Hsla,
     pub on_hover: Hsla,
     pub error: Hsla,
+    /// Tonal fill for error messages.
+    pub error_container: Hsla,
+    /// Text and icons on `error_container`.
+    pub on_error_container: Hsla,
 }
 
 impl gpui_kit::Global for Palette {}
@@ -33,43 +49,52 @@ fn hex(s: &str) -> Option<Hsla> {
     Some(gpui_kit::rgba(rgba).into())
 }
 
-impl Palette {
-    pub fn fallback(dark: bool) -> Self {
-        let h = |c: u32| Hsla::from(gpui_kit::rgb(c));
-        if dark {
-            Palette {
-                surface: h(0x121318),
-                surface_container: h(0x1e1f25),
-                outline_variant: h(0x44464f),
-                shadow: h(0x000000),
-                on_surface: h(0xe3e2e9),
-                on_surface_variant: h(0xc5c6d0),
-                primary: h(0xb0c6ff),
-                on_primary: h(0x152e60),
-                hover: h(0x33353b),
-                on_hover: h(0xe3e2e9),
-                error: h(0xffb4ab),
-            }
-        } else {
-            Palette {
-                surface: h(0xfaf8ff),
-                surface_container: h(0xeeedf4),
-                outline_variant: h(0xc5c6d0),
-                shadow: h(0x000000),
-                on_surface: h(0x1a1b21),
-                on_surface_variant: h(0x44464f),
-                primary: h(0x475d92),
-                on_primary: h(0xffffff),
-                hover: h(0xe2e2e9),
-                on_hover: h(0x1a1b21),
-                error: h(0xba1a1a),
-            }
-        }
+/// Unfinished scheme: base colors can still be replaced by file roles or the portal accent.
+struct Scheme {
+    surface: Hsla,
+    surface_container: Hsla,
+    outline_variant: Hsla,
+    shadow: Hsla,
+    on_surface: Hsla,
+    on_surface_variant: Hsla,
+    primary: Hsla,
+    on_primary: Hsla,
+    hover: Hsla,
+    on_hover: Hsla,
+    error: Hsla,
+    material: MaterialOverrides,
+}
+
+#[derive(Default)]
+struct MaterialOverrides {
+    surface_container_low: Option<Hsla>,
+    surface_container_high: Option<Hsla>,
+    surface_container_highest: Option<Hsla>,
+    outline: Option<Hsla>,
+    secondary_container: Option<Hsla>,
+    on_secondary_container: Option<Hsla>,
+    error_container: Option<Hsla>,
+    on_error_container: Option<Hsla>,
+}
+
+impl Scheme {
+    fn fallback(dark: bool) -> Self {
+        from_roles(if dark { &FALLBACK.0 } else { &FALLBACK.1 })
     }
 
-    /// Build from a role lookup; missing roles keep the fallback value.
     fn from_lookup(dark: bool, get: impl Fn(&str) -> Option<Hsla>) -> Option<Self> {
         let mut p = Self::fallback(dark);
+        let color = |role| {
+            get(role).or_else(|| {
+                let mut key = camel(role);
+                get(&key).or_else(|| {
+                    // Material Theme Builder uses camelCase without the Noctalia `m`.
+                    let canonical = &mut key[1..];
+                    canonical[..1].make_ascii_lowercase();
+                    get(canonical)
+                })
+            })
+        };
         let mut found = 0;
         for (role, slot) in [
             ("surface", &mut p.surface),
@@ -84,14 +109,138 @@ impl Palette {
             ("on_hover", &mut p.on_hover),
             ("error", &mut p.error),
         ] {
-            // snake_case first, then legacy `mOnSurface` style.
-            if let Some(c) = get(role).or_else(|| get(&camel(role))) {
+            if let Some(c) = color(role) {
                 *slot = c;
                 found += 1;
             }
         }
-        (found >= 3).then_some(p)
+        let mut has_material_overrides = false;
+        let mut material = |role| {
+            let c = color(role);
+            has_material_overrides |= c.is_some();
+            c
+        };
+        p.material = MaterialOverrides {
+            surface_container_low: material("surface_container_low"),
+            surface_container_high: material("surface_container_high"),
+            surface_container_highest: material("surface_container_highest"),
+            outline: material("outline"),
+            secondary_container: material("secondary_container"),
+            on_secondary_container: material("on_secondary_container"),
+            error_container: material("error_container"),
+            on_error_container: material("on_error_container"),
+        };
+        // Keep the legacy threshold for detecting a scheme; named new roles can also be
+        // supplied on their own as overrides to the mode's fallback.
+        (found >= 3 || has_material_overrides).then_some(p)
     }
+
+    fn finish(self) -> Palette {
+        let m = self.material;
+        let surface_container_high = m
+            .surface_container_high
+            .unwrap_or_else(|| tone(self.surface_container, self.on_surface, 0.04));
+        let secondary_container = m
+            .secondary_container
+            .unwrap_or_else(|| tone(self.surface_container, self.primary, 0.26));
+        let error_container = m
+            .error_container
+            .unwrap_or_else(|| tone(self.surface_container, self.error, 0.26));
+        Palette {
+            surface: self.surface,
+            surface_container: self.surface_container,
+            surface_container_low: m
+                .surface_container_low
+                .unwrap_or_else(|| tone(self.surface, self.surface_container, 0.5)),
+            surface_container_high,
+            surface_container_highest: m
+                .surface_container_highest
+                .unwrap_or_else(|| tone(self.surface_container, self.on_surface, 0.09)),
+            outline: m.outline.unwrap_or_else(|| {
+                readable_on(
+                    surface_container_high,
+                    self.surface,
+                    &[
+                        tone(self.outline_variant, self.on_surface_variant, 0.6),
+                        self.on_surface_variant,
+                        self.on_surface,
+                    ],
+                    3.0,
+                )
+            }),
+            outline_variant: self.outline_variant,
+            shadow: self.shadow,
+            on_surface: self.on_surface,
+            on_surface_variant: self.on_surface_variant,
+            primary: self.primary,
+            on_primary: readable_on(
+                self.primary,
+                surface_container_high,
+                &[self.on_primary],
+                4.5,
+            ),
+            secondary_container,
+            on_secondary_container: m.on_secondary_container.unwrap_or_else(|| {
+                readable_on(
+                    secondary_container,
+                    self.surface_container,
+                    &[tone(self.on_surface, self.primary, 0.15), self.on_surface],
+                    4.5,
+                )
+            }),
+            hover: self.hover,
+            on_hover: self.on_hover,
+            error: self.error,
+            error_container,
+            on_error_container: m.on_error_container.unwrap_or_else(|| {
+                readable_on(
+                    error_container,
+                    self.surface_container,
+                    &[self.error, self.on_surface],
+                    4.5,
+                )
+            }),
+        }
+    }
+}
+
+// Interpolate sRGB channels into an opaque tone rather than introducing transparency
+// over the image. Explicit colors (including their alpha) are left untouched.
+fn tone(base: Hsla, tint: Hsla, amount: f32) -> Hsla {
+    Hsla { a: 1.0, ..base }.blend(Hsla { a: amount, ..tint })
+}
+
+fn luminance(color: Hsla) -> f32 {
+    let rgb = color.to_rgb();
+    let linear = |c: f32| {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+}
+
+fn contrast(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn readable_on(background: Hsla, underlay: Hsla, preferred: &[Hsla], minimum: f32) -> Hsla {
+    // Translucent overrides are measured over a nominal scheme surface, not the photo.
+    let bg = Hsla { a: 1.0, ..underlay }.blend(background);
+    let bg_luminance = luminance(bg);
+    preferred
+        .iter()
+        .copied()
+        .find(|&color| contrast(bg_luminance, luminance(bg.blend(color))) >= minimum)
+        .unwrap_or_else(|| {
+            if contrast(bg_luminance, 0.0) >= contrast(bg_luminance, 1.0) {
+                Hsla::black()
+            } else {
+                Hsla::white()
+            }
+        })
 }
 
 /// `on_surface_variant` -> `mOnSurfaceVariant`
@@ -151,6 +300,15 @@ pub const SCHEMES: &[(&str, &str)] = &[
 /// surface, surface_container, outline_variant, on_surface, on_surface_variant, primary,
 /// on_primary, hover, error.
 type Roles = [u32; 9];
+
+const FALLBACK: (Roles, Roles) = (
+    [
+        0x121318, 0x1e1f25, 0x44464f, 0xe3e2e9, 0xc5c6d0, 0xb0c6ff, 0x152e60, 0x33353b, 0xffb4ab,
+    ],
+    [
+        0xfaf8ff, 0xeeedf4, 0xc5c6d0, 0x1a1b21, 0x44464f, 0x475d92, 0xffffff, 0xe2e2e9, 0xba1a1a,
+    ],
+);
 
 /// Built-in schemes: (name, dark, light). A scheme without a light variant is always dark.
 const BUILTIN: &[(&str, Roles, Option<Roles>)] = &[
@@ -262,9 +420,9 @@ const GNOME: (Roles, Roles) = (
     ],
 );
 
-fn from_roles(r: &Roles) -> Palette {
+fn from_roles(r: &Roles) -> Scheme {
     let h = |c: u32| Hsla::from(gpui_kit::rgb(c));
-    Palette {
+    Scheme {
         surface: h(r[0]),
         surface_container: h(r[1]),
         outline_variant: h(r[2]),
@@ -276,6 +434,7 @@ fn from_roles(r: &Roles) -> Palette {
         hover: h(r[7]),
         on_hover: h(r[3]),
         error: h(r[8]),
+        material: MaterialOverrides::default(),
     }
 }
 
@@ -287,8 +446,8 @@ fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
 }
 
-/// Parse a KDE color scheme (`kdeglobals`). Returns the palette and whether it is dark.
-fn parse_kde(text: &str) -> Option<(Palette, bool)> {
+/// Parse a KDE color scheme (`kdeglobals`). Returns the base scheme and whether it is dark.
+fn parse_kde(text: &str) -> Option<(Scheme, bool)> {
     let mut section = "";
     let mut colors: std::collections::HashMap<(String, String), [u8; 3]> = Default::default();
     for line in text.lines().map(str::trim) {
@@ -326,7 +485,7 @@ fn parse_kde(text: &str) -> Option<(Palette, bool)> {
     Some((from_roles(&roles), dark))
 }
 
-fn kde_palette() -> Option<(Palette, bool)> {
+fn kde_palette() -> Option<(Scheme, bool)> {
     let path = dirs::config_dir()?.join("kdeglobals");
     let text = std::fs::read_to_string(&path)
         .inspect_err(|e| log::warn!("KDE scheme unavailable ({}): {e}", path.display()))
@@ -346,14 +505,14 @@ pub fn resolve(cfg: &config::Theme, system_dark: bool, accent: Option<Hsla>) -> 
         ThemeMode::Light => false,
         ThemeMode::Auto => auto,
     };
-    match cfg.source.as_str() {
+    let (scheme, dark) = match cfg.source.as_str() {
         "noctalia" | "custom" => {
             let dark = resolve_dark(cfg, system_dark);
             (load(cfg, dark), dark)
         }
         "kde" => kde_palette().unwrap_or_else(|| {
             let dark = want_dark(system_dark);
-            (Palette::fallback(dark), dark)
+            (Scheme::fallback(dark), dark)
         }),
         "gnome" => {
             let dark = want_dark(system_dark);
@@ -377,10 +536,11 @@ pub fn resolve(cfg: &config::Theme, system_dark: bool, accent: Option<Hsla>) -> 
                 (load(cfg, dark), dark)
             }
         },
-    }
+    };
+    (scheme.finish(), dark)
 }
 
-fn parse_json(text: &str, dark: bool) -> Option<Palette> {
+fn parse_json(text: &str, dark: bool) -> Option<Scheme> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     // v5 palettes nest a `dark`/`light` object; some put roles under `colors`.
     let mode = if dark { "dark" } else { "light" };
@@ -389,13 +549,13 @@ fn parse_json(text: &str, dark: bool) -> Option<Palette> {
         .or_else(|| v.get("colors").and_then(|c| c.get(mode)))
         .or_else(|| v.get("colors"))
         .unwrap_or(&v);
-    Palette::from_lookup(dark, |k| obj.get(k).and_then(|x| x.as_str()).and_then(hex))
+    Scheme::from_lookup(dark, |k| obj.get(k).and_then(|x| x.as_str()).and_then(hex))
 }
 
-fn parse_toml(text: &str, dark: bool) -> Option<Palette> {
+fn parse_toml(text: &str, dark: bool) -> Option<Scheme> {
     let v: toml::Table = toml::from_str(text).ok()?;
     let obj = v.get("colors").and_then(|c| c.as_table()).unwrap_or(&v);
-    Palette::from_lookup(dark, |k| obj.get(k).and_then(|x| x.as_str()).and_then(hex))
+    Scheme::from_lookup(dark, |k| obj.get(k).and_then(|x| x.as_str()).and_then(hex))
 }
 
 /// Name of the palette Noctalia's config selects, if any.
@@ -418,9 +578,9 @@ fn noctalia_dark_hint(cfg: &config::Theme) -> Option<bool> {
     }
 }
 
-/// Resolve the palette: Noctalia `palettes/<Name>.json` (v5), legacy `colorschemes/`, then a
-/// Noctalia template output (`~/.config/rapidimg/colors.toml`, or Luciole's), then built-ins.
-fn load(cfg: &config::Theme, dark: bool) -> Palette {
+/// Resolve the base scheme: Noctalia `palettes/<Name>.json` (v5), legacy `colorschemes/`, then
+/// a Noctalia template output (`~/.config/rapidimg/colors.toml`, or Luciole's), then built-ins.
+fn load(cfg: &config::Theme, dark: bool) -> Scheme {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if cfg.source == "noctalia" {
         let dir = noctalia_dir(cfg);
@@ -468,7 +628,7 @@ fn load(cfg: &config::Theme, dark: bool) -> Palette {
         "no Noctalia palette found; using built-in {}",
         if dark { "dark" } else { "light" }
     );
-    Palette::fallback(dark)
+    Scheme::fallback(dark)
 }
 
 fn resolve_dark(cfg: &config::Theme, system_dark: bool) -> bool {
@@ -483,19 +643,24 @@ fn resolve_dark(cfg: &config::Theme, system_dark: bool) -> bool {
 pub fn apply(p: &Palette, dark: bool, cx: &mut gpui_kit::App) {
     use gpui_kit::component::theme::{Theme, ThemeMode as KitMode};
     Theme::change(if dark { KitMode::Dark } else { KitMode::Light }, None, cx);
-    let t = Theme::global_mut(cx);
-    t.colors.background = p.surface;
-    t.colors.foreground = p.on_surface;
-    t.colors.muted_foreground = p.on_surface_variant;
-    t.colors.border = p.outline_variant;
-    t.colors.popover = p.surface_container;
-    t.colors.popover_foreground = p.on_surface;
-    t.colors.primary = p.primary;
-    t.colors.primary_foreground = p.on_primary;
-    t.colors.ring = p.primary;
-    t.colors.progress_bar = p.primary;
-    t.colors.list_hover = p.hover;
-    t.colors.danger = p.error;
+    // `update`, not `global_mut`: kit paints from `tokens`, which only `update` keeps in step.
+    Theme::update(cx, |t| {
+        t.colors.background = p.surface;
+        t.colors.foreground = p.on_surface;
+        t.colors.muted_foreground = p.on_surface_variant;
+        t.colors.border = p.outline_variant;
+        t.colors.popover = p.surface_container;
+        t.colors.popover_foreground = p.on_surface;
+        t.colors.primary = p.primary;
+        t.colors.primary_foreground = p.on_primary;
+        t.colors.ring = p.primary;
+        t.colors.progress_bar = p.primary;
+        t.colors.list_hover = p.hover;
+        // Menu item highlight: the Material 3 hover state layer.
+        t.colors.accent = p.hover;
+        t.colors.accent_foreground = p.on_hover;
+        t.colors.danger = p.error;
+    });
     cx.set_global(*p);
 }
 
@@ -522,6 +687,44 @@ mod tests {
             hex("#191724").unwrap()
         );
         assert_eq!(camel("on_surface_variant"), "mOnSurfaceVariant");
+    }
+
+    #[test]
+    fn material_roles_keep_partial_overrides_and_follow_the_active_accent() {
+        let noctalia = r##"{"colors":{"dark":{
+            "surfaceContainerLow":"#15181c",
+            "mOnSecondaryContainer":"#e6efd9"
+        }}}"##;
+        let p = parse_json(noctalia, true).unwrap().finish();
+        assert_eq!(p.surface_container_low, hex("#15181c").unwrap());
+        assert_eq!(p.on_secondary_container, hex("#e6efd9").unwrap());
+
+        let custom = "[colors]\nerror_container = \"#ffff00\"\n";
+        let p = parse_toml(custom, true).unwrap().finish();
+        assert_eq!(p.error_container, hex("#ffff00").unwrap());
+        assert_eq!(p.on_error_container, Hsla::black());
+
+        let cfg = config::Theme {
+            source: "gnome".into(),
+            mode: ThemeMode::Dark,
+            ..Default::default()
+        };
+        let (red, _) = resolve(&cfg, true, hex("#ff0000"));
+        let (green, _) = resolve(&cfg, true, hex("#00ff00"));
+        let red_fill = red.secondary_container.to_rgb();
+        let green_fill = green.secondary_container.to_rgb();
+        assert!(red_fill.r > red_fill.g && green_fill.g > green_fill.r);
+        for p in [red, green] {
+            assert!(
+                contrast(
+                    luminance(p.secondary_container),
+                    luminance(p.on_secondary_container),
+                ) >= 4.5
+            );
+        }
+        let (default, _) = resolve(&cfg, true, None);
+        assert_eq!(default.primary, hex("#3584e4").unwrap());
+        assert!(contrast(luminance(default.primary), luminance(default.on_primary)) >= 4.5);
     }
 
     #[test]
