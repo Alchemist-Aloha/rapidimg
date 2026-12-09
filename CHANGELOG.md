@@ -18,6 +18,12 @@ All notable changes to this project are documented here. Format:
 - Neighbouring images are prefetched only after the first image is on screen, so they never compete with it.
 - Opening a folder now starts on its first image instead of the thumbnail grid. Set `general.launch_view = "gallery"` for the old behavior.
 
+### Fixed
+
+- A decoder crash on a malformed file no longer closes the app; the file shows a decode error instead. Files of 13–15 bytes that look like AVIF/HEIF (`ftyp`) crashed the format sniffer.
+- JPEGs wider or taller than 16384 px (long panoramas) failed with "width limit"; they are now downscaled like other formats.
+- An archive entry whose header claims an absurd size (a corrupt or crafted zip, tar or 7z) made rapidimg abort while reserving memory; it is now an error.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

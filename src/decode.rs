@@ -39,6 +39,9 @@ pub struct Decoded {
     pub stage: Stage,
 }
 
+/// Largest image we allocate pixels for (1 GiB of RGBA); bigger headers are rejected up front.
+const MAX_PIXELS: u64 = 1 << 28;
+
 /// Total pixel memory an animation may occupy before later frames are dropped.
 const MAX_ANIM_BYTES: usize = 1 << 30;
 
@@ -113,8 +116,10 @@ fn sniff(b: &[u8], name: &str) -> Option<Fmt> {
         _ if s(&[0xFF, 0x0A]) || s(b"\0\0\0\x0cJXL \r\n\x87\n") => Fmt::Jxl,
         _ if b.len() > 12 && &b[4..8] == b"ftyp" => {
             // Scan major + compatible brands inside the ftyp box.
-            let len =
-                (u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize).clamp(16, b.len().min(256));
+            // Box length, kept inside the buffer (and >= 12, so `brands` is never inverted).
+            let len = (u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+                .min(b.len().min(256))
+                .max(12);
             let brands = &b[8..len];
             let has = |x: &[u8]| brands.chunks(4).any(|c| c == x);
             if has(b"avif") || has(b"avis") {
@@ -163,8 +168,25 @@ pub fn format_name(bytes: &[u8], name: &str) -> &'static str {
     }
 }
 
+/// Run a decoder, turning a panic into an error. Decoders parse untrusted bytes, and a panic
+/// on the rayon pool would abort the whole process (and its job would never reply).
+fn contain<T>(name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err(anyhow!("decoder panicked on {name}")))
+}
+
 /// Decode for display. `cancel` aborts long RAW developments.
 pub fn decode(
+    bytes: &[u8],
+    name: &str,
+    want: Want,
+    cfg: &config::Config,
+    cancel: Option<flashraw::CancelToken>,
+) -> Result<Decoded> {
+    contain(name, || decode_unguarded(bytes, name, want, cfg, cancel))
+}
+
+fn decode_unguarded(
     bytes: &[u8],
     name: &str,
     want: Want,
@@ -186,6 +208,10 @@ pub fn decode(
 
 /// Small preview for the gallery grid. RAW files use their embedded thumbnail/preview.
 pub fn thumbnail(bytes: &[u8], name: &str, max_side: u32) -> Result<Decoded> {
+    contain(name, || thumbnail_unguarded(bytes, name, max_side))
+}
+
+fn thumbnail_unguarded(bytes: &[u8], name: &str, max_side: u32) -> Result<Decoded> {
     let fmt = sniff(bytes, name).ok_or_else(|| anyhow!("unrecognised image format"))?;
     let mut d = if fmt == Fmt::Raw {
         raw_embedded(bytes, true)?
@@ -224,8 +250,20 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
     let mut apply_exif_orientation = true;
     let d = match fmt {
         Fmt::Jpeg => {
-            let opts = DecoderOptions::new_fast().jpeg_set_out_colorspace(ZCs::RGBA);
+            // zune-jpeg refuses sides over 16384 by default; JPEG allows 65535 and
+            // `limit_size` downscales, so only the total pixel count is capped.
+            let opts = DecoderOptions::new_fast()
+                .jpeg_set_out_colorspace(ZCs::RGBA)
+                .set_max_width(usize::from(u16::MAX))
+                .set_max_height(usize::from(u16::MAX));
             let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(b), opts);
+            dec.decode_headers()?;
+            let (w, h) = dec
+                .dimensions()
+                .ok_or_else(|| anyhow!("jpeg: no dimensions"))?;
+            if w as u64 * h as u64 > MAX_PIXELS {
+                bail!("jpeg: {w}x{h} is too large");
+            }
             let px = dec.decode()?;
             let (w, h) = dec
                 .dimensions()
@@ -873,7 +911,7 @@ mod libjxl {
                             bail!("libjxl: no basic info");
                         }
                         let px = u64::from(info.xsize) * u64::from(info.ysize);
-                        if px == 0 || px > 1 << 28 {
+                        if px == 0 || px > super::MAX_PIXELS {
                             bail!("libjxl: {}x{} out of range", info.xsize, info.ysize);
                         }
                     }
@@ -997,7 +1035,8 @@ mod libavif {
             let mut rgb: RgbImage = std::mem::zeroed();
             avifRGBImageSetDefaults(&mut rgb, h.1);
             let (w, ht) = (rgb.width, rgb.height);
-            if u64::from(w) * u64::from(ht) == 0 || u64::from(w) * u64::from(ht) > 1 << 28 {
+            if u64::from(w) * u64::from(ht) == 0 || u64::from(w) * u64::from(ht) > super::MAX_PIXELS
+            {
                 bail!("libavif: {w}x{ht} out of range");
             }
             rgb.depth = 8;
@@ -1412,6 +1451,29 @@ mod tests {
 /// `cargo test --release timings -- --ignored --nocapture`
 #[cfg(test)]
 mod timings {
+    #[test]
+    fn short_ftyp_does_not_panic() {
+        for n in 13..=16 {
+            let mut b = b"\0\0\0\x10ftypavif".to_vec();
+            b.resize(n, 0);
+            let _ = super::sniff(&b, "x.avif");
+        }
+    }
+
+    #[test]
+    fn decoder_panic_becomes_error() {
+        let e = super::contain("x.png", || -> anyhow::Result<()> { panic!("boom") }).unwrap_err();
+        assert!(e.to_string().contains("panicked on x.png"));
+    }
+
+    #[test]
+    fn jpeg_wider_than_16384_is_downscaled() {
+        let b = std::fs::read("tests/fixtures/pano-20000x8.jpg").unwrap();
+        let cfg = crate::config::Config::default();
+        let d = super::decode(&b, "pano.jpg", super::Want::Fast, &cfg, None).unwrap();
+        assert_eq!((d.width, d.height), (super::MAX_TEXTURE, 7));
+    }
+
     #[test]
     #[ignore]
     fn timings() {

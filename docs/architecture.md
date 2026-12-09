@@ -213,7 +213,12 @@ watcher, `observe_window_appearance` (portal color-scheme) and accent changes tr
 ## Invariants
 
 - No blocking I/O or decoding on the UI thread.
-- Every pool job sends exactly one `Msg`.
+- Every pool job sends exactly one `Msg`. A decoder panic would abort the process from the
+  rayon pool and skip that reply, so `decode::decode` and `decode::thumbnail` run the decoders
+  under `catch_unwind` (`decode::contain`) and return the panic as an error.
+- File and archive headers are untrusted. Sizes they declare never become an allocation as is:
+  pixel buffers are capped at `decode::MAX_PIXELS` (2^28) before decoding where the decoder
+  allows it, and archive entry buffers reserve at most 64 MiB up front (`source::entry_buf`).
 - Every `RenderImage` that leaves the cache or the view is passed to `window.drop_image`.
 - Cache keys are built only by `Viewer::key`.
 - Decode results are matched to the screen by cache key, never by index: a folder scan or

@@ -1,7 +1,7 @@
 //! Virtual sources: directories and archives behave identically everywhere in the app.
 
 use crate::config::SortBy;
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -204,6 +204,13 @@ enum Backend {
 
 type PageMap = HashMap<String, Vec<u8>>;
 
+/// Buffer for an archive entry whose header claims `size` bytes. Headers are untrusted: a lying
+/// size must not become a huge allocation (an allocation failure aborts, it can't be caught),
+/// so only up to 64 MiB is reserved and the read grows the rest.
+fn entry_buf(size: u64) -> Vec<u8> {
+    Vec::with_capacity(size.min(64 << 20) as usize)
+}
+
 struct SevenZ {
     archive: sevenz_rust2::Archive,
     file: Mutex<File>,
@@ -272,7 +279,7 @@ impl ArchiveSource {
                     let mut e = e?;
                     let name = e.path()?.to_string_lossy().into_owned();
                     if e.header().entry_type().is_file() && is_image_name(&name) {
-                        let mut buf = Vec::with_capacity(e.size() as usize);
+                        let mut buf = entry_buf(e.size());
                         e.read_to_end(&mut buf)?;
                         entries.push(MediaEntry {
                             name: name.clone(),
@@ -342,7 +349,7 @@ impl MediaSource for ArchiveSource {
             Backend::Zip(z) => {
                 let mut z = z.lock().unwrap_or_else(|e| e.into_inner());
                 let mut f = z.by_name(&entry.name)?;
-                let mut buf = Vec::with_capacity(f.size() as usize);
+                let mut buf = entry_buf(f.size());
                 f.read_to_end(&mut buf)?;
                 Ok(buf)
             }
@@ -352,8 +359,11 @@ impl MediaSource for ArchiveSource {
                     .ok_or_else(|| anyhow!("missing {}", entry.name))?;
                 let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
                 f.seek(SeekFrom::Start(off))?;
-                let mut buf = vec![0; len as usize];
-                f.read_exact(&mut buf)?;
+                let mut buf = entry_buf(len);
+                (&mut *f).take(len).read_to_end(&mut buf)?;
+                if buf.len() as u64 != len {
+                    bail!("{}: truncated archive entry", entry.name);
+                }
                 Ok(buf)
             }
             Backend::TarMem(map) => map
@@ -424,7 +434,7 @@ impl SevenZ {
         sevenz_rust2::BlockDecoder::new(1, block, &self.archive, &pw, &mut *file)
             .for_each_entries(&mut |e, r| {
                 if e.has_stream && is_image_name(e.name()) {
-                    let mut buf = Vec::with_capacity(e.size() as usize);
+                    let mut buf = entry_buf(e.size());
                     r.read_to_end(&mut buf)?;
                     map.insert(e.name().to_string(), buf);
                 } else {
@@ -607,6 +617,24 @@ mod tests {
             let e = s.list_entries().unwrap();
             assert_eq!(s.read_bytes(&e[0]).unwrap(), b"pixels", "{name}");
         }
+    }
+
+    #[test]
+    fn lying_entry_size_is_an_error_not_an_abort() {
+        // A tar.gz whose header claims 1 PiB for a 6-byte entry.
+        let d = tmpdir("lying");
+        let tp = d.join("lie.tar.gz");
+        let mut gz = flate2::write::GzEncoder::new(File::create(&tp).unwrap(), Default::default());
+        let mut h = tar::Header::new_gnu();
+        h.set_path("x/01.jpg").unwrap();
+        h.set_size(1 << 50);
+        h.set_mode(0o644);
+        h.set_cksum();
+        gz.write_all(h.as_bytes()).unwrap();
+        gz.write_all(b"pixels").unwrap();
+        gz.finish().unwrap();
+        assert!(ArchiveSource::open(&tp).is_err());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
