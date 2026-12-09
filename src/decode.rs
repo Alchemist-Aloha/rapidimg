@@ -1153,6 +1153,23 @@ fn limit_size(d: &mut Decoded, max: u32, thumb: bool) {
 
 /// Lanczos3 resize of 4-byte pixels (`fast`: super-sampled, see `limit_size`).
 pub fn resize(px: &[u8], w: u32, h: u32, nw: u32, nh: u32, fast: bool) -> Result<Vec<u8>> {
+    // Premultiplying is two extra passes over the source; it changes nothing when every pixel
+    // is opaque (JPEG, most photos). A transparent pixel usually shows up early.
+    let opaque = px
+        .par_chunks(4 * 4096)
+        .all(|c| c.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+    resize_with(px, w, h, nw, nh, fast, !opaque)
+}
+
+fn resize_with(
+    px: &[u8],
+    w: u32,
+    h: u32,
+    nw: u32,
+    nh: u32,
+    fast: bool,
+    use_alpha: bool,
+) -> Result<Vec<u8>> {
     use fast_image_resize::{
         FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
         images::{Image, ImageRef},
@@ -1164,7 +1181,11 @@ pub fn resize(px: &[u8], w: u32, h: u32, nw: u32, nh: u32, fast: bool) -> Result
     } else {
         ResizeAlg::Convolution(FilterType::Lanczos3)
     };
-    Resizer::new().resize(&src, &mut dst, &ResizeOptions::new().resize_alg(alg))?;
+    Resizer::new().resize(
+        &src,
+        &mut dst,
+        &ResizeOptions::new().resize_alg(alg).use_alpha(use_alpha),
+    )?;
     Ok(dst.into_vec())
 }
 
@@ -1472,6 +1493,46 @@ mod timings {
         let cfg = crate::config::Config::default();
         let d = super::decode(&b, "pano.jpg", super::Want::Fast, &cfg, None).unwrap();
         assert_eq!((d.width, d.height), (super::MAX_TEXTURE, 7));
+    }
+
+    #[test]
+    fn opaque_resize_skips_alpha_without_changing_pixels() {
+        let (w, h) = (97, 61);
+        let px: Vec<u8> = (0..w * h * 4)
+            .map(|i| {
+                if i % 4 == 3 {
+                    255
+                } else {
+                    (i * 37 % 251) as u8
+                }
+            })
+            .collect();
+        for fast in [false, true] {
+            let with = super::resize_with(&px, w, h, 40, 25, fast, true).unwrap();
+            assert_eq!(super::resize(&px, w, h, 40, 25, fast).unwrap(), with);
+        }
+        // One transparent pixel keeps the premultiplied path.
+        let mut t = px.clone();
+        t[3] = 0;
+        let with = super::resize_with(&t, w, h, 40, 25, false, true).unwrap();
+        assert_eq!(super::resize(&t, w, h, 40, 25, false).unwrap(), with);
+    }
+
+    #[test]
+    #[ignore]
+    fn screen_copy_bench() {
+        let cfg = crate::config::Config::default();
+        let b = std::fs::read("tests/fixtures/synthetic-plasma-24mp.jpg").unwrap();
+        let d = super::decode(&b, "x.jpg", super::Want::Fast, &cfg, None).unwrap();
+        let mut v: Vec<_> = (0..25)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                super::resize(&d.bgra, d.width, d.height, 2560, 1707, false).unwrap();
+                t.elapsed()
+            })
+            .collect();
+        v.sort();
+        eprintln!("screen copy median {:.2?} min {:.2?}", v[12], v[0]);
     }
 
     #[test]

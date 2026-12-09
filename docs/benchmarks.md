@@ -166,6 +166,27 @@ render (10 interleaved runs): the first frame is drawn inside the same `open_win
 that creates the view, so prefetch jobs could not delay it in this setup. The gate makes the
 ordering explicit and keeps neighbour decodes off the CPU during the first texture upload.
 
+## 2026-12-09: opaque screen copies
+
+`resize` used fast_image_resize's default alpha handling, which premultiplies and
+un-premultiplies the whole source. For opaque images that is two wasted passes. It now checks
+the alpha channel (in parallel, stopping at the first transparent pixel) and skips them.
+`decode::timings::screen_copy_bench` (24 MP JPEG → 2560×1707, Lanczos3, median of 25, three
+runs each, same harness):
+
+| | before | after |
+|---|---:|---:|
+| median | 30.7–32.3 ms | 16.7–18.6 ms |
+| min | 24.0–24.5 ms | 12.4–13.5 ms |
+
+Output is byte-identical for opaque images (`opaque_resize_skips_alpha_without_changing_pixels`).
+
+Measured and not adopted: IDCT-scaled JPEG thumbnails through jpeg-decoder (1/8 scale). On
+the synthetic 24 MP file decode fell from 69 to 48 ms, but on real 12 MP and 8 MP phone
+photos only from 39 to 31 ms and from 23.5 to 23 ms, which does not justify a second JPEG
+decoder. The non-decoder part of `decode::decode` (EXIF, RGBA→BGRA, size limit) is 3–5 ms for
+24 MP and was left alone.
+
 ## Re-running
 
 The scripts live in `bench/`. That directory is git-ignored, so they exist only in local checkouts.

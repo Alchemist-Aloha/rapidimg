@@ -61,7 +61,8 @@ never log file contents, EXIF GPS coordinates or other personal data at `info` o
 
 - **Decode and thumbnail timings:**
   `cargo test --release timings -- --ignored --nocapture` decodes and thumbnails the 24 MP
-  fixtures, times a 2560 px screen copy, and prints release-mode times. With
+  fixtures, times a 2560 px screen copy, and prints release-mode times. `screen_copy_bench`
+  in the same module prints the median of 25 screen copies, for A/B comparisons. With
   `RUST_LOG=rapidimg=debug`, every decode logs `screen copy of … in N ms` when it was shrunk.
 - **Startup phases:** with `RUST_LOG=rapidimg=debug`, rapidimg prints `startup: … at N ms` from
   process start: app running, window created, first frame, and the first render containing
