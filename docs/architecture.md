@@ -13,6 +13,7 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 | `decode.rs` | Magic-byte sniffing, per-format decoders, EXIF, orientation, resize, animation frames | `config`, `source` |
 | `cache.rs` | `ByteLru`: byte-bounded LRU with pinning, returns evicted values | — |
 | `palette.rs` | Color schemes (Noctalia, KDE `kdeglobals`, GNOME, built-ins), Material 3 role mapping, gpui-kit theme push | `config` |
+| `font.rs` | UI font (`UiFont` global: family + rem size) from Noctalia, KDE, GNOME (portal) or the config | `config`, `palette` |
 | `material.rs` | Material 3 button variants, tonal toolbar, dialog and section primitives | `palette`, gpui-kit |
 | `keys.rs` | Actions (`actions!`), default keymap, `[keys]` overrides, key contexts, rebinding | `config` |
 | `config.rs` | `rapidimg.toml` schema with defaults, `read`, comment-preserving `write` (`toml_edit`) | — |
@@ -73,8 +74,9 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
   the epoch makes in-flight preload replies stale.
 - **Small UI-thread work** (rotate/flip re-layout of pixels) uses `cx.background_spawn`.
 - **Watcher thread (`notify`):** one watcher covers `~/.config/rapidimg/` (config and
-  `colors.toml`), Noctalia, Luciole and, for the KDE scheme, `~/.config` itself (only
-  `kdeglobals` counts). A change to `rapidimg.toml` is parsed *on the watcher thread* and sent
+  `colors.toml`), Noctalia, Luciole, for the KDE scheme or font `~/.config` itself (only
+  `kdeglobals` counts) and, for the Noctalia font, Noctalia's state dir (only `settings.toml`
+  counts). A change to `rapidimg.toml` is parsed *on the watcher thread* and sent
   as `Msg::Config`; other changes send `Msg::Theme`. `arm_watcher` rebuilds it when the theme
   section changes.
 - **Settings writes:** the settings page applies the new `Config` immediately, then a pool
@@ -217,6 +219,12 @@ Noctalia `palettes/<Name>.json` (v5), `colorschemes/` (v4), `~/.config/rapidimg/
 `gnome` uses libadwaita colors plus the portal accent; built-ins are 9-role tables. The
 watcher, `observe_window_appearance` (portal color-scheme) and accent changes trigger reloads;
 `palette::apply` sets the global and repaints.
+
+`font::resolve` dispatches on `theme.font` and returns a `UiFont`. `main` resolves it right
+after `gpui_kit::init` (with no GNOME font yet) and names the family on the gpui-kit theme, so
+gpui-kit's deferred `.SystemUIFont` probe is skipped. `reload_theme` re-resolves it, using the
+GNOME `font-name` the portal task reads once after the accent. `render` sets the window rem
+size and the root `font_family` from the global.
 
 ## Invariants
 

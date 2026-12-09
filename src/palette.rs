@@ -274,8 +274,12 @@ pub fn watch_paths(cfg: &config::Theme) -> Vec<(PathBuf, bool)> {
         (config::config_dir(), true),
         (dirs::config_dir().unwrap_or_default().join("luciole"), true),
     ];
-    if cfg.source == "kde" {
+    if cfg.source == "kde" || cfg.font == "kde" {
         v.push((dirs::config_dir().unwrap_or_default(), false));
+    }
+    // Noctalia's settings UI saves its font to the state dir (watched flat: `settings.toml`).
+    if cfg.font == "noctalia" {
+        v.push((crate::font::noctalia_state_dir(), false));
     }
     v
 }

@@ -247,3 +247,21 @@ image-webp takes ~330 ms and libwebp ~120 ms. libwebp is compiled from vendored 
 linked statically, so packages gain no runtime dependency, only a C compiler at build time (the
 build already needs `nasm`). Still images use libwebp. Animated WebP and builds with
 `--no-default-features` use image-webp. A test checks that both decode lossless WebP identically.
+
+## 2026-12-09: UI font from the desktop, sized by rem
+
+- **Size:** rapidimg sizes text with `text_*` rems, so the font size sets the window rem size. A
+  desktop size in points draws body text (`text_sm`) at that size, so rem = pt × 4/3 ÷ 0.875.
+  Spacing written in rems scales with it, like a Qt UI following its font. Noctalia gives only a
+  scale, which multiplies GPUI's 16 px rem.
+- **Family names:** GPUI matches only the base family a font file declares. Noctalia and Pango
+  accept fontconfig's legacy per-style names, such as `FiraCode Nerd Font Med`. Trailing style
+  words are stripped by a word list rather than with `fc-match`, which costs about 19 ms per
+  start. Known limit: a family whose real name ends in a style word (`Archivo Black`) falls
+  back to GPUI's default.
+- **GNOME:** read through the settings portal that rapidimg already uses for the accent colour,
+  not by spawning `gsettings` on the UI thread. It arrives after the first frame, so the font can
+  change once at start. It is read once; a later GNOME font change applies on restart.
+- **Not fixed:** gpui-kit's monospace check still logs a warning for
+  `gpui-kit-font-that-is-not-installed` inside `gpui_kit::init`, before the app can intervene.
+

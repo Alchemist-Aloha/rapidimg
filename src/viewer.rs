@@ -279,6 +279,8 @@ pub struct Viewer {
     settings: Option<SettingsState>,
     /// Portal accent color, used by the GNOME scheme.
     accent: Option<Hsla>,
+    /// Portal `org.gnome.desktop.interface font-name`, used by `theme.font = "gnome"`.
+    gnome_font: Option<String>,
     /// The watcher covers `rapidimg.toml` (its directory existed when armed).
     watching_config: bool,
     /// Last parse error of `rapidimg.toml`; one save fires several events, report it once.
@@ -355,6 +357,22 @@ impl Viewer {
                 Ok(_) => {}
                 Err(e) => log::debug!("no portal accent color: {e}"),
             }
+            // shortcut: read once; a GNOME font change applies on the next start.
+            match settings
+                .read::<String>("org.gnome.desktop.interface", "font-name")
+                .await
+            {
+                Ok(f) => {
+                    let ok = this.update(cx, |v, cx| {
+                        v.gnome_font = Some(f);
+                        v.reload_theme(cx);
+                    });
+                    if ok.is_err() {
+                        return;
+                    }
+                }
+                Err(e) => log::debug!("no portal GNOME font: {e}"),
+            }
             if let Ok(mut changes) = settings.receive_accent_color_changed().await {
                 while let Some(c) = changes.next().await {
                     if !set(c, cx) {
@@ -409,6 +427,7 @@ impl Viewer {
             info_mouse: None,
             settings: None,
             accent: None,
+            gnome_font: None,
             watching_config: false,
             config_err: None,
             pill_toggled: false,
@@ -621,6 +640,7 @@ impl Viewer {
     fn arm_watcher(&mut self) {
         let tx = self.tx.clone();
         let cfg_root = dirs::config_dir().unwrap_or_default();
+        let state = crate::font::noctalia_state_dir();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let Ok(e) = res else { return };
             if e.kind.is_access() {
@@ -636,11 +656,14 @@ impl Viewer {
                 let cfg = Config::read().map_err(|e| format!("{e:#}"));
                 let _ = tx.unbounded_send(Msg::Config(cfg));
             } else if named("kdeglobals")
-                || e.paths
-                    .iter()
-                    .any(|p| p.parent() != Some(cfg_root.as_path()))
+                || e.paths.iter().any(|p| match p.parent() {
+                    Some(d) if d == cfg_root => false,
+                    Some(d) if d == state => p.file_name().is_some_and(|f| f == "settings.toml"),
+                    _ => true,
+                })
             {
-                // Other files directly in ~/.config only matter for the KDE scheme.
+                // Other files directly in ~/.config only matter for the KDE scheme; of
+                // Noctalia's state dir only `settings.toml` (its font) matters.
                 let _ = tx.unbounded_send(Msg::Theme);
             }
         });
@@ -1884,6 +1907,15 @@ impl Viewer {
             cx.window_appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
+        let font = crate::font::resolve(&self.cfg.theme, self.gnome_font.as_deref());
+        if cx.try_global::<crate::font::UiFont>() != Some(&font) {
+            log::info!("UI font: {:?}", font.family.as_deref().unwrap_or("default"));
+            if let Some(family) = &font.family {
+                gpui_kit::component::theme::Theme::global_mut(cx).font_family = family.clone();
+            }
+            cx.set_global(font);
+            cx.notify();
+        }
         let (p, dark) = palette::resolve(&self.cfg.theme, system_dark, self.accent);
         // Appearance and file-watch events repeat; only repaint and log on a real change.
         if cx.try_global::<Palette>() == Some(&p) {
@@ -3324,6 +3356,10 @@ impl Render for Viewer {
         self.screen = screen_px(window, cx).or(self.screen);
         self.ensure_resolution(window, cx);
         let p = *cx.global::<Palette>();
+        let font = cx.global::<crate::font::UiFont>();
+        window.set_rem_size(font.rem.unwrap_or(px(16.)));
+        // SharedString: an Arc clone per frame.
+        let family = font.family.clone();
         let workspace = self.workspace(window.viewport_size());
         let pure_black =
             window.is_fullscreen() || self.cfg.theme.canvas_background == CanvasBg::PureBlack;
@@ -3365,6 +3401,7 @@ impl Render for Viewer {
             .relative()
             .bg(bg)
             .text_color(p.on_surface)
+            .when_some(family, |d, f| d.font_family(f))
             .on_action(cx.listener(Self::on_next))
             .on_action(cx.listener(Self::on_prev))
             .on_action(cx.listener(Self::on_first))

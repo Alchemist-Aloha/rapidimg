@@ -48,6 +48,8 @@ Every key is optional.
 | `theme.mode` | `"auto"` | `auto` (scheme's own mode, then portal color-scheme), `dark`, `light` |
 | `theme.noctalia_config_dir` | `""` | Override; else `$NOCTALIA_CONFIG_HOME`, else `~/.config/noctalia` |
 | `theme.canvas_background` | `"surface"` | `surface`, `pure_black`, `checkerboard` (fullscreen is always black) |
+| `theme.font` | `"noctalia"` | UI font, see [Fonts](#fonts) |
+| `theme.font_size` | `0` | UI font size in points, applied to body text; `0` follows `theme.font`'s source |
 
 ## Keybindings
 
@@ -104,6 +106,22 @@ several keys, edit the file.
 | `gnome` | libadwaita colors, light or dark per `theme.mode`, accent from the portal (`accent-color`) |
 | `custom` | Only `~/.config/rapidimg/colors.toml` |
 | `dracula`, `tokyo_night`, `github`, `nord`, `gruvbox`, `catppuccin`, `solarized`, `one`, `rose_pine` | Built in; dark or light variant per `theme.mode` (Dracula is dark only) |
+
+## Fonts
+
+| `theme.font` | Family and size from |
+| --- | --- |
+| `noctalia` | Noctalia's `[shell] font_family` and `[accessibility] font_scale` (its config dir, then the state-dir `settings.toml` its settings page writes); the default. Follows changes live |
+| `kde` | `[General] font=` in `$XDG_CONFIG_HOME/kdeglobals`. Follows changes live |
+| `gnome` | `org.gnome.desktop.interface font-name`, read through the settings portal at start |
+| `system` | GPUI's default (IBM Plex Sans, else a fallback such as Noto Sans) |
+| any other value | That family, e.g. `"Inter"` |
+
+When the source sets no font, GPUI's default is used. Trailing style words in desktop font names
+are dropped (`FiraCode Nerd Font Med` → `FiraCode Nerd Font`) because GPUI matches only base
+family names. A family that isn't installed falls back to GPUI's default, with one warning in the log.
+Desktop sizes are points: body text is drawn at that size and the rest of the UI scales with it.
+Noctalia's `font_scale` scales the default size.
 
 ## Noctalia palettes
 

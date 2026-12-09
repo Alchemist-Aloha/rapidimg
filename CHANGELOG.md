@@ -8,6 +8,7 @@ All notable changes to this project are documented here. Format:
 
 ### Added
 
+- rapidimg draws its text in your desktop font. New settings `theme.font` (default `"noctalia"`; also `"kde"`, `"gnome"`, `"system"` or a family name) and `theme.font_size` (points; `0` follows the desktop). With Noctalia it uses the shell font and text scale, and follows changes live. This also removes the startup warning about `.SystemUIFont`.
 - SVG and SVGZ vector images (resvg). They render at the size the screen needs, re-render at up to 4096 px when you zoom in, and show the document's own size in the info panel. Text uses the system fonts.
 - New setting `general.launch_view` (Settings → Viewing → "Open folders and archives in") picks whether a folder or archive opens in image view or the thumbnail grid. `--gallery` still forces the grid.
 

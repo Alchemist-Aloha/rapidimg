@@ -343,6 +343,11 @@ pub struct Theme {
     pub mode: ThemeMode,
     pub noctalia_config_dir: String,
     pub canvas_background: CanvasBg,
+    /// UI font: `noctalia` | `kde` | `gnome` (the desktop's font) | `system` (GPUI default) |
+    /// a family name.
+    pub font: String,
+    /// UI font size in points (body text); `0` takes the size from `font`'s source.
+    pub font_size: f32,
 }
 
 impl Default for Theme {
@@ -352,6 +357,8 @@ impl Default for Theme {
             mode: ThemeMode::Auto,
             noctalia_config_dir: String::new(),
             canvas_background: CanvasBg::Surface,
+            font: "noctalia".into(),
+            font_size: 0.,
         }
     }
 }

@@ -6,6 +6,7 @@
 mod cache;
 mod config;
 mod decode;
+mod font;
 mod keys;
 mod material;
 mod palette;
@@ -155,6 +156,12 @@ fn main() {
         .run(move |cx| {
             log::debug!("startup: GPUI app running at {} ms", since_start());
             gpui_kit::init(cx);
+            // Named before gpui-kit's deferred probe of `.SystemUIFont`, which then is skipped.
+            let ui_font = font::resolve(&cfg.theme, None);
+            if let Some(family) = &ui_font.family {
+                component::theme::Theme::global_mut(cx).font_family = family.clone();
+            }
+            cx.set_global(ui_font);
             log::debug!("startup: gpui-kit initialised at {} ms", since_start());
             keys::bind(&cfg, cx);
             cx.on_window_closed(|cx, _| cx.quit()).detach();
