@@ -41,7 +41,7 @@ fn decode_check(paths: &[PathBuf]) -> bool {
         }
         for want in wants {
             let t = std::time::Instant::now();
-            match decode::decode(bytes, name, want, &cfg, None) {
+            match decode::decode(bytes, name, want, &cfg, None, None) {
                 Ok(d) if d.width > 0 && d.bgra.len() == (d.width * d.height * 4) as usize => {
                     println!(
                         "ok    {label}  {}x{}  {} frame(s)  {:?}  {} ms",

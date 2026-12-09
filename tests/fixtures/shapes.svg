@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80">
+  <defs><linearGradient id="g"><stop offset="0" stop-color="#e33"/><stop offset="1" stop-color="#33e"/></linearGradient></defs>
+  <rect x="4" y="4" width="70" height="50" rx="8" fill="url(#g)"/>
+  <circle cx="90" cy="50" r="24" fill="#2a2" fill-opacity="0.5"/>
+  <text x="8" y="74" font-family="sans-serif" font-size="12" fill="#000">rapidimg</text>
+</svg>

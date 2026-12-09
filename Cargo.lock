@@ -5596,6 +5596,7 @@ dependencies = [
  "notify",
  "png",
  "rayon",
+ "resvg",
  "serde",
  "serde_json",
  "sevenz-rust2",

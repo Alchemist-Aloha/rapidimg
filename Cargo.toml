@@ -49,6 +49,8 @@ zune-qoi = "0.5"
 zune-psd = "0.5"
 zune-hdr = "0.5"
 flashraw = "0.7"
+# SVG rendering; the same version and features GPUI already builds.
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images", "svgz"] }
 fast_image_resize = { version = "6", features = ["rayon"] }
 kamadak-exif = "0.6"
 zip = { version = "9", default-features = false, features = ["deflate", "deflate64", "bzip2", "zstd", "lzma", "xz"] }

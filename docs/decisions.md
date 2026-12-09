@@ -195,6 +195,16 @@ the RAW preview. The decoded image is then shrunk to cover the monitor before up
 All preset sizes center the image so zoom-to-cursor math stays one formula. Long webtoon
 pages open mid-page. Top alignment is a possible follow-up.
 
+## 2026-12-09: SVG renders to the screen, not at a fixed size
+
+The spec lists only raster formats. SVG is rendered with resvg, which GPUI already builds,
+so it adds no new dependency to compile. A fixed 4096 px render took up to 4.5 s for real
+icons with Gaussian-blur filters (filter cost grows with the area), so a view renders only
+what covers the screen (0.17–0.3 s for the same icons at 1280 px). The zoom render is capped
+at 4096 px, and zooming beyond that magnifies pixels. "Actual size" is relative to the zoom
+render, not the document's declared size, because many icons declare 16–48 px. Transparent
+areas show the canvas background, as for PNG.
+
 ## 2026-12-08: decoder choice per format, by measurement
 
 Core decode to RGBA8, best of five in one process, 32 threads (ms). "Real" is a 12 MP Samsung

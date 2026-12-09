@@ -108,6 +108,14 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
    `Viewer::screen`, the monitor in device pixels, or the window if the monitor is unknown.
    `Tex::source_w` keeps the width before shrinking.
 
+SVG/SVGZ: `decode_svg` renders with resvg (system fonts loaded once into a shared fontdb).
+`decode` takes the screen box (`cover`), and a `Want::Fast` SVG renders just large enough to
+cover it (2048 px on the longer side before a window exists), because filter cost grows with
+the area. It sets `Decoded::full_width` to the width of the 4096 px `Want::Full` render, and
+`decode_entry` uses that as `Tex::source_w`, so zooming past the screen copy re-renders it as
+it does for downscaled rasters. Detection is by `.svg`/`.svgz` name, else an `<svg` tag in the
+first KiB of a text file. Thumbnails render straight at the cell size.
+
 WebP: still images go through libwebp's advanced API with `use_threads` (the loop filter
 runs on a second thread). AVIF: with the default `libavif` feature, `decode::libavif` decodes
 through the system libavif and dav1d (one thread per core) straight to RGBA8; on failure, or

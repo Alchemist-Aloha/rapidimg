@@ -37,6 +37,9 @@ pub struct Decoded {
     pub more: Vec<(Vec<u8>, u32)>,
     pub info: ImageInfo,
     pub stage: Stage,
+    /// Width a `Want::Full` decode would have, when it differs from `width` before any
+    /// shrinking (SVG, rendered to the screen). Lets the viewer ask for more on zoom.
+    pub full_width: Option<u32>,
 }
 
 /// Largest image we allocate pixels for (1 GiB of RGBA); bigger headers are rejected up front.
@@ -100,12 +103,16 @@ enum Fmt {
     Bmp,
     Tiff,
     Ico,
+    Svg,
     Raw,
 }
 
 fn sniff(b: &[u8], name: &str) -> Option<Fmt> {
     if is_raw_name(name) {
         return Some(Fmt::Raw);
+    }
+    if is_svg(b, name) {
+        return Some(Fmt::Svg);
     }
     let s = |p: &[u8]| b.starts_with(p);
     Some(match () {
@@ -148,6 +155,18 @@ fn sniff(b: &[u8], name: &str) -> Option<Fmt> {
     })
 }
 
+/// `.svg`/`.svgz` by name; otherwise text whose first KiB has an `<svg` tag. SVG has no magic
+/// bytes, so the content check only runs when the name doesn't say.
+fn is_svg(b: &[u8], name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    if matches!(ext.as_deref(), Some("svg" | "svgz")) {
+        return true;
+    }
+    let head = &b[..b.len().min(1024)];
+    let text = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    text.trim_ascii_start().starts_with(b"<") && head.windows(4).any(|w| w == b"<svg")
+}
+
 pub fn format_name(bytes: &[u8], name: &str) -> &'static str {
     match sniff(bytes, name) {
         Some(Fmt::Jpeg) => "JPEG",
@@ -163,6 +182,7 @@ pub fn format_name(bytes: &[u8], name: &str) -> &'static str {
         Some(Fmt::Bmp) => "BMP",
         Some(Fmt::Tiff) => "TIFF",
         Some(Fmt::Ico) => "ICO",
+        Some(Fmt::Svg) => "SVG",
         Some(Fmt::Raw) => "RAW",
         None => "unknown",
     }
@@ -175,15 +195,19 @@ fn contain<T>(name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
         .unwrap_or_else(|_| Err(anyhow!("decoder panicked on {name}")))
 }
 
-/// Decode for display. `cancel` aborts long RAW developments.
+/// Decode for display. `cancel` aborts long RAW developments. `cover` is the device-pixel box
+/// the result must cover (the screen); vector images render to it instead of a fixed size.
 pub fn decode(
     bytes: &[u8],
     name: &str,
     want: Want,
     cfg: &config::Config,
     cancel: Option<flashraw::CancelToken>,
+    cover: Option<(u32, u32)>,
 ) -> Result<Decoded> {
-    contain(name, || decode_unguarded(bytes, name, want, cfg, cancel))
+    contain(name, || {
+        decode_unguarded(bytes, name, want, cfg, cancel, cover)
+    })
 }
 
 fn decode_unguarded(
@@ -192,11 +216,25 @@ fn decode_unguarded(
     want: Want,
     cfg: &config::Config,
     cancel: Option<flashraw::CancelToken>,
+    cover: Option<(u32, u32)>,
 ) -> Result<Decoded> {
     let fmt = sniff(bytes, name).ok_or_else(|| anyhow!("unrecognised image format"))?;
     let mut d = if fmt == Fmt::Raw {
         let full = want == Want::Full || cfg.raw.mode == RawMode::FullOnly;
         decode_raw(bytes, full, cfg, cancel)?
+    } else if fmt == Fmt::Svg {
+        let mut d = decode_svg(bytes, |w, h| match (want, cover) {
+            (Want::Full, _) => SVG_FULL,
+            // Just enough to cover the screen: filters (blur) cost grows with the area.
+            (Want::Fast, Some((sw, sh))) => {
+                let s = (sw as f32 / w).max(sh as f32 / h);
+                ((w.max(h) * s).ceil() as u32).min(SVG_FULL)
+            }
+            (Want::Fast, None) => SVG_FAST,
+        })?;
+        let full = svg_width_at(&d, SVG_FULL);
+        d.full_width = (full > d.width).then_some(full);
+        d
     } else {
         decode_plain(bytes, fmt, cfg.heif.prefer_10bit)?
     };
@@ -215,6 +253,8 @@ fn thumbnail_unguarded(bytes: &[u8], name: &str, max_side: u32) -> Result<Decode
     let fmt = sniff(bytes, name).ok_or_else(|| anyhow!("unrecognised image format"))?;
     let mut d = if fmt == Fmt::Raw {
         raw_embedded(bytes, true)?
+    } else if fmt == Fmt::Svg {
+        decode_svg(bytes, |_, _| max_side)?
     } else {
         decode_plain(bytes, fmt, false)?
     };
@@ -239,6 +279,7 @@ fn rgba(width: u32, height: u32, rgba: Vec<u8>, format: &'static str) -> Decoded
             ..Default::default()
         },
         stage: Stage::Final,
+        full_width: None,
     }
 }
 
@@ -451,7 +492,7 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool) -> Result<Decoded> {
             let (w, h) = img.dimensions();
             rgba(w, h, img.into_raw(), format_name(b, ""))
         }
-        Fmt::Raw => unreachable!(),
+        Fmt::Raw | Fmt::Svg => unreachable!("decoded before decode_plain"),
     };
     finish_exif(d, b, apply_exif_orientation)
 }
@@ -464,6 +505,67 @@ fn finish_exif(mut d: Decoded, b: &[u8], apply_orientation: bool) -> Result<Deco
             orient_in_place(&mut d, o);
         }
     }
+    Ok(d)
+}
+
+/// Longer side of an SVG rendered before the screen size is known (the first image).
+const SVG_FAST: u32 = 2048;
+/// Longer side of the `Want::Full` render that zooming past the screen copy asks for. Blur
+/// filters make large renders slow (seconds for some icons at 4096), so it stays modest.
+/// shortcut: zooming beyond `SVG_FULL` magnifies pixels; re-render the visible region instead
+/// if deep zoom into vector art becomes a use case.
+const SVG_FULL: u32 = 4096;
+
+/// Width of a render of `d`'s document whose longer side is `side`.
+fn svg_width_at(d: &Decoded, side: u32) -> u32 {
+    ((d.width as f32 * side as f32 / d.width.max(d.height) as f32).round() as u32).max(1)
+}
+
+/// Render an SVG (or gzipped SVGZ) so its longer side is `side(doc_w, doc_h)` px, whatever its
+/// own size. The info panel reports the document's own size. Text uses the system fonts.
+fn decode_svg(b: &[u8], side: impl FnOnce(f32, f32) -> u32) -> Result<Decoded> {
+    use resvg::{tiny_skia, usvg};
+    static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    let fontdb = FONTS
+        .get_or_init(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            std::sync::Arc::new(db)
+        })
+        .clone(); // Arc: shared by every SVG
+    let opt = usvg::Options {
+        fontdb,
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_data(b, &opt).map_err(|e| anyhow!("svg: {e}"))?;
+    let size = tree.size();
+    let scale = side(size.width(), size.height()) as f32 / size.width().max(size.height());
+    let (w, h) = (
+        ((size.width() * scale).round() as u32).max(1),
+        ((size.height() * scale).round() as u32).max(1),
+    );
+    let mut pixmap =
+        tiny_skia::Pixmap::new(w, h).ok_or_else(|| anyhow!("svg: can't render {w}x{h}"))?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let mut px = pixmap.take();
+    // tiny-skia renders premultiplied alpha; textures are straight.
+    px.par_chunks_mut(4 * 4096).for_each(|c| {
+        for p in c.as_chunks_mut::<4>().0 {
+            let a = u16::from(p[3]);
+            if a != 0 && a != 255 {
+                for v in &mut p[..3] {
+                    *v = ((u16::from(*v) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+    });
+    let mut d = rgba(w, h, px, "SVG");
+    (d.info.width, d.info.height) = (size.width().round() as u32, size.height().round() as u32);
     Ok(d)
 }
 
@@ -1369,6 +1471,36 @@ mod tests {
 
     /// CI canary: real files through the real decoders, end to end.
     #[test]
+    fn svg_renders_to_size_with_straight_alpha() {
+        let b = std::fs::read("tests/fixtures/shapes.svg").unwrap();
+        let cfg = config::Config::default();
+        // Rendered to cover the screen, and able to go larger on zoom.
+        let f = decode(&b, "shapes.svg", Want::Fast, &cfg, None, Some((1280, 800))).unwrap();
+        assert_eq!(
+            (f.width, f.height, f.full_width),
+            (1280, 853, Some(SVG_FULL))
+        );
+        let d = decode(&b, "shapes.svg", Want::Full, &cfg, None, None).unwrap();
+        assert_eq!((d.width, d.height, d.full_width), (SVG_FULL, 2731, None));
+        assert_eq!(
+            (d.info.width, d.info.height, d.info.format),
+            (120, 80, "SVG")
+        );
+        // Half-transparent green circle centre (90, 50) in BGRA: straight green, not darkened.
+        let s = SVG_FULL as f32 / 120.;
+        let (x, y) = ((90. * s) as usize, (50. * s) as usize);
+        let i = (y * d.width as usize + x) * 4;
+        let p = &d.bgra[i..i + 4];
+        assert!(p[1] > 150 && (120..=135).contains(&p[3]), "{p:?}");
+        // Outside every shape: fully transparent.
+        assert_eq!(d.bgra[3], 0);
+        assert_eq!(thumbnail(&b, "shapes.svg", 96).unwrap().width, 96);
+        // Detected by content when the name doesn't say.
+        assert_eq!(sniff(&b, "noext"), Some(Fmt::Svg));
+        assert_eq!(sniff(b"<html><p>no</p></html>", "page"), None);
+    }
+
+    #[test]
     fn decodes_fixtures() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let cfg = config::Config::default();
@@ -1380,9 +1512,11 @@ mod tests {
             ("test_static.avif", 0, 0),
             ("lossy_64x48.jxl", 64, 48),
             ("fujifilm-finepix-s5000.raf", 0, 0),
+            ("shapes.svg", 2048, 1365),
+            ("shapes.svgz", 2048, 1365),
         ] {
             let bytes = std::fs::read(dir.join(name)).unwrap();
-            let d = decode(&bytes, name, Want::Fast, &cfg, None)
+            let d = decode(&bytes, name, Want::Fast, &cfg, None, None)
                 .unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert_eq!(d.bgra.len(), (d.width * d.height * 4) as usize, "{name}");
             assert!(d.width > 0 && d.height > 0, "{name}");
@@ -1398,9 +1532,9 @@ mod tests {
             assert!(t.width <= 128 && t.height <= 128, "{name}");
         }
         let raf = std::fs::read(dir.join("fujifilm-finepix-s5000.raf")).unwrap();
-        let p = decode(&raf, "x.raf", Want::Fast, &cfg, None).unwrap();
+        let p = decode(&raf, "x.raf", Want::Fast, &cfg, None, None).unwrap();
         assert_eq!(p.stage, Stage::RawPreview);
-        let f = decode(&raf, "x.raf", Want::Full, &cfg, None).unwrap();
+        let f = decode(&raf, "x.raf", Want::Full, &cfg, None, None).unwrap();
         assert_eq!(f.stage, Stage::RawFull);
         assert!(f.width >= p.width);
     }
@@ -1421,6 +1555,7 @@ mod tests {
             "still.png",
             Want::Fast,
             &config::Config::default(),
+            None,
             None,
         )
         .unwrap();
@@ -1456,7 +1591,7 @@ mod tests {
         }
         let cfg = config::Config::default();
         for (name, bytes) in [("a.gif", gif), ("a.png", apng)] {
-            let d = decode(&bytes, name, Want::Fast, &cfg, None).unwrap();
+            let d = decode(&bytes, name, Want::Fast, &cfg, None, None).unwrap();
             assert_eq!((d.width, d.height, d.more.len()), (4, 2, 1), "{name}");
             assert_eq!(d.delay_ms, 50, "{name}");
             // BGRA: first frame red (B=0,R=255), second blue.
@@ -1491,7 +1626,7 @@ mod timings {
     fn jpeg_wider_than_16384_is_downscaled() {
         let b = std::fs::read("tests/fixtures/pano-20000x8.jpg").unwrap();
         let cfg = crate::config::Config::default();
-        let d = super::decode(&b, "pano.jpg", super::Want::Fast, &cfg, None).unwrap();
+        let d = super::decode(&b, "pano.jpg", super::Want::Fast, &cfg, None, None).unwrap();
         assert_eq!((d.width, d.height), (super::MAX_TEXTURE, 7));
     }
 
@@ -1523,7 +1658,7 @@ mod timings {
     fn screen_copy_bench() {
         let cfg = crate::config::Config::default();
         let b = std::fs::read("tests/fixtures/synthetic-plasma-24mp.jpg").unwrap();
-        let d = super::decode(&b, "x.jpg", super::Want::Fast, &cfg, None).unwrap();
+        let d = super::decode(&b, "x.jpg", super::Want::Fast, &cfg, None, None).unwrap();
         let mut v: Vec<_> = (0..25)
             .map(|_| {
                 let t = std::time::Instant::now();
@@ -1543,7 +1678,7 @@ mod timings {
             let b = std::fs::read(format!("tests/fixtures/synthetic-plasma-24mp.{f}")).unwrap();
             let name = format!("x.{f}");
             let t = std::time::Instant::now();
-            let full = super::decode(&b, &name, super::Want::Fast, &cfg, None).unwrap();
+            let full = super::decode(&b, &name, super::Want::Fast, &cfg, None, None).unwrap();
             let t_full = t.elapsed();
             let t = std::time::Instant::now();
             super::thumbnail(&b, &name, 256).unwrap();
@@ -1552,7 +1687,7 @@ mod timings {
                 t.elapsed()
             );
             if f == "jpg" {
-                let mut d = super::decode(&b, &name, super::Want::Fast, &cfg, None).unwrap();
+                let mut d = super::decode(&b, &name, super::Want::Fast, &cfg, None, None).unwrap();
                 let t = std::time::Instant::now();
                 super::shrink_to_cover(&mut d, 2560, 1440);
                 eprintln!("      screen copy 24 MP -> 2560 wide {:.2?}", t.elapsed());

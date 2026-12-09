@@ -8,6 +8,7 @@ All notable changes to this project are documented here. Format:
 
 ### Added
 
+- SVG and SVGZ vector images (resvg). They render at the size the screen needs, re-render at up to 4096 px when you zoom in, and show the document's own size in the info panel. Text uses the system fonts.
 - New setting `general.launch_view` (Settings → Viewing → "Open folders and archives in") picks whether a folder or archive opens in image view or the thumbnail grid. `--gallery` still forces the grid.
 
 ### Changed

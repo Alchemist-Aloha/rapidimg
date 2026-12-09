@@ -1907,10 +1907,12 @@ fn decode_entry(
     let t = std::time::Instant::now();
     let res = src
         .read_bytes(entry)
-        .and_then(|b| decode::decode(&b, &entry.name, want, cfg, cancel));
+        .and_then(|b| decode::decode(&b, &entry.name, want, cfg, cancel, screen));
     match res {
         Ok(mut d) => {
-            let (source_w, source_h) = (d.width, d.height);
+            let (decoded_w, decoded_h) = (d.width, d.height);
+            // A vector image rendered to the screen can still be re-rendered larger on zoom.
+            let source_w = d.full_width.unwrap_or(d.width);
             let decoded_ms = t.elapsed().as_millis();
             if let Some((w, h)) = screen
                 && decode::shrink_to_cover(&mut d, w, h)
@@ -1926,8 +1928,8 @@ fn decode_entry(
             log::debug!(
                 "decoded {} {}x{} {:?} in {} ms",
                 entry.name,
-                source_w,
-                source_h,
+                decoded_w,
+                decoded_h,
                 d.stage,
                 decoded_ms
             );

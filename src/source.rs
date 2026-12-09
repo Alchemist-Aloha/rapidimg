@@ -36,7 +36,7 @@ pub trait MediaSource: Send + Sync {
 
 const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "bmp", "tif", "tiff", "ico", "webp", "jxl",
-    "avif", "heic", "heif", "hif", "qoi", "psd", "hdr",
+    "avif", "heic", "heif", "hif", "qoi", "psd", "hdr", "svg", "svgz",
 ];
 pub const RAW_EXTS: &[&str] = &[
     "raf", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "rw2", "orf", "pef",

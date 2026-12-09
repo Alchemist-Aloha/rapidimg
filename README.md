@@ -20,6 +20,7 @@ images, and it just opens.
 | Modern formats | AVIF, HEIC/HEIF (including iPhone photos and 10-bit), JPEG XL |
 | Animations | GIF, animated PNG, animated WebP |
 | Camera RAW | About 40 formats: `.cr2` `.cr3` `.nef` `.arw` `.raf` `.dng` `.rw2` `.orf` `.pef` and more |
+| Vector | SVG and gzipped SVGZ, rendered sharp at screen size and re-rendered when you zoom in |
 | Other | Photoshop PSD, QOI, Radiance HDR |
 | Archives | `.zip` `.cbz`, `.7z` `.cb7`, `.tar` `.tar.gz` `.tar.zst` `.tar.xz`; `.rar` `.cbr` with an optional build feature |
 
