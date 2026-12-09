@@ -1,6 +1,6 @@
 [package]
 name = "rapidimg"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Wayland-only, GPU-accelerated image viewer with archive, RAW and HEIF support"
 license = "MIT"

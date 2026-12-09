@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format:
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-09
+
 ### Added
 
 - rapidimg draws its text in your desktop font. New settings `theme.font` (default `"noctalia"`; also `"kde"`, `"gnome"`, `"system"` or a family name) and `theme.font_size` (points; `0` follows the desktop). With Noctalia it uses the shell font and text scale, and follows changes live. This also removes the startup warning about `.SystemUIFont`.
@@ -119,6 +121,7 @@ All notable changes to this project are documented here. Format:
 - `--decode-check` headless canary; `log`/`env_logger` logging (`RUST_LOG`).
 - Packaging: PKGBUILD, `.deb`, AppImage; GitHub Actions building and verifying all three.
 
-[Unreleased]: https://github.com/Alchemist-Aloha/rapidimg/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Alchemist-Aloha/rapidimg/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Alchemist-Aloha/rapidimg/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Alchemist-Aloha/rapidimg/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Alchemist-Aloha/rapidimg/releases/tag/v0.1.0
