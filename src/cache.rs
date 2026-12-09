@@ -75,11 +75,26 @@ impl<K: Hash + Eq + Clone, V: Weigh> ByteLru<K, V> {
         }
     }
 
-    pub fn drain(&mut self) -> Vec<V> {
-        self.used = 0;
+    /// Move every entry to the key `f` gives it, keeping recency; entries `f` maps to `None`
+    /// (or onto a key already taken) are returned for freeing.
+    pub fn rekey(&mut self, f: impl Fn(&K) -> Option<K>) -> Vec<V> {
         let mut out = Vec::new();
-        while let Some((_, v)) = self.map.pop_lru() {
-            out.push(v);
+        let mut kept = Vec::new();
+        while let Some((k, v)) = self.map.pop_lru() {
+            match f(&k) {
+                Some(k) => kept.push((k, v)),
+                None => {
+                    self.used -= v.bytes();
+                    out.push(v);
+                }
+            }
+        }
+        // Oldest first, so pushing restores the recency order.
+        for (k, v) in kept {
+            if let Some((_, old)) = self.map.push(k, v) {
+                self.used -= old.bytes();
+                out.push(old);
+            }
         }
         out
     }
@@ -117,5 +132,20 @@ mod tests {
         assert!(c.contains(&1));
         assert!(!c.contains(&3));
         assert_eq!(c.set_limit(40, |_| false), vec![75]);
+    }
+
+    #[test]
+    fn rekey_moves_entries_and_frees_dropped_ones() {
+        let mut c: ByteLru<u32, usize> = ByteLru::new(100);
+        c.insert(1, 10, |_| false);
+        c.insert(2, 20, |_| false);
+        c.insert(3, 30, |_| false);
+        // 1 is removed, 2 and 3 shift down by one.
+        assert_eq!(c.rekey(|k| (*k > 1).then(|| k - 1)), vec![10]);
+        assert!(c.contains(&1) && c.contains(&2) && !c.contains(&3));
+        // Bytes were accounted: 50 left, so 50 more fits without eviction.
+        assert!(c.insert(9, 50, |_| false).is_empty());
+        // Recency kept: old 2 (now 1) is least recent and goes first.
+        assert_eq!(c.insert(8, 20, |_| false), vec![20]);
     }
 }

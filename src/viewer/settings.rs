@@ -15,15 +15,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 /// Background opacity choices in percent (toolbar and floating Information).
-const OPACITIES: &[(u8, &str)] = &[
-    (100, "Opaque"),
-    (90, "90%"),
-    (80, "80%"),
-    (70, "70%"),
-    (60, "60%"),
-    (50, "50%"),
-    (40, "40%"),
-];
+const OPACITIES: &[(u8, &str)] = &[(100, "Opaque"), (90, "90%"), (80, "80%"), (70, "70%")];
 
 const FULL_RES_DELAYS: &[(u64, &str)] = &[
     (0, "Only when zooming in"),
@@ -628,6 +620,7 @@ impl Viewer {
 
     fn appearance_settings(&self, f: &mut Form<'_>, cx: &mut Context<Self>) -> Div {
         let c = &self.cfg;
+        let has_light = palette::has_light_variant(&c.theme.source);
         v_flex()
             .child(
                 f.choice_row(
@@ -642,18 +635,23 @@ impl Viewer {
                     cx,
                 ),
             )
-            .child(f.choice_row(
-                "Mode",
-                ["theme", "mode"],
-                c.theme.mode,
-                &[
-                    (ThemeMode::Auto, "Follow system"),
-                    (ThemeMode::Dark, "Dark"),
-                    (ThemeMode::Light, "Light"),
-                ],
-                |c, v| c.theme.mode = v,
-                cx,
-            ))
+            .when(has_light, |d| {
+                d.child(f.choice_row(
+                    "Mode",
+                    ["theme", "mode"],
+                    c.theme.mode,
+                    &[
+                        (ThemeMode::Auto, "Follow system"),
+                        (ThemeMode::Dark, "Dark"),
+                        (ThemeMode::Light, "Light"),
+                    ],
+                    |c, v| c.theme.mode = v,
+                    cx,
+                ))
+            })
+            .when(!has_light, |d| {
+                d.child(f.detail("This color scheme is dark-only."))
+            })
     }
 
     fn interface_settings(&self, f: &mut Form<'_>, cx: &mut Context<Self>) -> Div {

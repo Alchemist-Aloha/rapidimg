@@ -301,6 +301,14 @@ pub const SCHEMES: &[(&str, &str)] = &[
     ("rose_pine", "Rosé Pine"),
 ];
 
+/// Whether `source` offers a distinct light variant (used by Settings to disable Mode on dark-only schemes).
+pub fn has_light_variant(source: &str) -> bool {
+    BUILTIN
+        .iter()
+        .find(|b| b.0 == source)
+        .is_none_or(|(_, _, light)| light.is_some())
+}
+
 /// surface, surface_container, outline_variant, on_surface, on_surface_variant, primary,
 /// on_primary, hover, error.
 type Roles = [u32; 9];
@@ -331,7 +339,7 @@ const BUILTIN: &[(&str, Roles, Option<Roles>)] = &[
             0xf7768e,
         ],
         Some([
-            0xe1e2e7, 0xd0d5e3, 0xa8aecb, 0x3760bf, 0x6172b0, 0x2e7de9, 0xffffff, 0xc4c8da,
+            0xe1e2e7, 0xd0d5e3, 0xa8aecb, 0x24428a, 0x3f4e7c, 0x1b52a8, 0xffffff, 0xc4c8da,
             0xf52a65,
         ]),
     ),
@@ -353,18 +361,18 @@ const BUILTIN: &[(&str, Roles, Option<Roles>)] = &[
             0xbf616a,
         ],
         Some([
-            0xeceff4, 0xe5e9f0, 0xd8dee9, 0x2e3440, 0x4c566a, 0x5e81ac, 0xeceff4, 0xd8dee9,
+            0xeceff4, 0xe5e9f0, 0xd8dee9, 0x2e3440, 0x434c5e, 0x3d5c82, 0xeceff4, 0xd8dee9,
             0xbf616a,
         ]),
     ),
     (
         "gruvbox",
         [
-            0x282828, 0x3c3836, 0x504945, 0xebdbb2, 0xa89984, 0x83a598, 0x282828, 0x504945,
+            0x282828, 0x3c3836, 0x504945, 0xebdbb2, 0xc9ba9f, 0x8ec07c, 0x282828, 0x504945,
             0xfb4934,
         ],
         Some([
-            0xfbf1c7, 0xebdbb2, 0xd5c4a1, 0x3c3836, 0x7c6f64, 0x076678, 0xfbf1c7, 0xd5c4a1,
+            0xfbf1c7, 0xebdbb2, 0xd5c4a1, 0x3c3836, 0x5c5249, 0x076678, 0xfbf1c7, 0xd5c4a1,
             0x9d0006,
         ]),
     ),
@@ -375,40 +383,40 @@ const BUILTIN: &[(&str, Roles, Option<Roles>)] = &[
             0xf38ba8,
         ],
         Some([
-            0xeff1f5, 0xe6e9ef, 0xccd0da, 0x4c4f69, 0x6c6f85, 0x8839ef, 0xeff1f5, 0xccd0da,
+            0xeff1f5, 0xe6e9ef, 0xccd0da, 0x4c4f69, 0x555870, 0x722ad4, 0xeff1f5, 0xccd0da,
             0xd20f39,
         ]),
     ),
     (
         "solarized",
         [
-            0x002b36, 0x073642, 0x586e75, 0x93a1a1, 0x839496, 0x268bd2, 0xfdf6e3, 0x0a4555,
+            0x002b36, 0x073642, 0x586e75, 0xa8b7b7, 0x9eb0b0, 0x55ace6, 0x002b36, 0x0a4555,
             0xdc322f,
         ],
         Some([
-            0xfdf6e3, 0xeee8d5, 0x93a1a1, 0x586e75, 0x657b83, 0x268bd2, 0xfdf6e3, 0xe4ddc8,
+            0xfdf6e3, 0xeee8d5, 0x93a1a1, 0x43565c, 0x4d6066, 0x1565a3, 0xfdf6e3, 0xe4ddc8,
             0xdc322f,
         ]),
     ),
     (
         "one",
         [
-            0x282c34, 0x21252b, 0x3e4451, 0xabb2bf, 0x7f848e, 0x61afef, 0x282c34, 0x2c313a,
+            0x282c34, 0x21252b, 0x3e4451, 0xabb2bf, 0x9399a6, 0x61afef, 0x282c34, 0x2c313a,
             0xe06c75,
         ],
         Some([
-            0xfafafa, 0xf0f0f1, 0xd4d4d5, 0x383a42, 0x696c77, 0x4078f2, 0xffffff, 0xe5e5e6,
+            0xfafafa, 0xf0f0f1, 0xd4d4d5, 0x383a42, 0x5c5f6a, 0x265fd4, 0xffffff, 0xe5e5e6,
             0xe45649,
         ]),
     ),
     (
         "rose_pine",
         [
-            0x191724, 0x1f1d2e, 0x403d52, 0xe0def4, 0x908caa, 0xc4a7e7, 0x191724, 0x26233a,
+            0x191724, 0x1f1d2e, 0x403d52, 0xe0def4, 0x9d99b8, 0xc4a7e7, 0x191724, 0x26233a,
             0xeb6f92,
         ],
         Some([
-            0xfaf4ed, 0xfffaf3, 0xdfdad9, 0x575279, 0x797593, 0x907aa9, 0xfaf4ed, 0xf2e9e1,
+            0xfaf4ed, 0xfffaf3, 0xdfdad9, 0x575279, 0x676282, 0x735b8e, 0xfaf4ed, 0xf2e9e1,
             0xb4637a,
         ]),
     ),
@@ -417,10 +425,10 @@ const BUILTIN: &[(&str, Roles, Option<Roles>)] = &[
 /// libadwaita 1.6 window colors; `primary` is replaced by the portal accent when known.
 const GNOME: (Roles, Roles) = (
     [
-        0x222226, 0x2e2e32, 0x3d3d42, 0xffffff, 0xc0c0c2, 0x3584e4, 0xffffff, 0x3a3a3e, 0xff7b63,
+        0x222226, 0x2e2e32, 0x3d3d42, 0xffffff, 0xc0c0c2, 0x78aeed, 0x101820, 0x3a3a3e, 0xff7b63,
     ],
     [
-        0xfafafb, 0xffffff, 0xd8d8dc, 0x323234, 0x6f6f73, 0x3584e4, 0xffffff, 0xe8e8eb, 0xe01b24,
+        0xfafafb, 0xffffff, 0xd8d8dc, 0x323234, 0x636368, 0x1a67c7, 0xffffff, 0xe8e8eb, 0xe01b24,
     ],
 );
 
@@ -727,8 +735,64 @@ mod tests {
             );
         }
         let (default, _) = resolve(&cfg, true, None);
-        assert_eq!(default.primary, hex("#3584e4").unwrap());
+        assert_eq!(default.primary, hex("#78aeed").unwrap());
         assert!(contrast(luminance(default.primary), luminance(default.on_primary)) >= 4.5);
+    }
+
+    #[test]
+    fn builtin_and_gnome_schemes_meet_wcag_aa() {
+        let mut cases: Vec<(&str, Palette)> = vec![
+            ("fallback_dark", from_roles(&FALLBACK.0).finish()),
+            ("fallback_light", from_roles(&FALLBACK.1).finish()),
+            ("gnome_dark", from_roles(&GNOME.0).finish()),
+            ("gnome_light", from_roles(&GNOME.1).finish()),
+        ];
+        for &(name, ref dark, ref light) in BUILTIN {
+            cases.push((name, from_roles(dark).finish()));
+            if let Some(light) = light {
+                cases.push((name, from_roles(light).finish()));
+            }
+        }
+        for (name, p) in cases {
+            for (pair, fg, bg) in [
+                ("on_surface/surface", p.on_surface, p.surface),
+                ("on_surface/container", p.on_surface, p.surface_container),
+                ("on_surface/high", p.on_surface, p.surface_container_high),
+                (
+                    "on_surface_variant/container",
+                    p.on_surface_variant,
+                    p.surface_container,
+                ),
+                (
+                    "on_surface_variant/high",
+                    p.on_surface_variant,
+                    p.surface_container_high,
+                ),
+                (
+                    "on_surface_variant/highest",
+                    p.on_surface_variant,
+                    p.surface_container_highest,
+                ),
+                ("primary/container", p.primary, p.surface_container),
+                ("primary/high", p.primary, p.surface_container_high),
+                ("on_primary/primary", p.on_primary, p.primary),
+                (
+                    "on_secondary_container/secondary_container",
+                    p.on_secondary_container,
+                    p.secondary_container,
+                ),
+                (
+                    "on_error_container/error_container",
+                    p.on_error_container,
+                    p.error_container,
+                ),
+            ] {
+                let ratio = contrast(luminance(fg), luminance(bg));
+                assert!(ratio >= 4.5, "{name} {pair} contrast {ratio:.2} < 4.5");
+            }
+        }
+        assert!(!has_light_variant("dracula"));
+        assert!(has_light_variant("nord"));
     }
 
     #[test]

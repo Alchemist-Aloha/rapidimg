@@ -95,12 +95,14 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 
 | `Msg` | Sent by | Effect |
 | --- | --- | --- |
-| `Opened` / `OpenFailed` / `Rescan` | open/rescan jobs, folder watcher | new listing |
+| `Opened` / `OpenFailed` / `Rescan` | open/rescan jobs, folder watcher | new listing; `Rescan` events within 300 ms share one rescan (`rescan_timer`) |
+| `Trashed` / `Restored` | trash and restore jobs | drop the entry and re-key thumbnails, or reopen the restored file; toast. `trash_busy` serializes them |
 | `Image` / `Thumb` | decode jobs | cache + display |
 | `Folder` | folder preload job | keep the neighbour listing; decode its arrival image into the cache |
 | `Jump` | folder-jump job (no preloaded listing) | open the target folder or archive |
 | `Tree` | gallery tree listing job | store one folder's children; rebuild the tree rows |
-| `Theme` | watcher | `reload_theme` |
+| `Theme` | watcher | spawn off-thread theme/font resolution (`reload_theme`) |
+| `ThemeResolved` | theme reload job | `apply_theme` (palette + UI font) |
 | `Config(Result)` | watcher | `apply_config` (or one error toast) |
 | `Saved(Option<err>)` | settings write job | re-arm watcher after first save, or error toast |
 
@@ -188,7 +190,9 @@ thumbnails are pinned. Evicted textures go through `pending_drop` → `window.dr
 ## Rendering
 
 - Canvas: a GPUI `canvas()` element calls `window.paint_image(bounds, image_bounds, …)`;
-  zoom is device pixels per image pixel, so 100% is 1:1 on fractional-scale outputs.
+  zoom is device pixels per image pixel, so 100% is 1:1 on fractional-scale outputs. The
+  checkerboard background tiles a cached 240×240 `RenderImage` (`Viewer::checker_tex`),
+  dropped via `pending_drop` on theme changes.
 - Rotation/flip are CPU re-layouts of the base texture (GPUI sprites can't be transformed).
 - The canvas toolbar, gallery controls and dialogs share Material 3 components. Missing
   tonal-container roles are derived once when resolving the selected desktop or built-in scheme.
@@ -198,6 +202,11 @@ thumbnails are pinned. Evicted textures go through `pending_drop` → `window.dr
   limited by pool size. It drops queued cells that have scrolled out of view. A listing
   generation prevents late thumbnails from being assigned to a reordered row. Jobs are
   counted until their one `Msg::Thumb` reply even if the source changed in the meantime.
+  Thumbnails are keyed by listing index. A rescan of the same source re-keys them by name
+  (`ByteLru::rekey`), keeping files whose name, size and time are unchanged; trashing shifts the
+  later ones down. The generation bump discards in-flight jobs for old indices.
+- The jump palette caches its matches (`PaletteState::matches`) and re-scores only when the
+  query or listing changes.
 - Key contexts on the root: `RapidImg` normally, `RapidImgPalette` while the jump palette is
   open, `RapidImgSettings` on the settings page (only Escape/Ctrl+, bound), and
   `RapidImgCapture` (nothing bound) while a rebind waits, so the keystroke reaches

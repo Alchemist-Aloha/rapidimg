@@ -32,13 +32,15 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use settings::SettingsState;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 
 const THUMB: u32 = 256;
+/// Folder-watcher events within this window share one rescan (a copy fires one per file).
+const RESCAN_DEBOUNCE_MS: u64 = 300;
 /// A canvas wait shorter than this shows no loading indicator (cache hits and fast decodes).
 const LOADING_DELAY_MS: u64 = 150;
 /// Gallery grid side inset and the smallest gap between cards (logical px).
@@ -46,6 +48,10 @@ const GRID_INSET: f32 = 12.;
 const GRID_MIN_GAP: f32 = 8.;
 /// Logical pixels the pointer must travel before it shows a hidden toolbar (ignores jitter).
 const TOOLBAR_DEAD_ZONE: f32 = 8.;
+
+/// Logical size (width and height) of one cached checkerboard tile (20 × 12 px cells).
+const CHECKER_TILE: u32 = 240;
+const CHECKER_CELL: u32 = 12;
 
 /// The window split into the image region and the optional Information panel.
 struct Workspace {
@@ -64,7 +70,12 @@ impl Workspace {
                 dock: None,
             };
         };
-        let w = (viewport.width * 0.33).min(px(344.));
+        // Side docks need room for the header and metadata rows; fall back to bottom on narrow windows.
+        let side = match side {
+            DockSide::Left | DockSide::Right if viewport.width < px(600.) => DockSide::Bottom,
+            other => other,
+        };
+        let w = (viewport.width * 0.33).clamp(px(220.), px(344.));
         let h = (viewport.height * 0.44).min(px(300.));
         let (origin, content, pane) = match side {
             DockSide::Right => (
@@ -167,7 +178,25 @@ enum Msg {
     Rescan {
         epoch: u64,
     },
+    /// A trash job finished (`err`: why it failed).
+    Trashed {
+        epoch: u64,
+        name: String,
+        path: PathBuf,
+        err: Option<String>,
+    },
+    /// A restore-from-trash job finished.
+    Restored {
+        path: PathBuf,
+        err: Option<String>,
+    },
     Theme,
+    /// Theme and UI font resolved off the UI thread.
+    ThemeResolved {
+        font: crate::font::UiFont,
+        palette: Palette,
+        dark: bool,
+    },
     /// `rapidimg.toml` changed on disk (read on the watcher thread).
     Config(Result<Config, String>),
     /// A settings-page write finished.
@@ -231,6 +260,9 @@ struct Toast {
 
 struct PaletteState {
     query: String,
+    /// Entry indices matching `query`, best first; recomputed only when the query or the
+    /// listing changes (scoring every entry per frame stalls large folders).
+    matches: Vec<usize>,
     sel: usize,
     scroll: ScrollHandle,
 }
@@ -246,6 +278,8 @@ pub struct Viewer {
     cur_atomic: Arc<AtomicUsize>,
     source: Arc<dyn MediaSource>,
     entries: Vec<MediaEntry>,
+    /// Cached sum of `entry.size` across `entries`, updated when the listing changes.
+    total_bytes: u64,
     index: usize,
     loading_source: bool,
     error: Option<String>,
@@ -313,6 +347,9 @@ pub struct Viewer {
     settings: Option<SettingsState>,
     /// Icon-only Settings rail preference for this app session.
     settings_rail_collapsed: bool,
+    /// Cached checkerboard texture keyed by `(surface_container, hover)` so transparent
+    /// images paint a handful of tiles instead of tens of thousands of quads per frame.
+    checker_tex: Option<(Hsla, Hsla, Arc<RenderImage>)>,
     /// Portal accent color, used by the GNOME scheme.
     accent: Option<Hsla>,
     /// Portal `org.gnome.desktop.interface font-name`, used by `theme.font = "gnome"`.
@@ -323,6 +360,10 @@ pub struct Viewer {
     config_err: Option<String>,
     /// The `toggle_pill` key flipped the toolbar from its `toolbar.show` default.
     pill_toggled: bool,
+    /// Coalesces folder-watcher events into one rescan per `RESCAN_DEBOUNCE_MS`.
+    rescan_timer: Option<Task<()>>,
+    /// A trash or restore job is running; further presses wait for it.
+    trash_busy: bool,
     /// The pointer is over the toolbar (keeps a mouse-shown toolbar up).
     pill_hover: bool,
     /// Mouse mode: toolbar shown until this hide timer fires.
@@ -460,6 +501,7 @@ impl Viewer {
             cur_atomic: Arc::new(AtomicUsize::new(0)),
             source: Arc::new(DirSource::new(PathBuf::from("."))),
             entries: Vec::new(),
+            total_bytes: 0,
             index: 0,
             loading_source: true,
             error: None,
@@ -491,7 +533,7 @@ impl Viewer {
             gallery_scroll: UniformListScrollHandle::new(),
             gallery_cols: 6,
             wait: None,
-            tree: Default::default(),
+            tree: tree::FolderTree::new(cx),
             tile_slider,
             tile_drag: None,
             show_info: false,
@@ -499,11 +541,14 @@ impl Viewer {
             info_mouse: None,
             settings: None,
             settings_rail_collapsed: false,
+            checker_tex: None,
             accent: None,
             gnome_font: None,
             watching_config: false,
             config_err: None,
             pill_toggled: false,
+            rescan_timer: None,
+            trash_busy: false,
             pill_hover: false,
             toolbar_mouse: None,
             toolbar_name_w: Default::default(),
@@ -522,7 +567,7 @@ impl Viewer {
             _accent: accent,
         };
         this.arm_watcher();
-        this.reload_theme(cx);
+        this.reload_theme_sync(cx);
         log::debug!("startup: theme applied at {} ms", crate::since_start());
         this.start(boot.0, cx);
         cx.spawn(async move |this, cx| {
@@ -561,6 +606,7 @@ impl Viewer {
         };
         self.source = initial.source;
         self.entries = initial.entries;
+        self.total_bytes = self.entries.iter().map(|e| e.size).sum();
         if let Some((tex, err)) = initial.image {
             self.on_msg(
                 Msg::Image {
@@ -601,6 +647,7 @@ impl Viewer {
         {
             let name = entry.name.clone();
             self.source = Arc::new(DirSource::new(dir));
+            self.total_bytes = entry.size;
             self.entries = vec![entry];
             self.set_index(0, cx);
             at = At::Name(name);
@@ -627,11 +674,17 @@ impl Viewer {
     }
 
     fn invalidate_thumbs(&mut self) {
+        self.rekey_thumbs(|_| None);
+    }
+
+    /// Thumbnails are keyed by index: after the listing changed, move each to its new index
+    /// (`f`, `None` drops it). The generation bump discards in-flight jobs for old indices.
+    fn rekey_thumbs(&mut self, f: impl Fn(&usize) -> Option<usize>) {
         self.thumbs_generation += 1;
         self.thumbs_inflight.clear();
         self.thumbs_queue.clear();
         self.gallery_visible = 0..0;
-        let dropped = self.thumbs.drain();
+        let dropped = self.thumbs.rekey(f);
         self.pending_drop.extend(dropped.into_iter().map(|t| t.0));
     }
 
@@ -673,15 +726,20 @@ impl Viewer {
             .entries
             .get(self.index)
             .map_or(At::First, |e| At::Name(e.name.clone()));
+        log::debug!("rescanning {}", src.location().display());
         self.pool.spawn(move || {
-            if let Ok(mut entries) = src.list_entries() {
-                sort_listing(&mut entries, &cfg);
-                let _ = tx.unbounded_send(Msg::Opened {
-                    epoch,
-                    source: src,
-                    entries,
-                    at,
-                });
+            match src.list_entries() {
+                Ok(mut entries) => {
+                    sort_listing(&mut entries, &cfg);
+                    let _ = tx.unbounded_send(Msg::Opened {
+                        epoch,
+                        source: src,
+                        entries,
+                        at,
+                    });
+                }
+                // The current listing stays; the next watcher event retries.
+                Err(e) => log::warn!("rescan of {} failed: {e:#}", src.location().display()),
             }
         });
     }
@@ -914,10 +972,30 @@ impl Viewer {
                             .is_some_and(|s| s.key.0 == self.key(self.index)));
                 self.source = source;
                 if entries != self.entries {
-                    // Thumbnails are keyed by index, which a new listing invalidates.
-                    self.invalidate_thumbs();
+                    if same_source {
+                        // Keep thumbnails of unchanged files (same name, size and time).
+                        let pos: HashMap<&str, (usize, &MediaEntry)> = entries
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| (e.name.as_str(), (i, e)))
+                            .collect();
+                        let moved: Vec<Option<usize>> = self
+                            .entries
+                            .iter()
+                            .map(|e| {
+                                pos.get(e.name.as_str())
+                                    .filter(|(_, n)| *n == e)
+                                    .map(|(i, _)| *i)
+                            })
+                            .collect();
+                        self.rekey_thumbs(|i| moved.get(*i).copied().flatten());
+                    } else {
+                        self.invalidate_thumbs();
+                    }
                 }
                 self.entries = entries;
+                self.total_bytes = self.entries.iter().map(|e| e.size).sum();
+                self.refresh_palette();
                 self.source_ready();
                 if keep_current {
                     self.index = idx;
@@ -972,8 +1050,36 @@ impl Viewer {
                 }
                 self.start_thumbs();
             }
-            Msg::Rescan { epoch } if epoch == self.epoch => self.rescan(),
+            Msg::Rescan { epoch } if epoch == self.epoch => {
+                // shortcut: a scan slower than the debounce can overlap the next; add an
+                // in-flight flag if huge network folders show it.
+                if self.rescan_timer.is_none() {
+                    self.rescan_timer = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(RESCAN_DEBOUNCE_MS))
+                            .await;
+                        let _ = this.update(cx, |v, _| {
+                            v.rescan_timer = None;
+                            if v.epoch == epoch {
+                                v.rescan();
+                            }
+                        });
+                    }));
+                }
+            }
+            Msg::Trashed {
+                epoch,
+                name,
+                path,
+                err,
+            } => self.trashed(epoch, name, path, err, cx),
+            Msg::Restored { path, err } => self.restored(path, err, cx),
             Msg::Theme => self.reload_theme(cx),
+            Msg::ThemeResolved {
+                font,
+                palette,
+                dark,
+            } => self.apply_theme(font, palette, dark, cx),
             Msg::Config(Ok(c)) => {
                 self.config_err = None;
                 self.apply_config(c, cx)
@@ -2022,63 +2128,116 @@ impl Viewer {
         w.toggle_fullscreen();
     }
     fn on_trash(&mut self, _: &Trash, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = self.entries.get(self.index).cloned() else {
+        if self.trash_busy {
+            return;
+        }
+        let Some(entry) = self.entries.get(self.index) else {
             return;
         };
-        let Some(path) = self.source.file_path(&entry) else {
+        let Some(path) = self.source.file_path(entry) else {
             return self.toast("Can't delete inside an archive".into(), None, cx);
         };
-        match trash::delete(&path) {
-            Ok(()) => {
-                self.entries.remove(self.index);
+        // Moving to trash can copy across filesystems; never on the UI thread.
+        self.trash_busy = true;
+        let (tx, epoch, name) = (self.tx.clone(), self.epoch, entry.name.clone());
+        self.pool.spawn(move || {
+            let err = trash::delete(&path).err().map(|e| e.to_string());
+            let _ = tx.unbounded_send(Msg::Trashed {
+                epoch,
+                name,
+                path,
+                err,
+            });
+        });
+    }
+    fn trashed(
+        &mut self,
+        epoch: u64,
+        name: String,
+        path: PathBuf,
+        err: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.trash_busy = false;
+        if let Some(e) = err {
+            log::error!("trash failed for {}: {e}", path.display());
+            return self.toast(format!("Trash failed: {e}"), None, cx);
+        }
+        log::info!("trashed {}", path.display());
+        let gone = (epoch == self.epoch)
+            .then(|| self.entries.iter().position(|e| e.name == name))
+            .flatten();
+        if let Some(i) = gone {
+            let removed = self.entries.remove(i);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.size);
+            self.rekey_thumbs(|&j| match j.cmp(&i) {
+                std::cmp::Ordering::Less => Some(j),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(j - 1),
+            });
+            self.refresh_palette();
+            if self.entries.is_empty() {
                 self.shown = None;
-                if self.entries.is_empty() {
-                    self.error = Some("Folder is empty".into());
+                self.error = Some("Folder is empty".into());
+            } else if i <= self.index {
+                let next = if i < self.index {
+                    self.index - 1
                 } else {
-                    let i = self.index.min(self.entries.len() - 1);
-                    self.index = usize::MAX; // force refresh
-                    self.set_index(i, cx);
-                }
-                log::info!("trashed {}", path.display());
-                self.toast(format!("Moved {} to trash", entry.name), Some(path), cx);
-            }
-            Err(e) => {
-                log::error!("trash failed for {}: {e}", path.display());
-                self.toast(format!("Trash failed: {e}"), None, cx)
+                    self.index
+                };
+                self.shown = self.shown.take().filter(|_| i < self.index);
+                self.index = usize::MAX; // force refresh
+                self.set_index(next.min(self.entries.len() - 1), cx);
             }
         }
+        self.toast(format!("Moved {name} to trash"), Some(path), cx);
     }
-    fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        self.undo_trash(cx);
+    fn on_undo(&mut self, _: &Undo, _: &mut Window, _: &mut Context<Self>) {
+        self.undo_trash();
     }
-    fn undo_trash(&mut self, cx: &mut Context<Self>) {
+    fn undo_trash(&mut self) {
+        if self.trash_busy {
+            return;
+        }
         let Some(path) = self.toast.as_mut().and_then(|t| t.undo.take()) else {
             return;
         };
-        let item = trash::os_limited::list().ok().and_then(|items| {
-            items
-                .into_iter()
-                .filter(|i| i.original_path() == path)
-                .max_by_key(|i| i.time_deleted)
+        // Listing the trash probes every mount (tens of ms, longer on network mounts).
+        self.trash_busy = true;
+        let tx = self.tx.clone();
+        self.pool.spawn(move || {
+            let item = trash::os_limited::list()
+                .map_err(|e| e.to_string())
+                .and_then(|items| {
+                    items
+                        .into_iter()
+                        .filter(|i| i.original_path() == path)
+                        .max_by_key(|i| i.time_deleted)
+                        .ok_or_else(|| "not in the trash any more".to_string())
+                });
+            let err = item
+                .and_then(|i| trash::os_limited::restore_all([i]).map_err(|e| e.to_string()))
+                .err();
+            let _ = tx.unbounded_send(Msg::Restored { path, err });
         });
-        match item.map(|i| trash::os_limited::restore_all([i])) {
-            Some(Ok(())) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                self.toast = None;
-                self.open(
-                    path.parent().map(PathBuf::from).unwrap_or_default(),
-                    Some(At::Name(name)),
-                    cx,
-                );
-            }
-            other => {
-                log::error!("restore of {} failed: {other:?}", path.display());
-                self.toast("Couldn't restore from trash".into(), None, cx)
-            }
+    }
+    fn restored(&mut self, path: PathBuf, err: Option<String>, cx: &mut Context<Self>) {
+        self.trash_busy = false;
+        if let Some(e) = err {
+            log::error!("restore of {} failed: {e}", path.display());
+            return self.toast("Couldn't restore from trash".into(), None, cx);
         }
+        log::info!("restored {}", path.display());
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.toast = None;
+        self.open(
+            path.parent().map(PathBuf::from).unwrap_or_default(),
+            Some(At::Name(name)),
+            cx,
+        );
     }
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
         cx.quit();
@@ -2096,9 +2255,11 @@ impl Viewer {
     fn on_open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = Some(PaletteState {
             query: String::new(),
+            matches: Vec::new(),
             sel: 0,
             scroll: ScrollHandle::new(),
         });
+        self.refresh_palette();
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -2112,12 +2273,8 @@ impl Viewer {
         }
     }
     fn on_move_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
-        let len = self
-            .palette
-            .as_ref()
-            .map(|p| self.palette_matches(&p.query).len().min(12));
-        if let (Some(p), Some(len)) = (&mut self.palette, len) {
-            p.sel = (p.sel + 1).min(len.saturating_sub(1));
+        if let Some(p) = &mut self.palette {
+            p.sel = (p.sel + 1).min(p.matches.len().min(12).saturating_sub(1));
             p.scroll.scroll_to_item(p.sel);
             cx.notify();
         } else if self.gallery {
@@ -2130,8 +2287,10 @@ impl Viewer {
     fn on_confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.palette.take() {
             window.focus(&self.focus, cx);
-            if let Some(&i) = self.palette_matches(&p.query).get(p.sel) {
-                self.gallery = false;
+            if let Some(&i) = p.matches.get(p.sel) {
+                if self.gallery {
+                    self.set_gallery(false, cx);
+                }
                 self.set_index(i, cx);
             }
             cx.notify();
@@ -2149,19 +2308,40 @@ impl Viewer {
             p.query.pop();
             p.sel = 0;
             p.scroll.set_offset(Point::default());
+            self.refresh_palette();
             cx.notify();
         }
     }
 
-    fn palette_matches(&self, q: &str) -> Vec<usize> {
+    /// Re-score the open palette's query against the listing.
+    fn refresh_palette(&mut self) {
+        let Some(st) = &mut self.palette else { return };
+        let q = st.query.to_lowercase();
         let mut scored: Vec<(i64, usize)> = self
             .entries
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| fuzzy_score(q, &e.name).map(|s| (s, i)))
+            .filter_map(|(i, e)| fuzzy_score(&q, &e.name).map(|s| (s, i)))
             .collect();
-        scored.sort_by_key(|&(s, i)| (-s, i));
-        scored.into_iter().map(|(_, i)| i).take(50).collect()
+        // Only the best 50 are shown; a partial select avoids sorting every match.
+        let key = |&(s, i): &(i64, usize)| (-s, i);
+        if scored.len() > 50 {
+            scored.select_nth_unstable_by_key(49, key);
+            scored.truncate(50);
+        }
+        scored.sort_unstable_by_key(key);
+        st.matches = scored.into_iter().map(|(_, i)| i).collect();
+        st.sel = st.sel.min(st.matches.len().saturating_sub(1));
+    }
+
+    fn reload_theme_sync(&mut self, cx: &mut Context<Self>) {
+        let system_dark = matches!(
+            cx.window_appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let font = crate::font::resolve(&self.cfg.theme, self.gnome_font.as_deref());
+        let (p, dark) = palette::resolve(&self.cfg.theme, system_dark, self.accent);
+        self.apply_theme(font, p, dark, cx);
     }
 
     fn reload_theme(&mut self, cx: &mut Context<Self>) {
@@ -2169,16 +2349,41 @@ impl Viewer {
             cx.window_appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let font = crate::font::resolve(&self.cfg.theme, self.gnome_font.as_deref());
+        // Cloned to move into the decode pool so file I/O stays off the UI thread.
+        let theme_cfg = self.cfg.theme.clone();
+        let gnome_font = self.gnome_font.clone();
+        let accent = self.accent;
+        let tx = self.tx.clone();
+        self.pool.spawn(move || {
+            let font = crate::font::resolve(&theme_cfg, gnome_font.as_deref());
+            let (palette, dark) = palette::resolve(&theme_cfg, system_dark, accent);
+            let _ = tx.unbounded_send(Msg::ThemeResolved {
+                font,
+                palette,
+                dark,
+            });
+        });
+    }
+
+    fn apply_theme(
+        &mut self,
+        font: crate::font::UiFont,
+        p: Palette,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) {
         if cx.try_global::<crate::font::UiFont>() != Some(&font) {
             log::info!("UI font: {:?}", font.family.as_deref().unwrap_or("default"));
-            if let Some(family) = &font.family {
-                gpui_kit::component::theme::Theme::global_mut(cx).font_family = family.clone();
-            }
+            // Restore gpui-kit's default family when switching back to `system`, and use
+            // `Theme::update` so kit paint tokens stay in step.
+            let family = font
+                .family
+                .clone()
+                .unwrap_or_else(|| SharedString::from(".SystemUIFont"));
+            gpui_kit::component::theme::Theme::update(cx, |t| t.font_family = family);
             cx.set_global(font);
             cx.notify();
         }
-        let (p, dark) = palette::resolve(&self.cfg.theme, system_dark, self.accent);
         // Appearance and file-watch events repeat; only repaint and log on a real change.
         if cx.try_global::<Palette>() == Some(&p) {
             return;
@@ -2393,6 +2598,7 @@ fn frame_delay(img: &RenderImage, i: usize) -> Duration {
 }
 
 /// Subsequence match; consecutive and word-start hits score higher. `None` when not a match.
+/// Fuzzy match score of the lowercase query `q` against `s` (`None`: no match).
 fn fuzzy_score(q: &str, s: &str) -> Option<i64> {
     if q.is_empty() {
         return Some(0);
@@ -2401,7 +2607,7 @@ fn fuzzy_score(q: &str, s: &str) -> Option<i64> {
     let mut score = 0i64;
     let mut last: Option<usize> = None;
     let mut it = s_l.char_indices().peekable();
-    for qc in q.to_lowercase().chars() {
+    for qc in q.chars() {
         loop {
             let (i, c) = it.next()?;
             if c == qc {
@@ -2418,7 +2624,7 @@ fn fuzzy_score(q: &str, s: &str) -> Option<i64> {
         }
     }
     // Contiguous substring hits beat scattered subsequence hits.
-    if s_l.contains(&q.to_lowercase()) {
+    if s_l.contains(q) {
         score += 50;
     }
     Some(score * 100 - s.len() as i64)
@@ -2578,6 +2784,37 @@ fn icon_action<A: Action + Clone>(
         .on_click(move |_, window, cx| window.dispatch_action(Box::new(action.clone()), cx))
 }
 
+/// Build a cached `CHECKER_TILE × CHECKER_TILE` BGRA checkerboard texture for transparent images.
+fn build_checker_tile(c1: Hsla, c2: Hsla) -> Option<Arc<RenderImage>> {
+    let to_bgra = |c: Hsla| {
+        let rgb = c.to_rgb();
+        [
+            (rgb.b * 255.).round() as u8,
+            (rgb.g * 255.).round() as u8,
+            (rgb.r * 255.).round() as u8,
+            (rgb.a * 255.).round() as u8,
+        ]
+    };
+    let (b1, b2) = (to_bgra(c1), to_bgra(c2));
+    let n = CHECKER_TILE as usize;
+    let cell = CHECKER_CELL as usize;
+    let mut buf = vec![0u8; n * n * 4];
+    for y in 0..n {
+        let row_parity = (y / cell) & 1;
+        let row_off = y * n * 4;
+        for x in 0..n {
+            let px_bytes = if ((x / cell) & 1) == row_parity {
+                b1
+            } else {
+                b2
+            };
+            let off = row_off + x * 4;
+            buf[off..off + 4].copy_from_slice(&px_bytes);
+        }
+    }
+    to_render(CHECKER_TILE, CHECKER_TILE, vec![(buf, 0)])
+}
+
 impl Viewer {
     fn render_canvas(&mut self, p: &Palette, window: &mut Window) -> AnyElement {
         let img = self.shown.as_ref().map(|s| s.view.clone());
@@ -2587,8 +2824,18 @@ impl Viewer {
         let zoom = self.effective_zoom(window);
         let sf = window.scale_factor();
         let pan = self.pan;
-        let checker = self.cfg.theme.canvas_background == CanvasBg::Checkerboard;
-        let (c1, c2) = (p.surface_container, p.hover);
+        let checker = if self.cfg.theme.canvas_background == CanvasBg::Checkerboard {
+            let (c1, c2) = (p.surface_container, p.hover);
+            if !matches!(&self.checker_tex, Some((a, b, _)) if *a == c1 && *b == c2) {
+                if let Some((_, _, old)) = self.checker_tex.take() {
+                    self.pending_drop.push(old);
+                }
+                self.checker_tex = build_checker_tile(c1, c2).map(|t| (c1, c2, t));
+            }
+            self.checker_tex.as_ref().map(|(_, _, t)| t.clone())
+        } else {
+            None
+        };
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -2600,21 +2847,27 @@ impl Viewer {
                 );
                 let origin = bounds.center() + pan - point(isz.width / 2., isz.height / 2.);
                 let ib = Bounds { origin, size: isz };
-                if checker {
+                if let Some(tile) = checker {
                     let vis = bounds.intersect(&ib);
-                    let step = px(12.);
-                    let (mut y, mut row) = (vis.origin.y, 0);
+                    let step = px(CHECKER_TILE as f32);
+                    let mut y = vis.origin.y;
                     while y < vis.bottom() {
                         let mut x = vis.origin.x;
-                        let mut col = row;
                         while x < vis.right() {
-                            let cell = Bounds::new(point(x, y), size(step, step)).intersect(&vis);
-                            window.paint_quad(fill(cell, if col % 2 == 0 { c1 } else { c2 }));
+                            let tb = Bounds::new(point(x, y), size(step, step));
+                            let clip = tb.intersect(&vis);
+                            // Arc clone of the cached 240×240 checkerboard tile.
+                            let _ = window.paint_image(
+                                clip,
+                                tb,
+                                Corners::default(),
+                                tile.clone(),
+                                0,
+                                false,
+                            );
                             x += step;
-                            col += 1;
                         }
                         y += step;
-                        row += 1;
                     }
                 }
                 let _ = window.paint_image(bounds, ib, Corners::default(), img, frame, false);
@@ -2646,6 +2899,9 @@ impl Viewer {
                 .scroll_to_item(self.index / cols, ScrollStrategy::Center);
         }
         let rows = self.entries.len().div_ceil(cols);
+        // Grow tile height when desktop font scale exceeds 16 px rem so labels never crush thumbnails.
+        let extra_label = (f32::from(window.rem_size()) - 16.).max(0.) * (0.75 * 1.618 * 2.);
+        let tile_h = tile + extra_label;
         let p = *p;
         let list = uniform_list(
             "gallery",
@@ -2659,11 +2915,15 @@ impl Viewer {
                                 this.request_thumb(i);
                                 let thumb = this.thumbs.get(&i).map(|t| t.0.clone());
                                 let selected = i == this.index;
+                                let label = base_name(&this.entries[i].name);
                                 v_flex()
                                     .id(("cell", i))
+                                    .role(gpui_kit::accesskit::Role::GridCell)
+                                    .aria_label(label.to_string())
+                                    .aria_selected(selected)
                                     .flex_none()
                                     .w(px(tile))
-                                    .h(px(tile))
+                                    .h(px(tile_h))
                                     .p_2()
                                     .gap_1()
                                     .rounded_xl()
@@ -2672,6 +2932,11 @@ impl Viewer {
                                     } else {
                                         p.surface_container_low
                                     })
+                                    .text_color(if selected {
+                                        p.on_secondary_container
+                                    } else {
+                                        p.on_surface_variant
+                                    })
                                     .border_2()
                                     .border_color(if selected {
                                         p.primary
@@ -2679,15 +2944,16 @@ impl Viewer {
                                         gpui_kit::transparent_black()
                                     })
                                     .hover(|s| {
-                                        s.bg(if selected {
-                                            p.secondary_container
+                                        if selected {
+                                            s.bg(p.secondary_container)
                                         } else {
-                                            p.hover
-                                        })
+                                            s.bg(p.hover).text_color(p.on_hover)
+                                        }
                                     })
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_h_0()
                                             .w_full()
                                             .flex()
                                             .items_center()
@@ -2707,14 +2973,9 @@ impl Viewer {
                                     )
                                     .child(
                                         two_lines(div().flex_none().w_full())
-                                            .text_color(if selected {
-                                                p.on_secondary_container
-                                            } else {
-                                                p.on_surface_variant
-                                            })
                                             // Tile minus p_2 padding and the 2 px border.
                                             .child(two_line_middle(
-                                                base_name(&this.entries[i].name),
+                                                label,
                                                 px(tile - 20.),
                                                 window,
                                                 cx,
@@ -2729,7 +2990,7 @@ impl Viewer {
                             })
                             .collect::<Vec<_>>();
                         h_flex()
-                            .h(px(tile + GRID_INSET))
+                            .h(px(tile_h + GRID_INSET))
                             .px(px(GRID_INSET))
                             .gap(px(gap))
                             .children(cells)
@@ -2756,6 +3017,8 @@ impl Viewer {
                     .bg(p.surface_container)
                     .child(
                         v_flex()
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_lg()
@@ -3041,7 +3304,12 @@ impl Viewer {
 
     /// The info overlay: file name, position in the folder, folder totals, then image and EXIF
     /// details for the image on screen (the gallery shows only the file and folder parts).
-    fn render_info(&self, p: &Palette, workspace: &Workspace, cx: &Context<Self>) -> Option<Div> {
+    fn render_info(
+        &self,
+        p: &Palette,
+        workspace: &Workspace,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
         let e = self.entries.get(self.index)?;
         let row = |k: &str, v: String| {
             h_flex()
@@ -3049,12 +3317,17 @@ impl Viewer {
                 .gap_3()
                 .items_start()
                 .justify_between()
-                .child(div().text_color(p.on_surface_variant).child(k.to_string()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_color(p.on_surface_variant)
+                        .child(k.to_string()),
+                )
                 .child(div().min_w_0().text_right().child(v))
         };
         let section = |t: &str| material::section(t.to_string(), p);
         let n = self.entries.len();
-        let total: u64 = self.entries.iter().map(|e| e.size).sum();
+        let total = self.total_bytes;
         let order = SORTS
             .iter()
             .find(|s| s.0 == self.cfg.general.sort_by)
@@ -3126,6 +3399,9 @@ impl Viewer {
             }
         }
         let outer = v_flex()
+            .id("info-panel")
+            .role(gpui_kit::accesskit::Role::Complementary)
+            .aria_label("Information")
             .absolute()
             .occlude()
             .overflow_hidden()
@@ -3145,6 +3421,9 @@ impl Viewer {
             .py_1()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_base()
                     .font_weight(FontWeight::MEDIUM)
                     .child("Information"),
@@ -3266,31 +3545,41 @@ impl Viewer {
 
     fn render_palette(&self, p: &Palette, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let st = self.palette.as_ref()?;
-        let matches = self.palette_matches(&st.query);
+        let matches = &st.matches;
         let sel = st.sel.min(matches.len().saturating_sub(1));
-        let list = matches.iter().take(12).enumerate().map(|(n, &i)| {
-            div()
-                .id(("jump-result", n))
-                .cursor_pointer()
-                .px_4()
-                .py_2()
-                .rounded_xl()
-                .when(n == sel, |d| {
-                    d.bg(p.secondary_container)
-                        .text_color(p.on_secondary_container)
-                })
-                .when(n != sel, |d| d.hover(|s| s.bg(p.hover)))
-                .child(div().truncate().child(self.entries[i].name.clone()))
-                .on_click(cx.listener(move |v, _, window, cx| {
-                    if let Some(state) = &mut v.palette {
-                        state.sel = n;
-                    }
-                    v.on_confirm(&Confirm, window, cx);
-                }))
+        let list = matches.iter().take(12).enumerate().filter_map(|(n, &i)| {
+            let name = self.entries.get(i)?.name.clone();
+            Some(
+                div()
+                    .id(("jump-result", n))
+                    .role(gpui_kit::accesskit::Role::ListBoxOption)
+                    .aria_label(name.clone())
+                    .aria_selected(n == sel)
+                    .cursor_pointer()
+                    .px_4()
+                    .py_2()
+                    .rounded_xl()
+                    .when(n == sel, |d| {
+                        d.bg(p.secondary_container)
+                            .text_color(p.on_secondary_container)
+                    })
+                    .when(n != sel, |d| {
+                        d.hover(|s| s.bg(p.hover).text_color(p.on_hover))
+                    })
+                    .child(div().truncate().child(name))
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        if let Some(state) = &mut v.palette {
+                            state.sel = n;
+                        }
+                        v.on_confirm(&Confirm, window, cx);
+                    })),
+            )
         });
         Some(
             material::dialog(p)
                 .id("jump-palette")
+                .role(gpui_kit::accesskit::Role::Dialog)
+                .aria_label("Jump to file")
                 .flex()
                 .flex_col()
                 .w(px(560.))
@@ -3301,6 +3590,11 @@ impl Viewer {
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     h_flex()
+                        .id("jump-query")
+                        .role(gpui_kit::accesskit::Role::SearchInput)
+                        .aria_label("Jump to file")
+                        .aria_placeholder("Jump to file…")
+                        .aria_value(st.query.clone())
                         .flex_none()
                         .gap_3()
                         .min_w_0()
@@ -3348,6 +3642,8 @@ impl Viewer {
                 .child(
                     v_flex()
                         .id("search-results")
+                        .role(gpui_kit::accesskit::Role::ListBox)
+                        .aria_label("Matching files")
                         .track_scroll(&st.scroll)
                         .min_h_0()
                         .overflow_y_scroll()
@@ -3515,6 +3811,7 @@ impl Render for Viewer {
                     p.query.push_str(ch);
                     p.sel = 0;
                     p.scroll.set_offset(Point::default());
+                    v.refresh_palette();
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -3580,9 +3877,14 @@ impl Render for Viewer {
                         v.poke_toolbar(cx);
                     }
                 }
-                if let (Some((start, pan0)), Some(MouseButton::Left)) = (v.drag, e.pressed_button) {
-                    v.pan = pan0 + (e.position - start);
-                    cx.notify();
+                if let Some((start, pan0)) = v.drag {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        v.pan = pan0 + (e.position - start);
+                        cx.notify();
+                    } else {
+                        // The release happened outside the window.
+                        v.drag = None;
+                    }
                 }
             }))
             .on_scroll(cx.listener(|v, e: &ScrollEvent, window, cx| {
@@ -3621,11 +3923,16 @@ impl Render for Viewer {
                                 .justify_center()
                                 .child(if self.error.is_some() {
                                     pill(&p)
+                                        .id("canvas-status")
+                                        .role(gpui_kit::accesskit::Role::Alert)
                                         .bg(p.error_container)
                                         .text_color(p.on_error_container)
                                         .child(m)
                                 } else {
-                                    pill(&p).child(m)
+                                    pill(&p)
+                                        .id("canvas-status")
+                                        .role(gpui_kit::accesskit::Role::Status)
+                                        .child(m)
                                 }),
                         )
                     })
@@ -3652,7 +3959,7 @@ impl Render for Viewer {
                                                 .loading(true)
                                                 .color(p.primary)
                                                 .with_size(gpui_kit::component::Size::Size(px(
-                                                    48.,
+                                                    36.,
                                                 )))
                                                 .accessibility_label("Loading image"),
                                         ),
@@ -3678,7 +3985,12 @@ impl Render for Viewer {
                                 .left_0()
                                 .right_0()
                                 .justify_center()
-                                .child(pill(&p).child(text)),
+                                .child(
+                                    pill(&p)
+                                        .id("edge-feedback")
+                                        .role(gpui_kit::accesskit::Role::Status)
+                                        .child(text),
+                                ),
                         )
                     })
                     .when_some(
@@ -3686,15 +3998,22 @@ impl Render for Viewer {
                             .as_ref()
                             .map(|t| (t.text.clone(), t.undo.is_some())),
                         |d, (text, undo)| {
+                            let bottom = if !self.gallery && self.toolbar_visible() {
+                                px(136.)
+                            } else {
+                                px(24.)
+                            };
                             d.child(
                                 h_flex()
                                     .absolute()
-                                    .bottom_20()
+                                    .bottom(bottom)
                                     .left_0()
                                     .right_0()
                                     .justify_center()
                                     .child(
                                         pill(&p)
+                                            .id("viewer-toast")
+                                            .role(gpui_kit::accesskit::Role::Alert)
                                             .bg(p.on_surface)
                                             .text_color(p.surface)
                                             .child(text)
@@ -3702,8 +4021,8 @@ impl Render for Viewer {
                                                 d.child(
                                                     material::inverse_text_button("undo", &p, cx)
                                                         .label("Undo")
-                                                        .on_click(cx.listener(|v, _, _, cx| {
-                                                            v.undo_trash(cx)
+                                                        .on_click(cx.listener(|v, _, _, _| {
+                                                            v.undo_trash()
                                                         })),
                                                 )
                                             }),
@@ -3801,6 +4120,12 @@ mod tests {
         let hidden = Workspace::new(vp, None);
         assert_eq!(hidden.content, vp);
         assert!(hidden.dock.is_none());
+
+        // Narrow windows fall back from side docks to a bottom dock so the header never clips.
+        let narrow = Workspace::new(size(px(360.), px(280.)), Some(DockSide::Right));
+        let pane = narrow.dock.unwrap();
+        assert_eq!(pane.size.width, px(360.));
+        assert_eq!(pane.origin.y, narrow.content.height);
     }
 
     #[test]

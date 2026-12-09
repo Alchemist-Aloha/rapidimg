@@ -37,6 +37,16 @@ All notable changes to this project are documented here. Format:
 
 ### Fixed
 
+- Built-in and GNOME color schemes now meet WCAG AA (4.5:1) contrast on container surfaces, and hovered gallery tiles, folder tree rows, and jump results pair `hover` with `on_hover` ink.
+- Added keyboard navigation to the gallery folder tree (`Up`/`Down`/`j`/`k`, `Left`/`Right`/`h`/`l`, `Enter`/`Space`, `Escape`) and AccessKit roles/states across gallery tiles, folder tree, jump palette, Information panel, toggle icon buttons, and status/error pills.
+- Checkerboard canvas background tiles a cached 240×240 texture instead of submitting per-cell quads every frame, theme/font reloads resolve off the UI thread, and Information caches the folder's total size.
+- Resetting `theme.font` to `"system"` now restores gpui-kit's default font family on menus and popovers.
+- Side-docked Information falls back to a bottom dock on narrow windows (< 600 px) so its header never clips, gallery header titles truncate cleanly on narrow windows, gallery card height adapts to larger desktop font scales, the trash/undo toast clears the floating toolbar, canvas pan drag clears if released outside the window, the canvas loading spinner matches the 36 px spec, and Settings notes when a color scheme is dark-only.
+- Copying many files into the open folder no longer triggers one full rescan per file and a reload of every gallery thumbnail each time. Watcher events are coalesced (1500 copied files: one rescan), and unchanged files keep their thumbnails across rescans.
+- After moving a file to the trash, the gallery showed the wrong thumbnails for every later file until the folder changed again.
+- Moving to the trash and Undo no longer block the window. Undo probes every mounted filesystem's trash (about 60 ms here, and much longer on a slow network mount).
+- The Jump to file search no longer re-scores every file on every repaint. With 100,000 files it cost 13–27 ms per frame, several times per keystroke; it now scores once per keystroke (5–9 ms).
+- A failed folder rescan is now logged instead of silently ignored.
 - Next/previous folder treats archives like folders: archives and sub-folders inside a folder come after its own images and before the next sibling folder, and going back returns through them. Folders without images are passed through instead of ending the jump. The search no longer runs on the UI thread.
 - A decoder crash on a malformed file no longer closes the app; the file shows a decode error instead. Files of 13–15 bytes that look like AVIF/HEIF (`ftyp`) crashed the format sniffer.
 - JPEGs wider or taller than 16384 px (long panoramas) failed with "width limit"; they are now downscaled like other formats.

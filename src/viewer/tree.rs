@@ -30,6 +30,8 @@ struct Row {
 pub(super) struct FolderTree {
     /// Panel shown in the gallery (this session only).
     pub(super) open: bool,
+    focus: FocusHandle,
+    cursor: Option<usize>,
     root: Option<PathBuf>,
     children: HashMap<PathBuf, Vec<Node>>,
     pending: HashSet<PathBuf>,
@@ -41,10 +43,12 @@ pub(super) struct FolderTree {
     scroll_to_active: bool,
 }
 
-impl Default for FolderTree {
-    fn default() -> Self {
+impl FolderTree {
+    pub(super) fn new(cx: &mut Context<Viewer>) -> Self {
         Self {
             open: true,
+            focus: cx.focus_handle(),
+            cursor: None,
             root: None,
             children: HashMap::new(),
             pending: HashSet::new(),
@@ -55,9 +59,7 @@ impl Default for FolderTree {
             scroll_to_active: false,
         }
     }
-}
 
-impl FolderTree {
     fn rebuild(&mut self, active: &Path) {
         let mut rows = Vec::new();
         if let Some(root) = &self.root {
@@ -68,6 +70,9 @@ impl FolderTree {
             self.walk(root, name, 0, false, &mut rows);
         }
         self.rows = rows;
+        if let Some(cur) = self.cursor {
+            self.cursor = (!self.rows.is_empty()).then(|| cur.min(self.rows.len() - 1));
+        }
         if self.scroll_to_active
             && let Some(i) = self.rows.iter().position(|r| r.path == active)
         {
@@ -123,11 +128,14 @@ impl Viewer {
 
     /// Forget every listing (e.g. archives were switched on or off) and reveal again.
     pub(super) fn reset_tree(&mut self) {
-        let open = self.tree.open;
-        self.tree = FolderTree {
-            open,
-            ..Default::default()
-        };
+        self.tree.cursor = None;
+        self.tree.root = None;
+        self.tree.children.clear();
+        self.tree.pending.clear();
+        self.tree.expanded.clear();
+        self.tree.revealed = None;
+        self.tree.rows.clear();
+        self.tree.scroll_to_active = false;
         self.reveal_in_tree();
     }
 
@@ -173,6 +181,86 @@ impl Viewer {
         cx.notify();
     }
 
+    fn tree_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if e.keystroke.modifiers.control
+            || e.keystroke.modifiers.alt
+            || e.keystroke.modifiers.platform
+            || self.tree.rows.is_empty()
+        {
+            return;
+        }
+        let cur = self
+            .tree
+            .cursor
+            .or_else(|| {
+                let active = self.source.location();
+                self.tree.rows.iter().position(|r| r.path == active)
+            })
+            .unwrap_or(0)
+            .min(self.tree.rows.len() - 1);
+        match e.keystroke.key.as_str() {
+            "up" | "k" => {
+                let next = cur.saturating_sub(1);
+                self.tree.cursor = Some(next);
+                self.tree.scroll.scroll_to_item(next, ScrollStrategy::Top);
+            }
+            "down" | "j" => {
+                let next = (cur + 1).min(self.tree.rows.len() - 1);
+                self.tree.cursor = Some(next);
+                self.tree
+                    .scroll
+                    .scroll_to_item(next, ScrollStrategy::Bottom);
+            }
+            "right" | "l" => {
+                let r = &self.tree.rows[cur];
+                if r.expandable && !r.expanded {
+                    let path = r.path.clone();
+                    self.tree.cursor = Some(cur);
+                    self.toggle_tree(&path, cx);
+                } else if r.expanded
+                    && self
+                        .tree
+                        .rows
+                        .get(cur + 1)
+                        .is_some_and(|next| next.depth > r.depth)
+                {
+                    self.tree.cursor = Some(cur + 1);
+                    self.tree
+                        .scroll
+                        .scroll_to_item(cur + 1, ScrollStrategy::Bottom);
+                }
+            }
+            "left" | "h" => {
+                let r = &self.tree.rows[cur];
+                if r.expanded {
+                    let path = r.path.clone();
+                    self.tree.cursor = Some(cur);
+                    self.toggle_tree(&path, cx);
+                } else if r.depth > 0
+                    && let Some(parent) = self.tree.rows[..cur]
+                        .iter()
+                        .rposition(|row| row.depth < r.depth)
+                {
+                    self.tree.cursor = Some(parent);
+                    self.tree.scroll.scroll_to_item(parent, ScrollStrategy::Top);
+                }
+            }
+            "enter" | "space" => {
+                let path = self.tree.rows[cur].path.clone();
+                self.tree.cursor = Some(cur);
+                if self.source.location() != path {
+                    self.open(path, None, cx);
+                }
+            }
+            "escape" => {
+                window.focus(&self.focus, cx);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     /// Panel width for a gallery `width`; zero when closed or the window is too narrow.
     pub(super) fn tree_width(&self, width: Pixels) -> Pixels {
         if !self.tree.open || width < px(480.) {
@@ -191,12 +279,14 @@ impl Viewer {
         let list = uniform_list(
             "folder-tree",
             self.tree.rows.len(),
-            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 let active = this.source.location();
+                let tree_focused = this.tree.focus.is_focused(window);
                 range
                     .map(|i| {
                         let r = &this.tree.rows[i];
                         let current = r.path == active;
+                        let focused_row = tree_focused && this.tree.cursor == Some(i);
                         let icon = if r.archive {
                             IconName::Archive
                         } else if r.expanded {
@@ -213,6 +303,7 @@ impl Viewer {
                                 ("Expand folder", IconName::ChevronRight)
                             };
                             material::icon_button(("tree-toggle", i), label, chevron, &p, false, cx)
+                                .aria_expanded(r.expanded)
                                 .w(px(24.))
                                 .h(px(24.))
                                 .on_click(cx.listener(move |v, _, _, cx| {
@@ -227,12 +318,23 @@ impl Viewer {
                         let path = r.path.clone();
                         h_flex()
                             .id(("tree-row", i))
+                            .role(gpui_kit::accesskit::Role::TreeItem)
+                            .aria_label(r.name.clone())
+                            .aria_selected(current)
+                            .aria_level(r.depth + 1)
+                            .when(r.expandable, |d| d.aria_expanded(r.expanded))
                             .h(px(32.))
                             .w_full()
                             .pl(px(4. + 16. * r.depth as f32))
                             .pr_2()
                             .gap_1()
                             .rounded_full()
+                            .border_2()
+                            .border_color(if focused_row {
+                                p.primary
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
                             .cursor_pointer()
                             .text_sm()
                             .when(current, |d| {
@@ -240,7 +342,8 @@ impl Viewer {
                                     .text_color(p.on_secondary_container)
                             })
                             .when(!current, |d| {
-                                d.text_color(p.on_surface_variant).hover(|s| s.bg(p.hover))
+                                d.text_color(p.on_surface_variant)
+                                    .hover(|s| s.bg(p.hover).text_color(p.on_hover))
                             })
                             .child(toggle)
                             .child(Icon::new(icon).size(px(18.)).flex_none())
@@ -253,7 +356,9 @@ impl Viewer {
                                     .when(current, |d| d.font_weight(FontWeight::MEDIUM))
                                     .child(r.name.clone()),
                             )
-                            .on_click(cx.listener(move |v, _, _, cx| {
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                v.tree.cursor = Some(i);
+                                window.focus(&v.tree.focus, cx);
                                 if v.source.location() != path {
                                     v.open(path.clone(), None, cx);
                                 }
@@ -266,6 +371,10 @@ impl Viewer {
         .size_full();
         div()
             .id("folder-tree-panel")
+            .role(gpui_kit::accesskit::Role::Tree)
+            .aria_label("Folders")
+            .track_focus(&self.tree.focus)
+            .on_key_down(cx.listener(Self::tree_key_down))
             .flex_none()
             .w(width)
             .h_full()

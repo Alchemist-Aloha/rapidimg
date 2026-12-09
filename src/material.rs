@@ -85,6 +85,7 @@ pub(crate) fn icon_button(
     action(id, fill, foreground, cx)
         .w(px(36.0))
         .icon(icon)
+        .toggled(selected)
         .tooltip(label)
         .accessibility_label(label)
 }
