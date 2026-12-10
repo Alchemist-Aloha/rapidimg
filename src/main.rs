@@ -3,26 +3,18 @@
 //! `main` parses the CLI, starts logging, the decode pool and the GPUI app, or runs the headless
 //! `--decode-check` canary used by CI and packaging.
 
-mod cache;
-mod config;
-mod decode;
 mod font;
 mod keys;
 mod material;
 mod palette;
-mod source;
 mod viewer;
 
 use gpui_kit::*;
+// The toolkit-free part lives in `rapidimg-core`; `crate::config` etc. keep resolving.
+use rapidimg_core::{cache, config, decode, since_start, source};
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: rapidimg [--gallery] [PATH]\n       rapidimg --decode-check FILE...\n\n  PATH  image, directory, or archive (.zip .cbz .tar[.gz|.zst|.xz] .7z .cb7)\n  --decode-check  decode every image (archives: every entry) without a window; exit 1 on failure\n";
-
-/// Milliseconds since `main` started, for `debug!` startup timings.
-pub fn since_start() -> u128 {
-    START.get().map_or(0, |t| t.elapsed().as_millis())
-}
-static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 /// Test harnesses (e.g. compositor workspace rules) can tag windows via `RAPIDIMG_TITLE_PREFIX`.
 pub fn title_prefix() -> &'static str {
@@ -43,7 +35,7 @@ fn decode_check(paths: &[PathBuf]) -> bool {
         for want in wants {
             let t = std::time::Instant::now();
             match decode::decode(bytes, name, want, &cfg, None, None) {
-                Ok(d) if d.width > 0 && d.bgra.len() == (d.width * d.height * 4) as usize => {
+                Ok(d) if d.width > 0 && d.pixels.len() == (d.width * d.height * 4) as usize => {
                     println!(
                         "ok    {label}  {}x{}  {} frame(s)  {:?}  {} ms",
                         d.width,
@@ -106,7 +98,7 @@ fn decode_check(paths: &[PathBuf]) -> bool {
 }
 
 fn main() {
-    START.get_or_init(std::time::Instant::now);
+    rapidimg_core::mark_start();
     // RUST_LOG overrides, e.g. RUST_LOG=rapidimg=debug for per-image decode timings.
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("rapidimg=info,warn"),

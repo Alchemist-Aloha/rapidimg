@@ -21,7 +21,7 @@ cargo run -- ~/Pictures/photo.jpg          # debug build
 cargo run --release -- --gallery ~/Pictures
 cargo fmt
 cargo clippy --all-targets -- -D warnings  # must be clean
-cargo test                                 # unit tests + real-file decode canary
+cargo test                                 # GPUI crate + rapidimg-core (default-members)
 cargo run --release -- --decode-check tests/fixtures/*.{jpg,png,heic,avif,jxl,raf}
 ```
 
@@ -30,7 +30,8 @@ Optional features: `--features system-libheif` (needs system libheif), `--featur
 ## Logging
 
 rapidimg uses the [`log`](https://docs.rs/log) facade with `env_logger` set up in `main`.
-Default filter: `rapidimg=info,warn`.
+Default filter: `rapidimg=info,warn`. env_logger matches targets by prefix, so `rapidimg`
+also covers `rapidimg_core::*`.
 
 ```sh
 RUST_LOG=rapidimg=debug rapidimg photo.raf   # per-image decode size/stage/timing, cancellations
@@ -51,8 +52,11 @@ never log file contents, EXIF GPS coordinates or other personal data at `info` o
 
 ## Tests
 
-- Unit tests live next to the code (`#[cfg(test)] mod tests`).
-- `decode::tests::decodes_fixtures` is the canary: real files in `tests/fixtures/`.
+- Unit tests live next to the code (`#[cfg(test)] mod tests`). The workspace's
+  `default-members` makes a plain `cargo test` run both crates.
+- `rapidimg-core` tests read fixtures from the root `tests/fixtures/` through
+  `env!("CARGO_MANIFEST_DIR")/../../tests/fixtures`.
+- `decode::tests::decodes_fixtures` (in `crates/core`) is the canary: real files in `tests/fixtures/`.
   Add a fixture (with provenance in `tests/fixtures/README.md`) when adding a format.
 - GPUI glob imports include GPUI's `test` macro: in test modules import items by name
   (`use super::{Viewer, fuzzy_score};`), not `use super::*`, in files that `use gpui_kit::*`.

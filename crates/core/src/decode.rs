@@ -1,5 +1,6 @@
 //! Magic-byte sniffing and dispatch to the fastest decoder per format.
-//! Every path ends in a BGRA8 buffer (GPUI's `RenderImage` layout).
+//! Every path ends in a straight (not premultiplied) RGBA8 buffer; a frontend whose textures
+//! take BGRA calls [`Decoded::to_bgra`] on the decode thread.
 
 use crate::config::{self, RawMode};
 use crate::source::is_raw_name;
@@ -30,8 +31,9 @@ pub struct ImageInfo {
 pub struct Decoded {
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
-    /// Display time of `bgra` for animations.
+    /// RGBA8 rows, or BGRA8 after [`Decoded::to_bgra`].
+    pub pixels: Vec<u8>,
+    /// Display time of `pixels` for animations.
     pub delay_ms: u32,
     /// Further animation frames (fully composited, same size), with their delays.
     pub more: Vec<(Vec<u8>, u32)>,
@@ -49,15 +51,20 @@ const MAX_PIXELS: u64 = 1 << 28;
 const MAX_ANIM_BYTES: usize = 1 << 30;
 
 impl Decoded {
-    /// All frames as `(bgra, delay_ms)`, first frame first.
+    /// All frames as `(pixels, delay_ms)`, first frame first.
     pub fn take_frames(&mut self) -> Vec<(Vec<u8>, u32)> {
-        let mut v = vec![(std::mem::take(&mut self.bgra), self.delay_ms)];
+        let mut v = vec![(std::mem::take(&mut self.pixels), self.delay_ms)];
         v.append(&mut self.more);
         v
     }
 
+    /// Swap R and B of every frame in place (GPUI's `RenderImage` is BGRA). Parallel.
+    pub fn to_bgra(&mut self) {
+        self.frames_mut().for_each(|f| rgba_to_bgra(f));
+    }
+
     fn frames_mut(&mut self) -> impl Iterator<Item = &mut Vec<u8>> {
-        std::iter::once(&mut self.bgra).chain(self.more.iter_mut().map(|f| &mut f.0))
+        std::iter::once(&mut self.pixels).chain(self.more.iter_mut().map(|f| &mut f.0))
     }
 
     /// Turn `(rgba, delay)` frames into an animated `Decoded` (frames beyond the memory cap are dropped).
@@ -246,8 +253,6 @@ fn decode_unguarded(
             d.full_width.get_or_insert(source_width);
         }
     }
-    // Resize channel-independent RGBA first; only swizzle the pixels we actually keep.
-    d.frames_mut().for_each(|f| rgba_to_bgra(f));
     Ok(d)
 }
 
@@ -266,7 +271,6 @@ fn thumbnail_unguarded(bytes: &[u8], name: &str, max_side: u32) -> Result<Decode
         decode_plain(bytes, fmt, false, true)?
     };
     limit_size(&mut d, max_side, true);
-    rgba_to_bgra(&mut d.bgra);
     Ok(d)
 }
 
@@ -274,7 +278,7 @@ fn rgba(width: u32, height: u32, rgba: Vec<u8>, format: &'static str) -> Decoded
     Decoded {
         width,
         height,
-        bgra: rgba,
+        pixels: rgba,
         delay_ms: 0,
         more: Vec::new(),
         info: ImageInfo {
@@ -1367,14 +1371,14 @@ mod tests {
         .unwrap();
         let thumb = thumbnail(&bytes, "a.gif", 256).unwrap();
         assert_eq!(full.more.len(), 1);
-        assert_eq!(thumb.bgra, full.bgra);
-        assert_ne!(thumb.bgra, full.more[0].0);
+        assert_eq!(thumb.pixels, full.pixels);
+        assert_ne!(thumb.pixels, full.more[0].0);
         assert!(thumb.more.is_empty());
     }
 
     #[test]
     fn screen_decode_keeps_source_width_and_resize_pixels() {
-        let bytes = include_bytes!("../tests/fixtures/pngsuite-rgb8.png");
+        let bytes = include_bytes!("../../../tests/fixtures/pngsuite-rgb8.png");
         let cfg = config::Config::default();
         let screen = decode(bytes, "rgb.png", Want::Fast, &cfg, None, Some((16, 16))).unwrap();
         let full = decode(bytes, "rgb.png", Want::Full, &cfg, None, Some((16, 16))).unwrap();
@@ -1384,8 +1388,8 @@ mod tests {
         );
         assert_eq!((full.width, full.height), (32, 32));
         assert_eq!(
-            screen.bgra,
-            resize(&full.bgra, 32, 32, 16, 16, false).unwrap()
+            screen.pixels,
+            resize(&full.pixels, 32, 32, 16, 16, false).unwrap()
         );
     }
 
@@ -1396,7 +1400,7 @@ mod tests {
         let mut d = img(600, 400);
         assert!(shrink_to_cover(&mut d, 256, 144));
         assert_eq!((d.width, d.height), (256, 171));
-        assert_eq!(d.bgra.len(), (256 * 171 * 4) as usize);
+        assert_eq!(d.pixels.len(), (256 * 171 * 4) as usize);
         assert_eq!(d.info.width, 600, "info keeps the source size");
         // Panorama: Fill needs the full height, so nothing to gain.
         let mut d = img(1000, 100);
@@ -1422,7 +1426,11 @@ mod tests {
 
     #[test]
     fn jxl_fast_path_matches_stream() {
-        let b = std::fs::read("tests/fixtures/lossy_64x48.jxl").unwrap();
+        let b = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/lossy_64x48.jxl"
+        ))
+        .unwrap();
         let img = jxl_oxide::JxlImage::builder()
             .read(Cursor::new(&b))
             .unwrap();
@@ -1440,7 +1448,11 @@ mod tests {
     fn libavif_matches_avif_decode() {
         // Size from the C header (libavif 1.4, 64-bit).
         assert_eq!(std::mem::size_of::<libavif::RgbImage>(), 64);
-        let b = std::fs::read("tests/fixtures/test_static.avif").unwrap();
+        let b = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/test_static.avif"
+        ))
+        .unwrap();
         let (w, h, px) = libavif::decode(&b).unwrap();
         let avif_decode::Image::Rgb8(i) = avif_decode::Decoder::from_avif(&b)
             .unwrap()
@@ -1472,7 +1484,11 @@ mod tests {
         assert_eq!(size_of::<libjxl::BasicInfo>(), 204);
         assert_eq!(size_of::<libjxl::ColorEncoding>(), 104);
         assert_eq!(size_of::<libjxl::PixelFormat>(), 24);
-        let b = std::fs::read("tests/fixtures/lossy_64x48.jxl").unwrap();
+        let b = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/lossy_64x48.jxl"
+        ))
+        .unwrap();
         let (w, h, px) = libjxl::decode(&b).unwrap();
         let img = jxl_oxide::JxlImage::builder()
             .read(Cursor::new(&b))
@@ -1530,7 +1546,11 @@ mod tests {
     /// CI canary: real files through the real decoders, end to end.
     #[test]
     fn svg_renders_to_size_with_straight_alpha() {
-        let b = std::fs::read("tests/fixtures/shapes.svg").unwrap();
+        let b = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/shapes.svg"
+        ))
+        .unwrap();
         let cfg = config::Config::default();
         // Rendered to cover the screen, and able to go larger on zoom.
         let f = decode(&b, "shapes.svg", Want::Fast, &cfg, None, Some((1280, 800))).unwrap();
@@ -1544,14 +1564,14 @@ mod tests {
             (d.info.width, d.info.height, d.info.format),
             (120, 80, "SVG")
         );
-        // Half-transparent green circle centre (90, 50) in BGRA: straight green, not darkened.
+        // Half-transparent green circle centre (90, 50) in RGBA: straight green, not darkened.
         let s = SVG_FULL as f32 / 120.;
         let (x, y) = ((90. * s) as usize, (50. * s) as usize);
         let i = (y * d.width as usize + x) * 4;
-        let p = &d.bgra[i..i + 4];
+        let p = &d.pixels[i..i + 4];
         assert!(p[1] > 150 && (120..=135).contains(&p[3]), "{p:?}");
         // Outside every shape: fully transparent.
-        assert_eq!(d.bgra[3], 0);
+        assert_eq!(d.pixels[3], 0);
         assert_eq!(thumbnail(&b, "shapes.svg", 96).unwrap().width, 96);
         // Detected by content when the name doesn't say.
         assert_eq!(sniff(&b, "noext"), Some(Fmt::Svg));
@@ -1560,7 +1580,7 @@ mod tests {
 
     #[test]
     fn decodes_fixtures() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         let cfg = config::Config::default();
         for (name, w, h) in [
             ("pngsuite-rgb8.png", 32, 32),
@@ -1576,14 +1596,14 @@ mod tests {
             let bytes = std::fs::read(dir.join(name)).unwrap();
             let d = decode(&bytes, name, Want::Fast, &cfg, None, None)
                 .unwrap_or_else(|e| panic!("{name}: {e:#}"));
-            assert_eq!(d.bgra.len(), (d.width * d.height * 4) as usize, "{name}");
+            assert_eq!(d.pixels.len(), (d.width * d.height * 4) as usize, "{name}");
             assert!(d.width > 0 && d.height > 0, "{name}");
             if w > 0 {
                 assert_eq!((d.width, d.height), (w, h), "{name}");
             }
             // Not a blank frame.
             assert!(
-                d.bgra.chunks(4).any(|p| p[..3] != d.bgra[..3]),
+                d.pixels.chunks(4).any(|p| p[..3] != d.pixels[..3]),
                 "{name} decoded to a flat image"
             );
             let t = thumbnail(&bytes, name, 128).unwrap();
@@ -1617,7 +1637,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(decoded.bgra, [75, 50, 25, 255]);
+        assert_eq!(decoded.pixels, [25, 50, 75, 255]);
         assert!(decoded.more.is_empty());
     }
 
@@ -1652,9 +1672,13 @@ mod tests {
             let d = decode(&bytes, name, Want::Fast, &cfg, None, None).unwrap();
             assert_eq!((d.width, d.height, d.more.len()), (4, 2, 1), "{name}");
             assert_eq!(d.delay_ms, 50, "{name}");
-            // BGRA: first frame red (B=0,R=255), second blue.
-            assert_eq!(&d.bgra[..4], &[0, 0, 255, 255], "{name}");
-            assert_eq!(&d.more[0].0[..4], &[255, 0, 0, 255], "{name}");
+            // RGBA: first frame red, second blue.
+            assert_eq!(&d.pixels[..4], &[255, 0, 0, 255], "{name}");
+            assert_eq!(&d.more[0].0[..4], &[0, 0, 255, 255], "{name}");
+            let mut b = decode(&bytes, name, Want::Fast, &cfg, None, None).unwrap();
+            b.to_bgra();
+            assert_eq!(&b.pixels[..4], &[0, 0, 255, 255], "{name}");
+            assert_eq!(&b.more[0].0[..4], &[255, 0, 0, 255], "{name}");
             // Thumbnails keep only the first frame.
             assert!(thumbnail(&bytes, name, 64).unwrap().more.is_empty());
         }
@@ -1682,7 +1706,11 @@ mod timings {
 
     #[test]
     fn jpeg_wider_than_16384_is_downscaled() {
-        let b = std::fs::read("tests/fixtures/pano-20000x8.jpg").unwrap();
+        let b = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/pano-20000x8.jpg"
+        ))
+        .unwrap();
         let cfg = crate::config::Config::default();
         let d = super::decode(&b, "pano.jpg", super::Want::Fast, &cfg, None, None).unwrap();
         assert_eq!((d.width, d.height), (super::MAX_TEXTURE, 7));
@@ -1715,12 +1743,16 @@ mod timings {
     #[ignore]
     fn screen_copy_bench() {
         let cfg = crate::config::Config::default();
-        let b = std::fs::read("tests/fixtures/synthetic-plasma-24mp.jpg").unwrap();
+        let b = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/synthetic-plasma-24mp.jpg"
+        ))
+        .unwrap();
         let d = super::decode(&b, "x.jpg", super::Want::Fast, &cfg, None, None).unwrap();
         let mut v: Vec<_> = (0..25)
             .map(|_| {
                 let t = std::time::Instant::now();
-                super::resize(&d.bgra, d.width, d.height, 2560, 1707, false).unwrap();
+                super::resize(&d.pixels, d.width, d.height, 2560, 1707, false).unwrap();
                 t.elapsed()
             })
             .collect();
@@ -1733,7 +1765,11 @@ mod timings {
     fn timings() {
         let cfg = crate::config::Config::default();
         for f in ["jpg", "webp", "avif", "jxl", "heic"] {
-            let b = std::fs::read(format!("tests/fixtures/synthetic-plasma-24mp.{f}")).unwrap();
+            let b = std::fs::read(format!(
+                "{}/../../tests/fixtures/synthetic-plasma-24mp.{f}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
             let name = format!("x.{f}");
             let t = std::time::Instant::now();
             let full = super::decode(&b, &name, super::Want::Fast, &cfg, None, None).unwrap();
@@ -1751,7 +1787,7 @@ mod timings {
                 eprintln!("      screen copy 24 MP -> 2560 wide {:.2?}", t.elapsed());
                 for fast in [false, true] {
                     let t = std::time::Instant::now();
-                    super::resize(&full.bgra, full.width, full.height, 256, 171, fast).unwrap();
+                    super::resize(&full.pixels, full.width, full.height, 256, 171, fast).unwrap();
                     eprintln!(
                         "      resize 24 MP -> 256 (fast: {fast}) {:.2?}",
                         t.elapsed()

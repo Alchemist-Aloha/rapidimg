@@ -1,22 +1,36 @@
 # Architecture
 
-rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Everything slow
-(file I/O, decoding, archive reads, folder scans) runs off the UI thread.
+rapidimg is a Cargo workspace of two crates. Everything slow (file I/O, decoding, archive
+reads, folder scans) runs off the UI thread.
+
+- `crates/core` (`rapidimg-core`): no UI toolkit. Config, sources, decoders, the byte LRU and
+  the launch path. Its pixels are straight RGBA8; any frontend links it.
+- the root crate (`rapidimg`): the GPUI frontend, one window and one view (`Viewer`).
+  It re-imports the core modules at the crate root (`use rapidimg_core::{cache, config, …}`),
+  so `crate::decode` and friends still resolve inside it.
+
+Porting to another toolkit means writing a new frontend crate against `rapidimg-core`:
+`launch::prepare` on a worker thread while the window system starts, then
+`launch::decode_entry` per navigation, and upload `Decoded::pixels` in the order the
+toolkit takes (GPUI calls `Decoded::to_bgra` on the pool first). The scheduler (prefetch,
+cancellation, epochs), theming, keymap and UI stay in the GPUI crate.
 
 ## Module map
 
 | Module | Owns | Talks to |
 | --- | --- | --- |
 | `main.rs` | CLI, logging init, decode thread pool, GPUI app/window, `--decode-check` canary | everything |
+| `core::lib` | `mark_start` / `since_start` startup clock | — |
+| `core::launch` | `prepare` (path → source, listing, first decode), `decode_entry` with its `decoded … in N ms` log line, `entry_key`, `priority_entry`, `sort_listing` | `config`, `decode`, `source` |
 | `viewer.rs` | View state, scheduler (request/prefetch/cancel), texture cache, rendering, input actions | all modules |
-| `source.rs` | `MediaSource` trait, `DirSource`, `ArchiveSource`, sorting, folder-tree listing (`tree_children`, `tree_root`) and folder-jump walk (`neighbor_container`) | `config` |
-| `decode.rs` | Magic-byte sniffing, per-format decoders, EXIF, orientation, resize, animation frames | `config`, `source` |
-| `cache.rs` | `ByteLru`: byte-bounded LRU with pinning, returns evicted values | — |
+| `core::source` | `MediaSource` trait, `DirSource`, `ArchiveSource`, sorting, folder-tree listing (`tree_children`, `tree_root`) and folder-jump walk (`neighbor_container`) | `config` |
+| `core::decode` | Magic-byte sniffing, per-format decoders, EXIF, orientation, resize, animation frames | `config`, `source` |
+| `core::cache` | `ByteLru`: byte-bounded LRU with pinning, returns evicted values | — |
 | `palette.rs` | Color schemes (Noctalia, KDE `kdeglobals`, GNOME, built-ins), Material 3 role mapping, gpui-kit theme push | `config` |
 | `font.rs` | UI font (`UiFont` global: family + rem size) from Noctalia, KDE, GNOME (portal) or the config | `config`, `palette` |
 | `material.rs` | Material 3 button variants, tonal toolbar, dialog and section primitives | `palette`, gpui-kit |
 | `keys.rs` | Actions (`actions!`), default keymap, `[keys]` overrides, key contexts, rebinding | `config` |
-| `config.rs` | `rapidimg.toml` schema with defaults, `read`, comment-preserving `write` (`toml_edit`) | — |
+| `core::config` | `rapidimg.toml` schema with defaults, `read`, comment-preserving `write` (`toml_edit`) | — |
 
 ## Startup
 
@@ -115,9 +129,10 @@ rapidimg is one binary crate with one GPUI window and one view (`Viewer`). Every
 3. EXIF via `kamadak-exif` fills the HUD and gives orientation; applied for formats whose
    decoders don't already orient (JPEG/PNG/WebP/TIFF…, not HEIF/JXL/RAW display output).
 4. `limit_size` downsamples anything over `MAX_TEXTURE` (16384 px) once.
-5. RGBA → BGRA in place (GPUI `RenderImage` is BGRA), after any display-copy resize.
-6. `Want::Fast` navigation and prefetch shrink native RGBA to cover the screen before the
-   BGRA swizzle, so only the retained pixels get converted. `Decoded::full_width` carries
+5. The core returns RGBA. The GPUI frontend swaps to BGRA in place on the pool
+   (`Decoded::to_bgra`; GPUI `RenderImage` is BGRA), after any display-copy resize, so only
+   the retained pixels get converted.
+6. `Want::Fast` navigation and prefetch shrink native RGBA to cover the screen. `Decoded::full_width` carries
    the source width when the result is smaller.
 
 SVG/SVGZ: `decode_svg` renders with resvg (system fonts loaded once into a shared fontdb).
@@ -259,7 +274,7 @@ size and the root `font_family` from the global.
   pixel buffers are capped at `decode::MAX_PIXELS` (2^28) before decoding where the decoder
   allows it, and archive entry buffers reserve at most 64 MiB up front (`source::entry_buf`).
 - Every `RenderImage` that leaves the cache or the view is passed to `window.drop_image`.
-- Cache keys are built only by `Viewer::key`.
+- Cache keys are built only by `Viewer::key` (through `launch::entry_key`).
 - Decode results are matched to the screen by cache key, never by index: a folder scan or
   rescan can reorder entries while a job is in flight. Index-keyed thumbnails are dropped
   whenever the listing changes.

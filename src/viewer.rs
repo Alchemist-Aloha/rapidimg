@@ -31,6 +31,7 @@ use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use rapidimg_core::launch::{self, entry_key, priority_entry, sort_listing};
 use settings::SettingsState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1529,7 +1530,10 @@ impl Viewer {
                 .and_then(|b| decode::thumbnail(&b, &entry.name, THUMB))
                 .inspect_err(|e| log::warn!("thumbnail failed: {}: {e:#}", entry.name))
                 .ok()
-                .and_then(|mut d| to_render(d.width, d.height, d.take_frames()));
+                .and_then(|mut d| {
+                    d.to_bgra();
+                    to_render(d.width, d.height, d.take_frames())
+                });
             let _ = tx.unbounded_send(Msg::Thumb {
                 generation,
                 idx,
@@ -2434,45 +2438,28 @@ fn decode_entry(
     cancel: Option<flashraw::CancelToken>,
     screen: Option<(u32, u32)>,
 ) -> (Option<Tex>, Option<String>) {
-    let t = std::time::Instant::now();
-    let res = src
-        .read_bytes(entry)
-        .and_then(|b| decode::decode(&b, &entry.name, want, cfg, cancel, screen));
-    match res {
-        Ok(mut d) => {
-            let source_w = d.full_width.unwrap_or(d.width);
-            log::debug!(
-                "decoded {} {}x{} {:?} in {} ms",
-                entry.name,
-                d.width,
-                d.height,
-                d.stage,
-                t.elapsed().as_millis()
-            );
-            match to_render(d.width, d.height, d.take_frames()) {
-                Some(img) => (
-                    Some(Tex {
-                        img,
-                        info: Arc::new(d.info),
-                        stage: d.stage,
-                        source_w,
-                    }),
-                    None,
-                ),
-                None => (None, Some(format!("{}: bad pixel buffer", entry.name))),
-            }
-        }
-        Err(e)
-            if e.downcast_ref::<flashraw::Error>()
-                .is_some_and(|e| matches!(e, flashraw::Error::Cancelled)) =>
-        {
-            log::debug!("cancelled full RAW development of {}", entry.name);
-            (None, None)
-        }
-        Err(e) => {
-            log::warn!("decode failed: {}: {e:#}", entry.name);
-            (None, Some(format!("{}: {e:#}", entry.name)))
-        }
+    match launch::decode_entry(src, entry, want, cfg, cancel, screen) {
+        Ok(Some(d)) => tex_of(d, &entry.name),
+        Ok(None) => (None, None),
+        Err(e) => (None, Some(e)),
+    }
+}
+
+/// RGBA decode -> BGRA texture. Runs on the pool.
+fn tex_of(mut d: decode::Decoded, name: &str) -> (Option<Tex>, Option<String>) {
+    let source_w = d.full_width.unwrap_or(d.width);
+    d.to_bgra();
+    match to_render(d.width, d.height, d.take_frames()) {
+        Some(img) => (
+            Some(Tex {
+                img,
+                info: Arc::new(d.info),
+                stage: d.stage,
+                source_w,
+            }),
+            None,
+        ),
+        None => (None, Some(format!("{name}: bad pixel buffer"))),
     }
 }
 
@@ -2485,40 +2472,6 @@ fn past_dead_zone(anchor: &mut Option<Point<Pixels>>, pos: Point<Pixels>) -> boo
         *anchor = None;
     }
     past
-}
-
-/// Cache key of `name` in the source at `location` (see `Viewer::key`).
-fn entry_key(location: &std::path::Path, name: &str) -> String {
-    format!("{}\0{}", location.display(), name)
-}
-
-/// For an image file (not an archive): its folder and its own entry, so it can be shown before
-/// the folder scan. Blocking metadata calls.
-fn priority_entry(path: &Path) -> Option<(PathBuf, MediaEntry)> {
-    if !path.is_file() {
-        return None;
-    }
-    let canon = std::fs::canonicalize(path)
-        .inspect_err(|e| log::debug!("can't canonicalize {}: {e}", path.display()))
-        .ok()?;
-    if source::is_archive_path(&canon) {
-        return None;
-    }
-    let name = canon.file_name()?.to_string_lossy().into_owned();
-    let md = std::fs::metadata(&canon)
-        .inspect_err(|e| log::debug!("no metadata for {}: {e}", canon.display()))
-        .ok();
-    let entry = MediaEntry {
-        name,
-        size: md.as_ref().map_or(0, |m| m.len()),
-        modified: md.as_ref().and_then(|m| m.modified().ok()),
-        created: md.and_then(|m| m.created().ok()),
-    };
-    Some((canon.parent().map(PathBuf::from).unwrap_or_default(), entry))
-}
-
-fn sort_listing(entries: &mut [MediaEntry], cfg: &Config) {
-    source::sort_entries(entries, cfg.general.sort_by, cfg.general.sort_descending);
 }
 
 struct Initial {
@@ -2562,28 +2515,16 @@ pub fn boot(
 }
 
 fn prepare_image(path: &Path, cfg: &Config) -> anyhow::Result<Initial> {
-    let (source, entries, scan_pending) = match priority_entry(path) {
-        Some((dir, entry)) => (
-            Arc::new(DirSource::new(dir)) as Arc<dyn MediaSource>,
-            vec![entry],
-            true,
-        ),
-        None => {
-            let mut opened = source::open_location(path, cfg.general.include_archives)?;
-            sort_listing(&mut opened.entries, cfg);
-            (opened.source, opened.entries, false)
-        }
-    };
-    let image = entries
-        .first()
-        // shortcut: no window yet, so the first image decodes at source resolution; it is
-        // still correct, just a larger texture. Persist the last screen size to shrink it too.
-        .map(|entry| decode_entry(source.as_ref(), entry, Want::Fast, cfg, None, None));
+    let i = launch::prepare(path, cfg)?;
+    let image = i.image.map(|r| match r {
+        Ok(d) => tex_of(d, &i.entries[0].name),
+        Err(e) => (None, Some(e)),
+    });
     Ok(Initial {
-        source,
-        entries,
+        source: i.source,
+        entries: i.entries,
         image,
-        scan_pending,
+        scan_pending: i.scan_pending,
     })
 }
 

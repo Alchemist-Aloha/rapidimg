@@ -3,6 +3,17 @@
 Short records of choices that differ from `specs.md` or that a future reader would question.
 Newest first. Add an entry whenever you deviate from the spec or pick between real options.
 
+## 2026-12-10: Toolkit-free core crate; RGBA out of the decoders
+
+To port rapidimg to other toolkits (egui, NSH), config, sources, decoders, the byte LRU and the
+launch path moved to `crates/core` (`rapidimg-core`), which has no GPUI dependency. Decoders now
+end in straight RGBA, the order egui and NSH take, and the GPUI frontend swaps to BGRA on the
+pool (`Decoded::to_bgra`) at the same point in the pipeline as before, so its cost and the
+"swizzle only retained pixels" property are unchanged. Not chosen: a pixel-order parameter on
+`decode` (more call-site churn for the same work), or moving the prefetch scheduler into the
+core now. The scheduler is written against GPUI's executor, entities and `RenderImage`;
+extracting it is worth doing once a second frontend needs prefetch, not before.
+
 ## 2026-12-09: Folder jumps follow the folder tree's pre-order
 
 The spec jumps to the next sibling directory. Sibling-only jumps skipped a folder's own
