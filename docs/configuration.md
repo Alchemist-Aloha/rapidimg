@@ -48,7 +48,7 @@ Every key is optional.
 | `raw.white_balance` | `"camera"` | `camera`, `auto`, `daylight` |
 | `raw.color_space` | `"srgb"` | `srgb`, `display_p3` |
 | `raw.auto_decode_on_zoom` | `true` | Develop the full RAW at once when zooming past 100% |
-| `heif.prefer_10bit` | `true` | Decode 10-bit HEIF at 16 bits and round to 8 (instead of in-decoder truncation) |
+| `heif.prefer_10bit` | `true` | No effect; still accepted. 10-bit HEIF always decodes straight to rounded 8 bits |
 | `theme.source` | `"noctalia"` | Color scheme, see [Color schemes](#color-schemes) |
 | `theme.mode` | `"auto"` | `auto` (scheme's own mode, then portal color-scheme), `dark`, `light` |
 | `theme.noctalia_config_dir` | `""` | Override; else `$NOCTALIA_CONFIG_HOME`, else `~/.config/noctalia` |

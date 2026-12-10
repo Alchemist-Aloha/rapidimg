@@ -22,81 +22,6 @@ pub fn title_prefix() -> &'static str {
     P.get_or_init(|| std::env::var("RAPIDIMG_TITLE_PREFIX").unwrap_or_default())
 }
 
-/// Headless canary for packaged builds: real files through the real decoders, no GPU or display.
-fn decode_check(paths: &[PathBuf]) -> bool {
-    use source::MediaSource;
-    let cfg = config::Config::default();
-    let ok = std::cell::Cell::new(true);
-    let check = |label: String, bytes: &[u8], name: &str| {
-        let mut wants = vec![decode::Want::Fast];
-        if source::is_raw_name(name) {
-            wants.push(decode::Want::Full);
-        }
-        for want in wants {
-            let t = std::time::Instant::now();
-            match decode::decode(bytes, name, want, &cfg, None, None) {
-                Ok(d) if d.width > 0 && d.pixels.len() == (d.width * d.height * 4) as usize => {
-                    println!(
-                        "ok    {label}  {}x{}  {} frame(s)  {:?}  {} ms",
-                        d.width,
-                        d.height,
-                        1 + d.more.len(),
-                        d.stage,
-                        t.elapsed().as_millis()
-                    )
-                }
-                Ok(_) => {
-                    ok.set(false);
-                    println!("FAIL  {label}  empty or malformed pixel buffer");
-                }
-                Err(e) => {
-                    ok.set(false);
-                    println!("FAIL  {label}  {e:#}");
-                }
-            }
-        }
-    };
-    for p in paths {
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if source::is_archive_path(p) {
-            let entries = source::ArchiveSource::open(p).and_then(|a| Ok((a.list_entries()?, a)));
-            match entries {
-                Ok((entries, a)) if !entries.is_empty() => {
-                    for e in entries {
-                        match a.read_bytes(&e) {
-                            Ok(b) => check(format!("{name}!{}", e.name), &b, &e.name),
-                            Err(err) => {
-                                ok.set(false);
-                                println!("FAIL  {name}!{}  {err:#}", e.name);
-                            }
-                        }
-                    }
-                }
-                Ok(_) => {
-                    ok.set(false);
-                    println!("FAIL  {name}  no images in archive");
-                }
-                Err(e) => {
-                    ok.set(false);
-                    println!("FAIL  {name}  {e:#}");
-                }
-            }
-        } else {
-            match std::fs::read(p) {
-                Ok(b) => check(name.clone(), &b, &name),
-                Err(e) => {
-                    ok.set(false);
-                    println!("FAIL  {name}  {e}");
-                }
-            }
-        }
-    }
-    ok.get()
-}
-
 fn main() {
     rapidimg_core::mark_start();
     // RUST_LOG overrides, e.g. RUST_LOG=rapidimg=debug for per-image decode timings.
@@ -108,11 +33,15 @@ fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|a| a == "--decode-check") {
         let paths: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
-        std::process::exit(if !paths.is_empty() && decode_check(&paths) {
-            0
-        } else {
-            1
-        });
+        std::process::exit(
+            if !paths.is_empty()
+                && rapidimg_core::launch::decode_check(&paths, |line| println!("{line}"))
+            {
+                0
+            } else {
+                1
+            },
+        );
     }
     let mut gallery = false;
     let mut path = None;

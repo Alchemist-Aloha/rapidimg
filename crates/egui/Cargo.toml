@@ -2,7 +2,7 @@
 name = "rapidimg-egui"
 version = "0.3.0"
 edition = "2024"
-description = "Minimal egui frontend of rapidimg (benchmark and porting reference)"
+description = "egui frontend of rapidimg: the GPUI viewer's behavior on eframe/glow"
 license = "MIT"
 publish = false
 
@@ -13,14 +13,28 @@ default = ["glow", "codecs"]
 glow = ["eframe/glow"]
 wgpu = ["eframe/wgpu"]
 # The same C-library decoders as the GPUI build.
-codecs = ["rapidimg-core/libwebp", "rapidimg-core/libjxl", "rapidimg-core/libavif"]
+codecs = [
+  "rapidimg-core/libwebp",
+  "rapidimg-core/libjxl",
+  "rapidimg-core/libavif",
+  "rapidimg-core/system-libheif",
+]
 
 [dependencies]
 rapidimg-core = { path = "../core" }
-# No default fonts, accesskit, clipboard or X11: nothing here draws text, and fewer
-# subsystems start before the first frame.
-eframe = { version = "0.38", default-features = false, features = ["wayland"] }
+# Text (default fonts as the fallback) and AccessKit; no X11 or clipboard.
+eframe = { version = "0.38", default-features = false, features = ["wayland", "default_fonts", "accesskit"] }
 rayon = "1.12"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 anyhow = "1"
+# Same versions as the GPUI frontend and the core (already in the build).
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
+futures = "0.3"
+notify = { version = "9", default-features = false }
+trash = "5"
+flashraw = "0.7"
+dirs = "7"
+serde = "1"
+# Icons (Lucide SVGs, as gpui-kit draws them) and system font lookup (`resvg::usvg::fontdb`).
+resvg = { version = "0.49", default-features = false, features = ["system-fonts", "memmap-fonts"] }

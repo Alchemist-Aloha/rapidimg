@@ -12,7 +12,9 @@ members = ["crates/core", "crates/egui", "crates/nsh", "tools/firstframe"]
 default-members = [".", "crates/core"]
 
 [features]
-default = ["libwebp", "libjxl", "libavif"]
+default = ["libwebp", "libjxl", "libavif", "system-libheif"]
+# Large single-picture HEIF through the system libheif + libde265 on all cores; heic-rs
+# keeps grids (phone photos) and is the fallback.
 system-libheif = ["rapidimg-core/system-libheif"]
 unrar = ["rapidimg-core/unrar"]
 # Still WebP through libwebp (vendored C, linked statically).
@@ -52,7 +54,7 @@ strip = "symbols"
 maintainer = "AlchemistAloha"
 section = "graphics"
 priority = "optional"
-depends = "$auto, libwayland-client0, libvulkan1, libxkbcommon0, libfontconfig1"
+depends = "$auto, libwayland-client0, libvulkan1, libxkbcommon0, libfontconfig1, libheif-plugin-libde265"
 assets = [
   ["target/release/rapidimg", "usr/bin/", "755"],
   ["packaging/rapidimg.desktop", "usr/share/applications/", "644"],

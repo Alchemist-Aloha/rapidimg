@@ -1,9 +1,9 @@
 //! Settings dialog: Material navigation rail, scrollable preference pages, and key capture.
 
-use super::{SORTS, Viewer, human_size};
+use super::Viewer;
 use crate::config::{
-    self, Boundary, Config, DisplaySize, DockSide, InfoStyle, LaunchView, MemoryAggressiveness,
-    OverlayTrigger, ScrollAction, ThemeMode, ToolbarShow,
+    self, Boundary, Config, InfoStyle, LaunchView, MemoryAggressiveness, OverlayTrigger,
+    ScrollAction, ThemeMode, ToolbarShow,
 };
 use crate::keys::{self, OpenSettings};
 use crate::material::{self, Emphasis};
@@ -13,42 +13,8 @@ use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-
-/// Background opacity choices in percent (toolbar and floating Information).
-const OPACITIES: &[(u8, &str)] = &[(100, "Opaque"), (90, "90%"), (80, "80%"), (70, "70%")];
-
-const FULL_RES_DELAYS: &[(u64, &str)] = &[
-    (0, "Only when zooming in"),
-    (500, "After 0.5 s on an image"),
-    (1000, "After 1 s on an image"),
-    (2000, "After 2 s on an image"),
-    (5000, "After 5 s on an image"),
-];
-
-const SIDES: &[(DockSide, &str)] = &[
-    (DockSide::Right, "Right"),
-    (DockSide::Left, "Left"),
-    (DockSide::Top, "Top"),
-    (DockSide::Bottom, "Bottom"),
-];
-
-const SIZES: &[(DisplaySize, &str)] = &[
-    (DisplaySize::Shrink, "Fit (no upscale)"),
-    (DisplaySize::Fit, "Fit"),
-    (DisplaySize::FitWidth, "Fit width"),
-    (DisplaySize::FitHeight, "Fit height"),
-    (DisplaySize::Fill, "Fill"),
-    (DisplaySize::Actual, "100%"),
-];
-
-/// `toggle_info` -> `Toggle info`
-pub(super) fn action_label(name: &str) -> String {
-    let s = name.replace('_', " ");
-    let mut c = s.chars();
-    c.next()
-        .map(|f| f.to_uppercase().chain(c).collect())
-        .unwrap_or_default()
-}
+use rapidimg_core::keymap::action_label;
+use rapidimg_core::ui::{FULL_RES_DELAYS, OPACITIES, SIDES, SIZES, SORTS, human_size};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Page {
@@ -753,7 +719,7 @@ impl Viewer {
             f.detail("Select a binding, then press the new key. Reset restores the defaults.")
                 .pb_2(),
         );
-        for (n, (name, _)) in keys::default_keys().into_iter().enumerate() {
+        for (n, &(name, _)) in rapidimg_core::keymap::DEFAULT_KEYS.iter().enumerate() {
             let capturing = st
                 .capture
                 .as_ref()

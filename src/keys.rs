@@ -1,5 +1,6 @@
-//! Default keybindings, overridable per action from `[keys]` in rapidimg.toml. [`bind`] can run
-//! again after a config reload or a rebind on the settings page.
+//! GPUI keybindings: the shared defaults of [`rapidimg_core::keymap`] plus `[keys]` overrides
+//! from rapidimg.toml. [`bind`] can run again after a config reload or a rebind on the
+//! settings page.
 
 use crate::config::Config;
 use gpui_kit::{Action, App, KeyBinding, actions};
@@ -51,71 +52,47 @@ pub const SETTINGS_CONTEXT: &str = "RapidImgSettings";
 /// Bound to nothing, so the next key reaches the settings page's key-down listener.
 pub const CAPTURE_CONTEXT: &str = "RapidImgCapture";
 
-fn defaults() -> Vec<(&'static str, Box<dyn Action>, &'static [&'static str])> {
-    vec![
-        ("next", Box::new(Next), &["right", "l", "space", "pagedown"]),
-        (
-            "prev",
-            Box::new(Prev),
-            &["left", "h", "backspace", "pageup"],
-        ),
-        ("first", Box::new(First), &["home", "g g"]),
-        ("last", Box::new(Last), &["end", "shift-g"]),
-        ("next_folder", Box::new(NextFolder), &["]", "shift-right"]),
-        ("prev_folder", Box::new(PrevFolder), &["[", "shift-left"]),
-        (
-            "zoom_in",
-            Box::new(ZoomIn),
-            &["+", "shift-+", "=", "shift-="],
-        ),
-        (
-            "zoom_out",
-            Box::new(ZoomOut),
-            &["-", "_", "shift-_", "shift--"],
-        ),
-        ("fit", Box::new(Fit), &["f"]),
-        ("actual", Box::new(Actual), &["1", "0"]),
-        ("pan_left", Box::new(PanLeft), &["a", "ctrl-left"]),
-        ("pan_right", Box::new(PanRight), &["d", "ctrl-right"]),
-        ("pan_up", Box::new(PanUp), &["w", "ctrl-up"]),
-        ("pan_down", Box::new(PanDown), &["s", "ctrl-down"]),
-        ("rotate_cw", Box::new(RotateCw), &["r"]),
-        ("rotate_ccw", Box::new(RotateCcw), &["shift-r"]),
-        ("flip_h", Box::new(FlipH), &["x"]),
-        ("flip_v", Box::new(FlipV), &["y"]),
-        ("toggle_raw", Box::new(ToggleRaw), &["shift-e"]),
-        ("toggle_gallery", Box::new(ToggleGallery), &["g", "tab"]),
-        ("toggle_info", Box::new(ToggleInfo), &["i"]),
-        ("toggle_pill", Box::new(TogglePill), &["b"]),
-        ("fullscreen", Box::new(Fullscreen), &["f11"]),
-        ("trash", Box::new(Trash), &["delete"]),
-        ("undo", Box::new(Undo), &["ctrl-z", "u"]),
-        ("quit", Box::new(Quit), &["q"]),
-        ("escape", Box::new(Escape), &["escape"]),
-        ("palette", Box::new(OpenPalette), &["ctrl-p"]),
-        ("move_up", Box::new(MoveUp), &["up", "k"]),
-        ("move_down", Box::new(MoveDown), &["down", "j"]),
-        ("confirm", Box::new(Confirm), &["enter"]),
-        ("settings", Box::new(OpenSettings), &["ctrl-,"]),
-        ("focus_tree", Box::new(FocusTree), &["f6", "shift-tab"]),
-    ]
+/// The GPUI action for a [`rapidimg_core::keymap::DEFAULT_KEYS`] name.
+fn action(name: &str) -> Option<Box<dyn Action>> {
+    Some(match name {
+        "next" => Box::new(Next),
+        "prev" => Box::new(Prev),
+        "first" => Box::new(First),
+        "last" => Box::new(Last),
+        "next_folder" => Box::new(NextFolder),
+        "prev_folder" => Box::new(PrevFolder),
+        "zoom_in" => Box::new(ZoomIn),
+        "zoom_out" => Box::new(ZoomOut),
+        "fit" => Box::new(Fit),
+        "actual" => Box::new(Actual),
+        "pan_left" => Box::new(PanLeft),
+        "pan_right" => Box::new(PanRight),
+        "pan_up" => Box::new(PanUp),
+        "pan_down" => Box::new(PanDown),
+        "rotate_cw" => Box::new(RotateCw),
+        "rotate_ccw" => Box::new(RotateCcw),
+        "flip_h" => Box::new(FlipH),
+        "flip_v" => Box::new(FlipV),
+        "toggle_raw" => Box::new(ToggleRaw),
+        "toggle_gallery" => Box::new(ToggleGallery),
+        "toggle_info" => Box::new(ToggleInfo),
+        "toggle_pill" => Box::new(TogglePill),
+        "fullscreen" => Box::new(Fullscreen),
+        "trash" => Box::new(Trash),
+        "undo" => Box::new(Undo),
+        "quit" => Box::new(Quit),
+        "escape" => Box::new(Escape),
+        "palette" => Box::new(OpenPalette),
+        "move_up" => Box::new(MoveUp),
+        "move_down" => Box::new(MoveDown),
+        "confirm" => Box::new(Confirm),
+        "settings" => Box::new(OpenSettings),
+        "focus_tree" => Box::new(FocusTree),
+        _ => return None,
+    })
 }
 
-/// Action names and their default keystrokes, in display order (for the settings page).
-pub fn default_keys() -> Vec<(&'static str, &'static [&'static str])> {
-    defaults().into_iter().map(|(n, _, k)| (n, k)).collect()
-}
-
-/// The keystrokes `name` is bound to under `cfg`.
-pub fn keys_for<'a>(cfg: &'a Config, name: &str) -> Vec<&'a str> {
-    match cfg.keys.get(name) {
-        Some(custom) => custom.iter().map(String::as_str).collect(),
-        None => default_keys()
-            .into_iter()
-            .find(|d| d.0 == name)
-            .map_or_else(Vec::new, |d| d.1.to_vec()),
-    }
-}
+pub use rapidimg_core::keymap::keys_for;
 
 /// Replace all keybindings with the defaults plus `cfg.keys` overrides.
 pub fn bind(cfg: &Config, cx: &mut App) {
@@ -139,14 +116,12 @@ pub fn bind(cfg: &Config, cx: &mut App) {
         Ok(b) => bindings.push(b),
         Err(e) => log::error!("invalid keystroke {ks:?}: {e}"),
     };
-    for (name, action, keys) in defaults() {
-        match cfg.keys.get(name) {
-            Some(custom) => custom
-                .iter()
-                .for_each(|k| push(k, action.boxed_clone(), CONTEXT, cx)),
-            None => keys
-                .iter()
-                .for_each(|k| push(k, action.boxed_clone(), CONTEXT, cx)),
+    for &(name, _) in rapidimg_core::keymap::DEFAULT_KEYS {
+        let Some(action) = action(name) else {
+            continue;
+        };
+        for k in keys_for(cfg, name) {
+            push(k, action.boxed_clone(), CONTEXT, cx);
         }
     }
     // While the jump palette is open, only these keys are commands; everything else is typed.

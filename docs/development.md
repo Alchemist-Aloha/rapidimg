@@ -25,7 +25,10 @@ cargo test                                 # GPUI crate + rapidimg-core (default
 cargo run --release -- --decode-check tests/fixtures/*.{jpg,png,heic,avif,jxl,raf}
 ```
 
-Optional features: `--features system-libheif` (needs system libheif), `--features unrar`.
+Default features link system libraries: `libjxl`, `libavif` and `system-libheif` (libheif ≥ 1.21
+with its libde265 plugin; Debian/Ubuntu `libheif-dev libheif-plugin-libde265`). Turn one off
+with `--no-default-features --features …`; each falls back to a pure-Rust decoder. Optional:
+`--features unrar`.
 
 ## Logging
 
@@ -84,11 +87,12 @@ never log file contents, EXIF GPS coordinates or other personal data at `info` o
 
 ## Alternative frontends
 
-`crates/egui` (`rapidimg-egui`) and `crates/nsh` (`rapidimg-nsh`) are minimal frontends over
+`crates/egui` (`rapidimg-egui`) is the GPUI viewer ported to egui 0.38 / eframe with the same
+behavior, CLI and config. `crates/nsh` (`rapidimg-nsh`) is a minimal frontend over
 `rapidimg-core`: one image fitted to the window, arrow keys / Space / Backspace / Page keys to
-step through the folder or archive, Escape or Q to quit. No gallery, zoom, prefetch, theming
-or settings; they read the same `rapidimg.toml` for decoder and sort options. They are not in
-`default-members`, so `cargo test` and CI do not build them.
+step through the folder or archive, Escape or Q to quit. Neither is in `default-members`, so
+`cargo test` and CI do not build them; check them with `cargo test --workspace` and
+`cargo clippy --workspace --all-targets`.
 
 ```sh
 cargo run --release -p rapidimg-egui -- photo.jpg   # eframe, OpenGL ES via EGL (glow)
@@ -97,10 +101,13 @@ cargo run --release -p rapidimg-nsh -- photo.jpg    # Native Shell 0.9, GTK 4 ba
 ```
 
 - egui needs EGL/GL ES (Mesa or the NVIDIA EGL driver) and libxkbcommon; with `wgpu`, Vulkan.
+  Its icons are Lucide SVGs in `crates/egui/assets/icons/` (ISC, `LICENSE-LUCIDE`), copied
+  from `gpui-kit-assets` 0.13.0 so both frontends draw the same glyphs.
 - NSH needs GTK 4.14+ development files (`gtk4`, `pango`, `cairo`). It is a Rust-only NSH app
   (`nsh-platform-linux` without default features: no QuickJS, web view, GStreamer). NSH
   forces `GSK_RENDERER=ngl` on NVIDIA unless the variable is set.
-- Both honour `RAPIDIMG_TITLE_PREFIX` and `RUST_LOG=rapidimg=debug` (`startup: …` lines).
+- Both honour `RAPIDIMG_TITLE_PREFIX` and `RUST_LOG=rapidimg=debug` (`startup: …` lines; for
+  egui use `RUST_LOG=rapidimg_egui=debug,rapidimg_core=debug`).
 
 ## GUI testing
 

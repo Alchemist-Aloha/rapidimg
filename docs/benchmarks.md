@@ -300,6 +300,55 @@ Limits: one machine and one GPU vendor, a headless compositor (no scanout or rea
 and a warm cache only. Cold-cache launches were not measured: dropping caches needs root.
 Navigation (arrow keys) in the egui and NSH frontends was not exercised by the harness.
 
+## 2026-12-10: Launch to first image, full egui port vs GPUI
+
+Same harness and machine as the previous entry (`tools/firstframe/bench.sh`, private headless
+umbriel, fresh config, 2 warm-ups, 12 interleaved shuffled trials, single-image folders),
+release builds of branch `egui-port`. The egui build is now the full port (theme, font
+lookup, gallery, scheduler), not the minimal viewer.
+
+| image | egui (full port) | GPUI | GPUI / egui |
+| --- | --- | --- | --- |
+| tiny.png | 94 [84–107] | 199 [187–213] | 2.1× |
+| big.jpg | 118 [116–134] | 286 [281–300] | 2.4× |
+| big.png | 191 [187–210] | 375 [360–392] | 2.0× |
+| big.webp | 129 [123–132] | 294 [292–302] | 2.3× |
+| big.jxl | 124 [120–133] | 274 [266–279] | 2.2× |
+| big.avif | 185 [180–187] | 354 [349–363] | 1.9× |
+| big.heic | 714 [700–723] | 896 [879–915] | 1.25× |
+| big.raf | 99 [83–115] | 196 [190–212] | 2.0× |
+
+Median ms from spawn to first image on screen [95% bootstrap CI]. Both map with the image in
+their first frame. Compared with the minimal egui viewer in the previous entry (80 / 109 / 185 / 127 ms for
+tiny / jpg / png / webp), the full port costs 5–15 ms: the UI font lookup runs on the pool in
+parallel with window creation (~30 ms, done before GL is ready), and theme resolution and the
+first frame's layout add the rest.
+
+## 2026-12-10: HEIF decode paths
+
+In-process decode to RGBA8, median of 9 (15 for the first table) after warm-up, rayon on 32
+threads. "Grid" files are the plasma image re-encoded the way phones store photos:
+`heif-enc -q 70 [-b 10] --cut-tiles 512 -t 320` from a 16-bit PNG (10-bit) or the JPEG
+(8-bit). The plasma fixture is one 6000×4000 Main 10 picture with WPP (x265 default).
+
+| file | RGBA16 + rounding (old) | RGBA8 (new) |
+| --- | --- | --- |
+| plasma 24 MP, single picture | 648 | 611 |
+| grid 24 MP, 10-bit | 79 | 44 |
+| grid 12 MP, 10-bit | 44 | 27 |
+| grid 24 MP, 8-bit | 77 | 44 |
+| grid 12 MP, 8-bit | 44 | 26 |
+
+| file | heic-rs | libheif default (1 codec, 4 tile threads) | libheif 32 codec / 32 tile threads |
+| --- | --- | --- | --- |
+| plasma 24 MP, single picture | 608 | 673 | 142 |
+| grid 24 MP, 10-bit | 45 | 260 | 128 |
+| grid 12 MP, 10-bit | 25 | 133 | 66 |
+
+End to end (`--decode-check`, `system-libheif` build after the routing change): plasma
+164 ms, grids 25–44 ms; 64×32 fixtures 0 ms (they took 4–8 ms through libheif before the
+1 MP floor).
+
 ## Re-running
 
 The scripts live in `bench/`. That directory is git-ignored, so they exist only in local checkouts.

@@ -48,7 +48,8 @@ flate2 = "1"
 zstd = "0.14"
 xz2 = "0.1"
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "bzip2"] }
-libheif-rs = { version = "3", optional = true }
+# API pinned to libheif 1.21 (Ubuntu 26.04), the first with `num_codec_threads`.
+libheif-rs = { version = "3", optional = true, default-features = false, features = ["v1_21"] }
 unrar = { version = "0.5", optional = true }
 
 [dev-dependencies]

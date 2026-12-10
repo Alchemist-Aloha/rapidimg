@@ -32,23 +32,16 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rapidimg_core::launch::{self, entry_key, priority_entry, sort_listing};
+use rapidimg_core::ui::{
+    GRID_INSET, LOADING_DELAY_MS, RESCAN_DEBOUNCE_MS, SORTS, THUMB, TOOLBAR_DEAD_ZONE, base_name,
+    grid, human_size, in_window, utc_minutes,
+};
 use settings::SettingsState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::{Duration, SystemTime};
-
-const THUMB: u32 = 256;
-/// Folder-watcher events within this window share one rescan (a copy fires one per file).
-const RESCAN_DEBOUNCE_MS: u64 = 300;
-/// A canvas wait shorter than this shows no loading indicator (cache hits and fast decodes).
-const LOADING_DELAY_MS: u64 = 150;
-/// Gallery grid side inset and the smallest gap between cards (logical px).
-const GRID_INSET: f32 = 12.;
-const GRID_MIN_GAP: f32 = 8.;
-/// Logical pixels the pointer must travel before it shows a hidden toolbar (ignores jitter).
-const TOOLBAR_DEAD_ZONE: f32 = 8.;
+use std::time::Duration;
 
 /// Logical size (width and height) of one cached checkerboard tile (20 × 12 px cells).
 const CHECKER_TILE: u32 = 240;
@@ -354,7 +347,7 @@ pub struct Viewer {
     /// images paint a handful of tiles instead of tens of thousands of quads per frame.
     checker_tex: Option<(Hsla, Hsla, Arc<RenderImage>)>,
     /// Portal accent color, used by the GNOME scheme.
-    accent: Option<Hsla>,
+    accent: Option<rapidimg_core::palette::Rgba>,
     /// Portal `org.gnome.desktop.interface font-name`, used by `theme.font = "gnome"`.
     gnome_font: Option<String>,
     /// Portal `org.gnome.desktop.interface enable-animations == false` (prefers reduced motion).
@@ -444,12 +437,12 @@ impl Viewer {
                 let rgb = [c.red(), c.green(), c.blue()];
                 // Out-of-range components mean "no accent set".
                 let accent = rgb.iter().all(|v| (0.0..=1.0).contains(v)).then(|| {
-                    Hsla::from(Rgba {
+                    rapidimg_core::palette::Rgba {
                         r: rgb[0] as f32,
                         g: rgb[1] as f32,
                         b: rgb[2] as f32,
                         a: 1.,
-                    })
+                    }
                 });
                 this.update(cx, |v, cx| {
                     if v.accent != accent {
@@ -1377,24 +1370,6 @@ impl Viewer {
         });
     }
 
-    fn in_window(
-        cur: usize,
-        idx: usize,
-        n: usize,
-        ahead: usize,
-        behind: usize,
-        wrap: bool,
-    ) -> bool {
-        if cur >= n || idx >= n {
-            return false;
-        }
-        if idx >= cur {
-            idx - cur <= ahead || wrap && n - (idx - cur) <= behind
-        } else {
-            cur - idx <= behind || wrap && n - (cur - idx) <= ahead
-        }
-    }
-
     fn request(&mut self, idx: usize, want: Want) {
         self.request_index(idx, want, false);
     }
@@ -1456,9 +1431,7 @@ impl Viewer {
                 epoch_a.load(Relaxed) == epoch
                     && (idx == Some(cur)
                         || revision.is_some_and(|r| revision_a.load(Relaxed) == r)
-                            && idx.is_none_or(|idx| {
-                                Self::in_window(cur, idx, n, ahead, behind, wrap)
-                            }))
+                            && idx.is_none_or(|idx| in_window(cur, idx, n, ahead, behind, wrap)))
             };
             let (tex, err) = if needed() {
                 let result = decode_entry(src.as_ref(), &entry, want, &cfg, cancel, screen);
@@ -2351,21 +2324,10 @@ impl Viewer {
     /// Re-score the open palette's query against the listing.
     fn refresh_palette(&mut self) {
         let Some(st) = &mut self.palette else { return };
-        let q = st.query.to_lowercase();
-        let mut scored: Vec<(i64, usize)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| fuzzy_score(&q, &e.name).map(|s| (s, i)))
-            .collect();
-        // Only the best 50 are shown; a partial select avoids sorting every match.
-        let key = |&(s, i): &(i64, usize)| (-s, i);
-        if scored.len() > 50 {
-            scored.select_nth_unstable_by_key(49, key);
-            scored.truncate(50);
-        }
-        scored.sort_unstable_by_key(key);
-        st.matches = scored.into_iter().map(|(_, i)| i).collect();
+        st.matches = rapidimg_core::ui::palette_matches(
+            &st.query,
+            self.entries.iter().map(|e| e.name.as_str()),
+        );
         st.sel = st.sel.min(st.matches.len().saturating_sub(1));
     }
 
@@ -2560,64 +2522,13 @@ fn to_render(w: u32, h: u32, frames: Vec<(Vec<u8>, u32)>) -> Option<Arc<RenderIm
     Some(Arc::new(RenderImage::new(frames)))
 }
 
-/// How long frame `i` stays up. Browsers treat delays under 20 ms as 100 ms; so do we.
+/// How long frame `i` stays up (see [`rapidimg_core::ui::frame_delay_ms`]).
 fn frame_delay(img: &RenderImage, i: usize) -> Duration {
     let (n, d) = img.delay(i).numer_denom_ms();
-    match n / d.max(1) {
-        ms if ms < 20 => Duration::from_millis(100),
-        ms => Duration::from_millis(ms as u64),
-    }
-}
-
-/// Subsequence match; consecutive and word-start hits score higher. `None` when not a match.
-/// Fuzzy match score of the lowercase query `q` against `s` (`None`: no match).
-fn fuzzy_score(q: &str, s: &str) -> Option<i64> {
-    if q.is_empty() {
-        return Some(0);
-    }
-    let s_l = s.to_lowercase();
-    let mut score = 0i64;
-    let mut last: Option<usize> = None;
-    let mut it = s_l.char_indices().peekable();
-    for qc in q.chars() {
-        loop {
-            let (i, c) = it.next()?;
-            if c == qc {
-                score += 1;
-                if last.is_some_and(|l| l + c.len_utf8() >= i) {
-                    score += 5;
-                }
-                if i == 0 || matches!(s_l.as_bytes()[i - 1], b'/' | b'_' | b'-' | b' ' | b'.') {
-                    score += 3;
-                }
-                last = Some(i);
-                break;
-            }
-        }
-    }
-    // Contiguous substring hits beat scattered subsequence hits.
-    if s_l.contains(q) {
-        score += 50;
-    }
-    Some(score * 100 - s.len() as i64)
+    Duration::from_millis(rapidimg_core::ui::frame_delay_ms(n / d.max(1)))
 }
 
 // ---------------------------------------------------------------- rendering
-
-/// Gallery columns and gap between cards: as many `tile`-wide cards as fit `width` with at
-/// least `GRID_MIN_GAP` between them, the leftover width spread evenly into the gaps.
-fn grid(width: f32, tile: f32) -> (usize, f32) {
-    let avail = (width - 2. * GRID_INSET).max(tile);
-    let cols = ((avail + GRID_MIN_GAP) / (tile + GRID_MIN_GAP))
-        .floor()
-        .max(1.) as usize;
-    let gap = if cols > 1 {
-        (avail - cols as f32 * tile) / (cols - 1) as f32
-    } else {
-        0.
-    };
-    (cols, gap)
-}
 
 /// Two lines of small text, height reserved so rows of tiles stay aligned; the end is cut
 /// if wrapping still needs a third line.
@@ -2654,12 +2565,6 @@ fn two_line_middle(text: &str, width: Pixels, window: &Window, cx: &App) -> Shar
     cut
 }
 
-/// The last path component of an entry name (entries are relative paths in recursive
-/// folders and archives).
-fn base_name(name: &str) -> &str {
-    name.rsplit('/').next().unwrap_or(name)
-}
-
 fn pill(p: &Palette) -> Div {
     h_flex()
         .gap_3()
@@ -2686,62 +2591,6 @@ fn badge(text: impl Into<SharedString>, p: &Palette, strong: bool) -> Div {
                 .text_color(p.on_surface_variant)
         })
         .child(text.into())
-}
-
-fn human_size(b: u64) -> String {
-    match b {
-        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
-        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
-        b if b >= 1 << 10 => format!("{:.0} KB", b as f64 / 1024.),
-        b => format!("{b} B"),
-    }
-}
-
-/// Sort choices with their display names (settings page and info overlay).
-const SORTS: &[(SortBy, &str)] = &[
-    (SortBy::Natural, "Name (natural)"),
-    (SortBy::Name, "Name"),
-    (SortBy::Modified, "Modified"),
-    (SortBy::Created, "Created"),
-    (SortBy::Size, "Size"),
-    (SortBy::Random, "Random"),
-];
-
-/// Whether a released key is the last key of one of these bindings (`ctrl-i`, `g g`, `i`).
-fn is_bound(bindings: &[&str], key: &str) -> bool {
-    bindings.iter().any(|b| {
-        let last = b.split_whitespace().last().unwrap_or("");
-        // `shift--` ends in the `-` key itself.
-        let k = match last.rsplit_once('-') {
-            Some((_, "")) => "-",
-            Some((_, k)) => k,
-            None => last,
-        };
-        k == key
-    })
-}
-
-/// `2026-12-08 20:27 UTC`, without a date-time dependency.
-fn utc_minutes(t: SystemTime) -> String {
-    let secs = t
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y}-{m:02}-{d:02} {:02}:{:02} UTC",
-        rem / 3600,
-        rem % 3600 / 60
-    )
 }
 
 fn icon_action<A: Action + Clone>(
@@ -3795,7 +3644,7 @@ impl Render for Viewer {
                 }
             }))
             .on_key_up(cx.listener(|v, e: &KeyUpEvent, _, cx| {
-                if v.info_held && is_bound(&keys::keys_for(&v.cfg, "toggle_info"), &e.keystroke.key)
+                if v.info_held && rapidimg_core::keymap::is_bound(&keys::keys_for(&v.cfg, "toggle_info"), &e.keystroke.key)
                 {
                     v.info_held = false;
                     cx.notify();
@@ -4051,31 +3900,8 @@ impl Render for Viewer {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DockSide, Viewer, Workspace, base_name, fuzzy_score, grid, is_bound, past_dead_zone,
-        settings::action_label, utc_minutes,
-    };
+    use super::{DockSide, Workspace, past_dead_zone};
     use gpui_kit::{Bounds, Pixels, Size, point, px, size};
-    use std::time::{Duration, UNIX_EPOCH};
-
-    #[test]
-    fn gallery_grid_fills_width() {
-        // 1000 px: old 180 px pitch gave 5 columns and a ragged right edge.
-        let (cols, gap) = grid(1000., 168.);
-        assert_eq!(cols, 5);
-        assert!((5. * 168. + 4. * gap + 24. - 1000.).abs() < 1e-3);
-        assert_eq!(grid(1100., 168.).0, 6);
-        assert_eq!(grid(100., 168.), (1, 0.));
-        assert_eq!(base_name("a/b/c.jpg"), "c.jpg");
-        assert_eq!(base_name("c.jpg"), "c.jpg");
-    }
-
-    #[test]
-    fn fuzzy() {
-        assert!(fuzzy_score("ch2", "ch02/001.jpg").is_some());
-        assert!(fuzzy_score("zz", "ch02/001.jpg").is_none());
-        assert!(fuzzy_score("001", "ch02/001.jpg") > fuzzy_score("001", "0a0b1.jpg"));
-    }
 
     #[test]
     fn info_pane_stays_outside_the_media_region() {
@@ -4114,33 +3940,11 @@ mod tests {
     }
 
     #[test]
-    fn overlay_helpers() {
-        assert!(is_bound(&["i"], "i"));
-        assert!(is_bound(&["ctrl-i", "shift--"], "-"));
-        assert!(!is_bound(&["g g"], "i"));
-        assert_eq!(
-            utc_minutes(UNIX_EPOCH + Duration::from_secs(1_796_761_622)),
-            "2026-12-08 20:27 UTC"
-        );
-        assert_eq!(action_label("toggle_info"), "Toggle info");
-    }
-
-    #[test]
     fn dead_zone_ignores_jitter() {
         let mut a = None;
         assert!(!past_dead_zone(&mut a, point(px(100.), px(100.))));
         assert!(!past_dead_zone(&mut a, point(px(105.), px(104.))));
         assert!(past_dead_zone(&mut a, point(px(109.), px(100.))));
         assert_eq!(a, None);
-    }
-
-    #[test]
-    fn prefetch_window_wraps() {
-        assert!(Viewer::in_window(0, 2, 10, 2, 1, true));
-        assert!(!Viewer::in_window(0, 3, 10, 2, 1, true));
-        assert!(Viewer::in_window(0, 9, 10, 2, 1, true));
-        assert!(!Viewer::in_window(0, 9, 10, 2, 1, false));
-        assert!(!Viewer::in_window(0, 8, 10, 2, 1, true));
-        assert!(!Viewer::in_window(0, 0, 0, 2, 1, true));
     }
 }

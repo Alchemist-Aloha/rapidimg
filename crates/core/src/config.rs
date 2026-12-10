@@ -352,6 +352,8 @@ impl Default for Raw {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Heif {
+    /// No effect: 10-bit HEIF always decodes straight to rounded 8 bits (see decisions.md).
+    /// Kept so existing config files still parse.
     pub prefer_10bit: bool,
 }
 

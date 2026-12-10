@@ -1,15 +1,18 @@
 # Architecture
 
-rapidimg is a Cargo workspace of two crates. Everything slow (file I/O, decoding, archive
+rapidimg is a Cargo workspace: a toolkit-free core and its frontends. Everything slow (file I/O, decoding, archive
 reads, folder scans) runs off the UI thread.
 
-- `crates/core` (`rapidimg-core`): no UI toolkit. Config, sources, decoders, the byte LRU and
-  the launch path. Its pixels are straight RGBA8; any frontend links it.
+- `crates/core` (`rapidimg-core`): no UI toolkit. Config, sources, decoders, the byte LRU,
+  the launch path, and the presentation rules every frontend shares: color schemes
+  (`palette`, colors as `Rgba`), UI font (`font`), default keymap and action labels
+  (`keymap`), and layout constants, choice tables and small UI helpers (`ui`: grid layout,
+  fuzzy palette match, prefetch window, name truncation). Its pixels are straight RGBA8.
 - the root crate (`rapidimg`): the GPUI frontend, one window and one view (`Viewer`).
-- `crates/egui` (`rapidimg-egui`) and `crates/nsh` (`rapidimg-nsh`): minimal frontends (one
-  fitted image, folder stepping). Each is a single `main.rs`, a working example of the port
-  recipe below. egui converts RGBA to premultiplied `Color32` in one parallel pass. NSH hands
-  the RGBA buffer to `ImageSrc::rgba` without a copy.
+- `crates/egui` (`rapidimg-egui`): the GPUI viewer ported to egui/eframe (glow) with the same
+  behavior, see "egui frontend" below.
+- `crates/nsh` (`rapidimg-nsh`): minimal frontend (one fitted image, folder stepping), a
+  single `main.rs`. It hands the RGBA buffer to `ImageSrc::rgba` without a copy.
 - `tools/firstframe`: launch-to-first-image probe (screencopy), see `docs/development.md`.
   It re-imports the core modules at the crate root (`use rapidimg_core::{cache, config, …}`),
   so `crate::decode` and friends still resolve inside it.
@@ -18,8 +21,9 @@ Porting to another toolkit means writing a new frontend crate against `rapidimg-
 `launch::prepare` on a worker thread while the window system starts, then
 `launch::decode_entry` per navigation (`launch::rescan` lists the folder after a single-file
 launch), and upload `Decoded::pixels` in the order the
-toolkit takes (GPUI calls `Decoded::to_bgra` on the pool first). The scheduler (prefetch,
-cancellation, epochs), theming, keymap and UI stay in the GPUI crate.
+toolkit takes (GPUI calls `Decoded::to_bgra` on the pool first). Colors, fonts, default keys
+and layout rules come from the core; the scheduler (prefetch, cancellation, epochs) is
+written per frontend against its toolkit's executor and texture type.
 
 ## Module map
 
@@ -32,10 +36,14 @@ cancellation, epochs), theming, keymap and UI stay in the GPUI crate.
 | `core::source` | `MediaSource` trait, `DirSource`, `ArchiveSource`, sorting, folder-tree listing (`tree_children`, `tree_root`) and folder-jump walk (`neighbor_container`) | `config` |
 | `core::decode` | Magic-byte sniffing, per-format decoders, EXIF, orientation, resize, animation frames | `config`, `source` |
 | `core::cache` | `ByteLru`: byte-bounded LRU with pinning, returns evicted values | — |
-| `palette.rs` | Color schemes (Noctalia, KDE `kdeglobals`, GNOME, built-ins), Material 3 role mapping, gpui-kit theme push | `config` |
-| `font.rs` | UI font (`UiFont` global: family + rem size) from Noctalia, KDE, GNOME (portal) or the config | `config`, `palette` |
+| `core::palette` | Color schemes (Noctalia, KDE `kdeglobals`, GNOME, built-ins), Material 3 role mapping to `Rgba` | `config` |
+| `palette.rs` | GPUI `Palette` (`Hsla`) from the core one, gpui-kit theme push | `core::palette` |
+| `core::font` | UI font (`UiFont`: family + rem size) from Noctalia, KDE, GNOME (portal) or the config | `config` |
+| `font.rs` | GPUI `UiFont` global over `core::font` | `core::font` |
+| `core::keymap` | Default bindings in display order (`DEFAULT_KEYS`), `[keys]` overrides, action labels | `config` |
+| `core::ui` | Shared constants (thumb size, delays, toast time), Settings choice tables, `grid`, `palette_matches`, `in_window`, `frame_delay_ms`, name and size formatting | — |
 | `material.rs` | Material 3 button variants, tonal toolbar, dialog and section primitives | `palette`, gpui-kit |
-| `keys.rs` | Actions (`actions!`), default keymap, `[keys]` overrides, key contexts, rebinding | `config` |
+| `keys.rs` | Actions (`actions!`) bound from `core::keymap`, key contexts, rebinding | `core::keymap` |
 | `core::config` | `rapidimg.toml` schema with defaults, `read`, comment-preserving `write` (`toml_edit`) | — |
 
 ## Startup
@@ -131,7 +139,9 @@ cancellation, epochs), theming, keymap and UI stay in the GPUI crate.
 1. `sniff()` picks a format from magic bytes; RAW is chosen by extension (TIFF-based RAWs
    share TIFF magic), CR3 also by its `crx ` brand.
 2. One decoder per format (table in `specs.md` §1.2). HEIF uses `heic-rs` (10-bit capable),
-   with optional system libheif first under `--features system-libheif`.
+   straight to rounded RGBA8. With the default `system-libheif` feature, large (≥ 1 MP) single-picture
+   files go to libheif first with one codec thread per core (libde265 decodes WPP rows in
+   parallel); grids stay on heic-rs.
 3. EXIF via `kamadak-exif` fills the HUD and gives orientation; applied for formats whose
    decoders don't already orient (JPEG/PNG/WebP/TIFF…, not HEIF/JXL/RAW display output).
 4. `limit_size` downsamples anything over `MAX_TEXTURE` (16384 px) once.
@@ -269,6 +279,37 @@ after `gpui_kit::init` (with no GNOME font yet) and names the family on the gpui
 gpui-kit's deferred `.SystemUIFont` probe is skipped. `reload_theme` re-resolves it, using the
 GNOME `font-name` the portal task reads once after the accent. `render` sets the window rem
 size and the root `font_family` from the global.
+
+## egui frontend (`crates/egui`)
+
+A module-for-module port of the GPUI viewer: the same `Viewer` fields, `Msg` variants,
+scheduler (prefetch window, cancellation, epochs, preloads, thumbnails), watcher, trash/undo,
+gallery, folder tree, Information panel, Jump to file, toast and Settings pages.
+
+| Module | Owns |
+| --- | --- |
+| `main.rs` | CLI (same flags as GPUI), boot decode and font lookup on the pool before eframe starts, `eframe::App` glue (`raw_input_hook` → `Viewer::filter_input`, `ui` → `Viewer::frame`) |
+| `viewer.rs` | State, scheduler, `Msg` handling, actions (`run(name)`), key dispatch, theme reload |
+| `viewer/render.rs` | Per-frame layout: canvas, toolbar, edge pill, toast, Information panel, Jump to file, pointer input |
+| `viewer/tree.rs`, `viewer/settings.rs` | Folder tree; Settings modal with rail, pages and key capture |
+| `keys.rs` | GPUI keystroke syntax (`ctrl-shift-x`, `g g`), exact-modifier matching, 1 s sequence timeout, key contexts (Main, Palette, Settings, Capture) |
+| `theme.rs` | egui `Palette` (`Color32`) from `core::palette`, visuals, system font faces via fontdb, type scale |
+| `material.rs` | Lucide icons (resvg, tinted, cached), Material 3 buttons, rail items, dialog and toolbar containers |
+| `portal.rs` | `rapidimg-portal` thread: color-scheme, accent, GNOME font name, reduced motion via ashpd |
+
+Differences from the GPUI data flow:
+
+- **Textures are created on the pool.** egui's `Context::load_texture` is thread-safe, so a
+  decode job uploads its `TextureHandle` and the `Msg` carries it; the UI thread never copies
+  pixels. Dropping the last handle frees the texture (no `pending_drop`).
+- **Timers** (rescan debounce, full-resolution delay, animation frames, auto-hide) are
+  `Instant` deadlines checked by `tick` each frame; `frame` ends with
+  `request_repaint_after(next deadline)`. `Tx::send` requests a repaint so pool replies wake
+  the UI.
+- **Rotation and flips** are UV permutations on one textured quad (`corner_uvs`), not a CPU
+  re-layout.
+- **Keys** are filtered in `raw_input_hook` before egui widgets see them, so bound keys never
+  reach focus traversal or text fields; unbound keys pass through.
 
 ## Invariants
 

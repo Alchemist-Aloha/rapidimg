@@ -4,13 +4,18 @@
 //! textures. It gets straight RGBA pixels from [`decode`] (BGRA after
 //! [`decode::Decoded::to_bgra`], on the decode thread), listings from [`source`], settings from [`config`], a byte-bounded
 //! texture cache from [`cache`], and the launch path (first image before the window) from
-//! [`launch`].
+//! [`launch`]. Theme resolution ([`palette`], [`font`]), default keybindings ([`keymap`]) and
+//! shared presentation rules ([`ui`]) are here too, so every frontend looks and behaves alike.
 
 pub mod cache;
 pub mod config;
 pub mod decode;
+pub mod font;
+pub mod keymap;
 pub mod launch;
+pub mod palette;
 pub mod source;
+pub mod ui;
 
 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 

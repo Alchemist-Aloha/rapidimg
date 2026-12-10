@@ -1,0 +1,241 @@
+//! Theme: the shared [`rapidimg_core::palette::Palette`] as egui colors and `Visuals`, and the
+//! UI font from [`rapidimg_core::font`], looked up with fontdb and loaded into egui's fonts.
+//! Text sizes follow GPUI's rem scale (`text_xs` 0.75 rem … `text_xl` 1.25 rem).
+
+use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke};
+use rapidimg_core::palette::{self as core, Rgba};
+use resvg::usvg::fontdb;
+use std::sync::Arc;
+
+/// Material 3 roles as egui colors; see [`rapidimg_core::palette::Palette`] for each role.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Palette {
+    pub surface: Color32,
+    pub surface_container: Color32,
+    pub surface_container_low: Color32,
+    pub surface_container_high: Color32,
+    pub surface_container_highest: Color32,
+    pub outline: Color32,
+    pub outline_variant: Color32,
+    pub shadow: Color32,
+    pub on_surface: Color32,
+    pub on_surface_variant: Color32,
+    pub primary: Color32,
+    pub on_primary: Color32,
+    pub secondary_container: Color32,
+    pub on_secondary_container: Color32,
+    pub hover: Color32,
+    pub on_hover: Color32,
+    pub error: Color32,
+    pub error_container: Color32,
+    pub on_error_container: Color32,
+}
+
+fn color(c: Rgba) -> Color32 {
+    let u = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    Color32::from_rgba_unmultiplied(u(c.r), u(c.g), u(c.b), u(c.a))
+}
+
+impl From<core::Palette> for Palette {
+    fn from(p: core::Palette) -> Self {
+        Self {
+            surface: color(p.surface),
+            surface_container: color(p.surface_container),
+            surface_container_low: color(p.surface_container_low),
+            surface_container_high: color(p.surface_container_high),
+            surface_container_highest: color(p.surface_container_highest),
+            outline: color(p.outline),
+            outline_variant: color(p.outline_variant),
+            shadow: color(p.shadow),
+            on_surface: color(p.on_surface),
+            on_surface_variant: color(p.on_surface_variant),
+            primary: color(p.primary),
+            on_primary: color(p.on_primary),
+            secondary_container: color(p.secondary_container),
+            on_secondary_container: color(p.on_secondary_container),
+            hover: color(p.hover),
+            on_hover: color(p.on_hover),
+            error: color(p.error),
+            error_container: color(p.error_container),
+            on_error_container: color(p.on_error_container),
+        }
+    }
+}
+
+/// `c` at `alpha` (0–1) of its own opacity.
+pub fn fade(c: Color32, alpha: f32) -> Color32 {
+    c.gamma_multiply(alpha)
+}
+
+/// `layer` (a state-layer color with its alpha) over `base`, opaque where `base` is.
+pub fn blend(base: Color32, layer: Color32) -> Color32 {
+    let [r, g, b, a] = layer.to_srgba_unmultiplied();
+    let t = a as f32 / 255.;
+    let [br, bg, bb, ba] = base.to_srgba_unmultiplied();
+    let mix = |x: u8, y: u8| (x as f32 * (1. - t) + y as f32 * t).round() as u8;
+    Color32::from_rgba_unmultiplied(mix(br, r), mix(bg, g), mix(bb, b), ba)
+}
+
+/// egui's widget colors from the palette, for the few stock widgets the viewer uses
+/// (scroll bars, the card-size slider, text cursor).
+pub fn apply(ctx: &egui::Context, p: &Palette, dark: bool) {
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    v.panel_fill = p.surface;
+    v.window_fill = p.surface_container_high;
+    v.window_stroke = Stroke::new(1., p.outline_variant);
+    v.extreme_bg_color = p.surface_container_highest;
+    v.faint_bg_color = p.surface_container_low;
+    v.override_text_color = Some(p.on_surface);
+    v.hyperlink_color = p.primary;
+    v.selection.bg_fill = p.primary;
+    v.selection.stroke = Stroke::new(1., p.on_primary);
+    v.weak_text_color = Some(p.on_surface_variant);
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = p.surface_container;
+    w.noninteractive.weak_bg_fill = p.surface_container;
+    w.noninteractive.bg_stroke = Stroke::new(1., p.outline_variant);
+    w.noninteractive.fg_stroke = Stroke::new(1., p.on_surface);
+    w.inactive.bg_fill = p.surface_container_highest;
+    w.inactive.weak_bg_fill = p.surface_container_highest;
+    w.inactive.fg_stroke = Stroke::new(1., p.on_surface_variant);
+    w.hovered.bg_fill = p.hover;
+    w.hovered.weak_bg_fill = p.hover;
+    w.hovered.fg_stroke = Stroke::new(1., p.on_hover);
+    w.hovered.bg_stroke = Stroke::new(1., p.outline);
+    w.active.bg_fill = p.primary;
+    w.active.weak_bg_fill = p.secondary_container;
+    w.active.fg_stroke = Stroke::new(1., p.on_secondary_container);
+    w.open.weak_bg_fill = p.secondary_container;
+    v.slider_trailing_fill = true;
+    ctx.set_visuals(v);
+}
+
+/// GPUI's default rem in logical px; the resolved font may scale it.
+pub const DEFAULT_REM: f32 = rapidimg_core::font::DEFAULT_REM;
+
+/// Font faces found for the configured family: regular, and medium / semibold weights when
+/// the family has them (egui draws weights as separate families).
+#[derive(Clone)]
+pub struct Faces {
+    pub family: String,
+    regular: (Arc<Vec<u8>>, u32),
+    medium: Option<(Arc<Vec<u8>>, u32)>,
+    semibold: Option<(Arc<Vec<u8>>, u32)>,
+}
+
+impl PartialEq for Faces {
+    fn eq(&self, other: &Self) -> bool {
+        self.family == other.family
+    }
+}
+
+/// Find `family` in the system fonts. Blocking (scans the font directories): pool only.
+/// shortcut: no fontconfig aliases or fallback chains; a family fontconfig would substitute
+/// (e.g. `sans-serif`) falls back to egui's default font. Use fontconfig if users ask.
+pub fn find_faces(family: &str) -> Option<Faces> {
+    let t = std::time::Instant::now();
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    let face = |weight: u16| {
+        let id = db.query(&fontdb::Query {
+            families: &[fontdb::Family::Name(family)],
+            weight: fontdb::Weight(weight),
+            ..Default::default()
+        })?;
+        db.with_face_data(id, |data, index| (id, (Arc::new(data.to_vec()), index)))
+    };
+    let Some((regular_id, regular)) = face(400) else {
+        log::warn!("UI font {family:?} not found; using the default font");
+        return None;
+    };
+    // A family without the weight answers with its nearest face; keep only real ones.
+    let other = |w| face(w).filter(|(id, _)| *id != regular_id).map(|f| f.1);
+    let faces = Faces {
+        family: family.to_string(),
+        medium: other(500),
+        semibold: other(600),
+        regular,
+    };
+    log::debug!("font {family:?} loaded in {} ms", t.elapsed().as_millis());
+    Some(faces)
+}
+
+/// Install `faces` (or egui's default font) as the proportional family, with `medium` and
+/// `semibold` named families.
+pub fn install_fonts(ctx: &egui::Context, faces: Option<&Faces>) {
+    let mut fonts = FontDefinitions::default();
+    let base = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mut add = |name: &str, face: Option<&(Arc<Vec<u8>>, u32)>| -> Vec<String> {
+        let mut list = base.clone();
+        if let Some((data, index)) = face {
+            let mut fd = FontData::from_owned(data.as_ref().clone());
+            fd.index = *index;
+            fonts.font_data.insert(name.to_string(), Arc::new(fd));
+            list.insert(0, name.to_string());
+        }
+        list
+    };
+    let regular = add("ui", faces.map(|f| &f.regular));
+    let medium = match faces.and_then(|f| f.medium.as_ref()) {
+        Some(m) => add("ui-medium", Some(m)),
+        None => regular.clone(),
+    };
+    let semibold = match faces.and_then(|f| f.semibold.as_ref()) {
+        Some(m) => add("ui-semibold", Some(m)),
+        None => medium.clone(),
+    };
+    fonts.families.insert(FontFamily::Proportional, regular);
+    fonts
+        .families
+        .insert(FontFamily::Name("medium".into()), medium);
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), semibold);
+    ctx.set_fonts(fonts);
+}
+
+/// Font weight of a text run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Weight {
+    Regular,
+    Medium,
+    Semibold,
+}
+
+/// GPUI's text sizes at the current rem.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Type {
+    pub rem: f32,
+}
+
+impl Type {
+    pub fn font(self, rems: f32, w: Weight) -> FontId {
+        let family = match w {
+            Weight::Regular => FontFamily::Proportional,
+            Weight::Medium => FontFamily::Name("medium".into()),
+            Weight::Semibold => FontFamily::Name("semibold".into()),
+        };
+        FontId::new(self.rem * rems, family)
+    }
+    pub fn xs(self) -> FontId {
+        self.font(0.75, Weight::Regular)
+    }
+    pub fn sm(self) -> FontId {
+        self.font(0.875, Weight::Regular)
+    }
+    pub fn base(self) -> FontId {
+        self.font(1., Weight::Regular)
+    }
+    /// GPUI's line height (golden ratio) for `font`.
+    pub fn line(self, font: &FontId) -> f32 {
+        font.size * 1.618
+    }
+}

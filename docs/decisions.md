@@ -3,6 +3,58 @@
 Short records of choices that differ from `specs.md` or that a future reader would question.
 Newest first. Add an entry whenever you deviate from the spec or pick between real options.
 
+## 2026-12-10: HEIF decodes to RGBA8; libheif (default) only for large single pictures
+
+`heif.prefer_10bit` decoded 10-bit HEIF to RGBA16 and rounded to 8 bits on one thread, on
+the premise that heic-rs truncates. It does not: its fixed-point color conversion rounds to
+within 1 LSB of float, and both paths differ on 0.02% of channels by 1. The 16-bit path
+cost 40% of the decode on tiled phone-style files (and also ran for 8-bit files), so HEIF now
+always decodes to RGBA8. The key is kept and ignored so existing config files parse; the
+spec's 10-bit pipeline would need an HDR display path that does not exist yet.
+
+With `system-libheif`, libheif went first for every file, with its default single codec
+thread. Measured (24 MP): heic-rs is 2–5× faster on grids, while libheif with one codec
+thread per core is 4× faster on a large single WPP picture (608 → 142 ms), because heic-rs
+decodes wavefront rows serially. libheif now takes only non-grid files of at least 1 MP;
+below that its thread start-up costs more than the decode. libheif's chroma upsampling differs
+from heic-rs's (mean 0.7, max 10 on the plasma fixture), like the libavif case. The feature
+is now a default, like `libjxl` and `libavif`, against `specs.md` §1.1 (which keeps it off by
+default for AppImages): libheif is a runtime dependency of the .deb (plus
+`libheif-plugin-libde265`, which `$auto` cannot see) and the Arch package. The AppImage
+bundles libheif but not its plugins; there, libheif fails and heic-rs decodes, so the
+missing-codec risk the spec guards against only costs speed. libheif-rs is pinned to the 1.21
+API (Ubuntu 26.04's libheif, the first with `num_codec_threads`).
+
+## 2026-12-10: egui frontend ported to GPUI parity; shared rules in the core
+
+`crates/egui` now has the GPUI viewer's behavior, not the minimal subset. To keep the two from
+drifting, everything that is not toolkit code moved to the core: palettes resolve to a
+toolkit-free `Rgba` (`core::palette`, GPUI converts to `Hsla`), the UI font (`core::font`), the
+default keymap and action labels (`core::keymap`), and layout constants, Settings choice
+tables, grid layout, fuzzy match, prefetch window and name formatting (`core::ui`). The
+scheduler is still written once per frontend (see the core-crate entry below).
+
+Choices in the egui port:
+
+- **Rotation and flips are UV permutations** on one quad, not a CPU re-layout of the pixels
+  as in GPUI: free on the GPU and no second copy of the image.
+- **Textures are created on the decode pool** (`Context::load_texture` is thread-safe). The UI
+  thread does no per-image work; GPUI needs `window.drop_image`, egui frees a texture when its
+  last handle drops.
+- **Images larger than the GL texture limit are shrunk** on the pool to fit (the info panel
+  still shows the source size). GPUI hands oversize images to the GPU as is. The launch
+  image is decoded before the window exists, so it uses a 16384 px limit
+  (`shortcut:` comment in `main.rs`); later decodes use the real limit.
+- **UI font lookup uses fontdb** (already linked through resvg) on the pool, in parallel
+  with window creation (about 30 ms, finished before GL is ready). It matches family names only:
+  no fontconfig aliases or fallback chains (`shortcut:` comment in `theme.rs`); an unknown
+  family uses egui's built-in font.
+- **Settings dropdowns are a custom button plus `egui::Popup` menu** so they match the
+  Material 3 look of the GPUI ones; egui's `ComboBox` cannot be styled to it.
+- **Keys go through GPUI's keystroke syntax and matcher**, reimplemented in `keys.rs`, so
+  `[keys]` overrides mean the same in both frontends. Bound keys are removed in
+  `raw_input_hook` before egui widgets see them; Tab focus traversal in dialogs is egui's own.
+
 ## 2026-12-10: Minimal egui and NSH frontends; glow, source-resolution launch
 
 `crates/egui` and `crates/nsh` are porting references and benchmark subjects, not replacements:

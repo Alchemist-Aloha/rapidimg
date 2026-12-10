@@ -243,7 +243,7 @@ fn decode_unguarded(
         d.full_width = (full > d.width).then_some(full);
         d
     } else {
-        decode_plain(bytes, fmt, cfg.heif.prefer_10bit, false)?
+        decode_plain(bytes, fmt, false)?
     };
     d.info.file_size = bytes.len() as u64;
     limit_size(&mut d, MAX_TEXTURE, false);
@@ -268,7 +268,7 @@ fn thumbnail_unguarded(bytes: &[u8], name: &str, max_side: u32) -> Result<Decode
     } else if fmt == Fmt::Svg {
         decode_svg(bytes, |_, _| max_side)?
     } else {
-        decode_plain(bytes, fmt, false, true)?
+        decode_plain(bytes, fmt, true)?
     };
     limit_size(&mut d, max_side, true);
     Ok(d)
@@ -293,7 +293,7 @@ fn rgba(width: u32, height: u32, rgba: Vec<u8>, format: &'static str) -> Decoded
     }
 }
 
-fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool, first_frame_only: bool) -> Result<Decoded> {
+fn decode_plain(b: &[u8], fmt: Fmt, first_frame_only: bool) -> Result<Decoded> {
     use zune_core::bytestream::ZCursor;
     use zune_core::colorspace::ColorSpace as ZCs;
     use zune_core::options::DecoderOptions;
@@ -457,7 +457,7 @@ fn decode_plain(b: &[u8], fmt: Fmt, prefer_10bit: bool, first_frame_only: bool) 
         }
         Fmt::Heif => {
             apply_exif_orientation = false; // irot/imir are applied by the decoder
-            decode_heif(b, prefer_10bit)?
+            decode_heif(b)?
         }
         Fmt::Qoi => {
             let mut dec = zune_qoi::QoiDecoder::new(ZCursor::new(b));
@@ -605,46 +605,43 @@ fn collect_anim(
     Decoded::animated(w, h, out, format)
 }
 
-fn decode_heif(b: &[u8], prefer_10bit: bool) -> Result<Decoded> {
-    // System libheif (its codec plugins) first when built in; pure Rust otherwise or on failure.
+fn decode_heif(b: &[u8]) -> Result<Decoded> {
+    // With system libheif built in, it takes large single-picture files: libde265 decodes
+    // their wavefront rows in parallel (24 MP: 608 -> 142 ms). heic-rs takes grids (phone
+    // photos), where its parallel tile decode is 2-5x faster, small pictures (libheif's thread
+    // start-up costs more than they take), and anything libheif fails on.
     #[cfg(feature = "system-libheif")]
-    if let Ok(d) = decode_libheif(b) {
-        return Ok(d);
+    if heic_rs::probe(b)
+        .is_ok_and(|i| !i.is_grid && u64::from(i.width) * u64::from(i.height) >= 1 << 20)
+    {
+        match decode_libheif(b) {
+            Ok(d) => return Ok(d),
+            Err(e) => log::debug!("libheif failed, trying heic-rs: {e:#}"),
+        }
     }
     use heic_rs::{DecodeOptions, PixelLayout};
-    // 10-bit sources decode to 16-bit and are rounded down here, rather than truncated in-decoder.
-    let layout = if prefer_10bit {
-        PixelLayout::Rgba16
-    } else {
-        PixelLayout::Rgba8
-    };
+    // heic-rs rounds 10-bit sources to 8 bits in its fixed-point color conversion (within
+    // 1 LSB of float). A 16-bit decode rounded here gave the same pixels 40% slower.
     let img = heic_rs::decode(
         b,
         &DecodeOptions::default()
-            .with_layout(layout)
+            .with_layout(PixelLayout::Rgba8)
             .with_alpha(true),
     )
     .map_err(|e| anyhow!("heif: {e}"))?;
-    let px = match img.layout {
-        PixelLayout::Rgba16 => img
-            .data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|s| ((u16::from_ne_bytes([s[0], s[1]]) as u32 + 128) / 257) as u8)
-            .collect(),
-        _ => img.data,
-    };
-    Ok(rgba(img.width, img.height, px, "HEIF"))
+    Ok(rgba(img.width, img.height, img.data, "HEIF"))
 }
 
 #[cfg(feature = "system-libheif")]
 fn decode_libheif(b: &[u8]) -> Result<Decoded> {
-    use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
+    use libheif_rs::{ColorSpace, DecodingOptions, HeifContext, LibHeif, RgbChroma};
     let lib = LibHeif::new();
     let ctx = HeifContext::read_from_bytes(b)?;
     let handle = ctx.primary_image_handle()?;
-    let img = lib.decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), None)?;
+    let mut opts = DecodingOptions::new().ok_or_else(|| anyhow!("heif: no decoding options"))?;
+    // libheif's default is one codec thread; libde265 needs more to decode WPP rows in parallel.
+    opts.set_num_codec_threads(std::thread::available_parallelism().map_or(1, |n| n.get() as u32));
+    let img = lib.decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), Some(opts))?;
     let plane = img
         .planes()
         .interleaved

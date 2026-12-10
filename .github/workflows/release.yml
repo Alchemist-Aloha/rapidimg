@@ -27,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm pkg-config libwayland-dev libxkbcommon-dev libvulkan-dev \
-            libfontconfig1-dev libfreetype-dev liblzma-dev libjxl-dev libavif-dev
+            libfontconfig1-dev libfreetype-dev liblzma-dev libjxl-dev libavif-dev libheif-dev libheif-plugin-libde265
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
@@ -53,7 +53,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm pkg-config libwayland-dev libxkbcommon-dev libvulkan-dev \
-            libfontconfig1-dev libfreetype-dev liblzma-dev libjxl-dev libavif-dev file desktop-file-utils
+            libfontconfig1-dev libfreetype-dev liblzma-dev libjxl-dev libavif-dev libheif-dev libheif-plugin-libde265 file desktop-file-utils
       - run: cargo build --release --locked
       - name: Install cargo-deb
         run: cargo install cargo-deb --locked
@@ -99,7 +99,7 @@ jobs:
       - name: System dependencies
         run: |
           pacman -Syu --noconfirm --needed git rustup nasm wayland vulkan-icd-loader libxkbcommon \
-            fontconfig freetype2 xz libjxl libavif namcap
+            fontconfig freetype2 xz libjxl libavif libheif namcap
           useradd -m builder
       - uses: actions/checkout@v7.0.1
       - name: Source tarball for makepkg

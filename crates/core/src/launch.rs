@@ -96,6 +96,82 @@ pub fn rescan(
     Ok((entries, idx))
 }
 
+/// Headless canary for packaged builds (`--decode-check`): real files through the real
+/// decoders, no GPU or display. Reports one line per decode; false if any failed.
+pub fn decode_check(paths: &[PathBuf], mut report: impl FnMut(String)) -> bool {
+    let cfg = Config::default();
+    let mut ok = true;
+    let mut check = |label: String, bytes: &[u8], name: &str, report: &mut dyn FnMut(String)| {
+        let mut wants = vec![Want::Fast];
+        if source::is_raw_name(name) {
+            wants.push(Want::Full);
+        }
+        for want in wants {
+            let t = std::time::Instant::now();
+            match decode::decode(bytes, name, want, &cfg, None, None) {
+                Ok(d) if d.width > 0 && d.pixels.len() == (d.width * d.height * 4) as usize => {
+                    report(format!(
+                        "ok    {label}  {}x{}  {} frame(s)  {:?}  {} ms",
+                        d.width,
+                        d.height,
+                        1 + d.more.len(),
+                        d.stage,
+                        t.elapsed().as_millis()
+                    ))
+                }
+                Ok(_) => {
+                    ok = false;
+                    report(format!("FAIL  {label}  empty or malformed pixel buffer"));
+                }
+                Err(e) => {
+                    ok = false;
+                    report(format!("FAIL  {label}  {e:#}"));
+                }
+            }
+        }
+    };
+    let mut failed = false;
+    for p in paths {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if source::is_archive_path(p) {
+            let entries = source::ArchiveSource::open(p).and_then(|a| Ok((a.list_entries()?, a)));
+            match entries {
+                Ok((entries, a)) if !entries.is_empty() => {
+                    for e in entries {
+                        match a.read_bytes(&e) {
+                            Ok(b) => check(format!("{name}!{}", e.name), &b, &e.name, &mut report),
+                            Err(err) => {
+                                failed = true;
+                                report(format!("FAIL  {name}!{}  {err:#}", e.name));
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {
+                    failed = true;
+                    report(format!("FAIL  {name}  no images in archive"));
+                }
+                Err(e) => {
+                    failed = true;
+                    report(format!("FAIL  {name}  {e:#}"));
+                }
+            }
+        } else {
+            match std::fs::read(p) {
+                Ok(b) => check(name.clone(), &b, &name, &mut report),
+                Err(e) => {
+                    failed = true;
+                    report(format!("FAIL  {name}  {e}"));
+                }
+            }
+        }
+    }
+    ok && !failed
+}
+
 /// What a frontend installs before its first frame.
 pub struct Initial {
     pub source: Arc<dyn MediaSource>,

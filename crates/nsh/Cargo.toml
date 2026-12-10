@@ -9,7 +9,12 @@ publish = false
 [features]
 default = ["codecs"]
 # The same C-library decoders as the GPUI build.
-codecs = ["rapidimg-core/libwebp", "rapidimg-core/libjxl", "rapidimg-core/libavif"]
+codecs = [
+  "rapidimg-core/libwebp",
+  "rapidimg-core/libjxl",
+  "rapidimg-core/libavif",
+  "rapidimg-core/system-libheif",
+]
 
 [dependencies]
 rapidimg-core = { path = "../core" }

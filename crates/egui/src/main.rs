@@ -1,228 +1,98 @@
-//! rapidimg-egui: a minimal egui (eframe) frontend over `rapidimg-core`.
+//! rapidimg-egui: the rapidimg viewer on egui (eframe, glow renderer), with the GPUI
+//! frontend's behavior over the shared `rapidimg-core`.
 //!
-//! Shows one image fitted to the window (never upscaled) and steps through its folder or
-//! archive with the arrow keys. It exists to measure launch-to-first-image against the GPUI
-//! frontend and as the smallest reference for porting. No gallery, zoom, prefetch, theming
-//! or settings.
-//!
-//! Launch order, as in the GPUI frontend: the first decode starts on the pool before eframe
-//! creates the window and GL context; the app creator then waits for it, so the window's
-//! first buffer already contains the image.
+//! `main` parses the CLI (same flags as `rapidimg`), starts logging and the decode pool, and
+//! starts the first decode and the UI font lookup on the pool before eframe creates the
+//! window and GL context; the app creator then waits for them, so the window's first frame
+//! already shows the image.
 
-use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
-use rapidimg_core::config::Config;
-use rapidimg_core::decode::{Decoded, Want};
-use rapidimg_core::launch::{self, Initial};
-use rapidimg_core::source::{MediaEntry, MediaSource};
-use rayon::prelude::*;
+mod keys;
+mod material;
+mod portal;
+mod theme;
+mod viewer;
+
+use eframe::egui;
+use rapidimg_core::config::{self, Config};
+use rapidimg_core::{decode, launch, source};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::channel;
 
-/// Results from pool jobs. Each job sends exactly one.
-enum Msg {
-    Image {
-        seq: u64,
-        img: Result<Option<ColorImage>, String>,
-    },
-    Listing(anyhow::Result<(Vec<MediaEntry>, usize)>),
+const USAGE: &str = "usage: rapidimg-egui [--gallery] [PATH]\n       rapidimg-egui --decode-check FILE...\n\n  PATH  image, directory, or archive (.zip .cbz .tar[.gz|.zst|.xz] .7z .cb7)\n  --decode-check  decode every image (archives: every entry) without a window; exit 1 on failure\n";
+
+/// Test harnesses (e.g. compositor workspace rules) can tag windows via `RAPIDIMG_TITLE_PREFIX`.
+pub fn title_prefix() -> &'static str {
+    static P: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("RAPIDIMG_TITLE_PREFIX").unwrap_or_default())
+}
+
+/// The launch listing and first image (or its error) before textures exist.
+type Prepared = anyhow::Result<(launch::Initial, Option<Result<viewer::Prepared, String>>)>;
+
+/// The launch decode before textures exist.
+enum Started {
+    Gallery(PathBuf),
+    Image(Box<Prepared>),
 }
 
 struct App {
-    cfg: Arc<Config>,
-    pool: Arc<rayon::ThreadPool>,
-    source: Arc<dyn MediaSource>,
-    entries: Vec<MediaEntry>,
-    idx: usize,
-    /// Bumped per navigation; replies for an older `seq` are dropped.
-    seq: u64,
-    tex: Option<TextureHandle>,
-    tx: Sender<Msg>,
-    rx: Receiver<Msg>,
-}
-
-/// Straight RGBA -> egui's premultiplied `Color32`, in one parallel pass.
-fn to_color_image(d: &Decoded) -> ColorImage {
-    let mut px = Vec::new();
-    d.pixels
-        .par_chunks_exact(4)
-        .map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
-        .collect_into_vec(&mut px);
-    ColorImage::new([d.width as usize, d.height as usize], px)
-}
-
-fn title(entry: Option<&MediaEntry>) -> String {
-    let prefix = std::env::var("RAPIDIMG_TITLE_PREFIX").unwrap_or_default();
-    match entry {
-        Some(e) => format!("{prefix}{} — rapidimg-egui", e.name),
-        None => format!("{prefix}rapidimg-egui"),
-    }
-}
-
-impl App {
-    fn new(
-        cc: &eframe::CreationContext<'_>,
-        cfg: Arc<Config>,
-        pool: Arc<rayon::ThreadPool>,
-        boot: Receiver<anyhow::Result<(Initial, Option<ColorImage>)>>,
-    ) -> Result<Self, String> {
-        log::debug!(
-            "startup: window and GL ready at {} ms",
-            rapidimg_core::since_start()
-        );
-        // Blocks only until the decode that started before the window finishes.
-        let (initial, img) = boot.recv().map_err(|e| e.to_string())?.map_err(|e| {
-            log::error!("could not open: {e:#}");
-            format!("{e:#}")
-        })?;
-        let (tx, rx) = channel();
-        let mut app = App {
-            cfg,
-            pool,
-            source: initial.source,
-            entries: initial.entries,
-            idx: 0,
-            seq: 0,
-            tex: None,
-            tx,
-            rx,
-        };
-        match (img, initial.image) {
-            (Some(img), _) => app.set_image(&cc.egui_ctx, img),
-            (None, Some(Err(e))) => {
-                cc.egui_ctx
-                    .send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                        "{} — {e}",
-                        title(None)
-                    )))
-            }
-            (None, _) => {}
-        }
-        if initial.scan_pending && !app.entries.is_empty() {
-            let (src, cfg, tx, ctx) = (
-                app.source.clone(),
-                app.cfg.clone(),
-                app.tx.clone(),
-                cc.egui_ctx.clone(),
-            );
-            let name = app.entries[0].name.clone();
-            app.pool.spawn(move || {
-                let _ = tx.send(Msg::Listing(launch::rescan(src, &cfg, &name)));
-                ctx.request_repaint();
-            });
-        }
-        Ok(app)
-    }
-
-    fn set_image(&mut self, ctx: &egui::Context, img: ColorImage) {
-        // Replacing the handle frees the previous texture.
-        self.tex = Some(ctx.load_texture("image", img, TextureOptions::LINEAR));
-        log::debug!(
-            "startup: texture queued at {} ms",
-            rapidimg_core::since_start()
-        );
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title(
-            self.entries.get(self.idx),
-        )));
-    }
-
-    fn go(&mut self, ctx: &egui::Context, step: isize) {
-        let n = self.entries.len();
-        if n < 2 {
-            return;
-        }
-        self.idx = (self.idx as isize + step).rem_euclid(n as isize) as usize;
-        self.seq += 1;
-        let (seq, src, cfg, tx, ctx2) = (
-            self.seq,
-            self.source.clone(),
-            self.cfg.clone(),
-            self.tx.clone(),
-            ctx.clone(),
-        );
-        // shortcut: one MediaEntry clone per navigation (small: name + metadata).
-        let entry = self.entries[self.idx].clone();
-        let screen = ctx.input(|i| {
-            let ppp = i.pixels_per_point;
-            i.viewport()
-                .monitor_size
-                .map(|s| ((s.x * ppp) as u32, (s.y * ppp) as u32))
-        });
-        self.pool.spawn(move || {
-            let img = launch::decode_entry(src.as_ref(), &entry, Want::Fast, &cfg, None, screen)
-                .map(|d| d.as_ref().map(to_color_image));
-            let _ = tx.send(Msg::Image { seq, img });
-            ctx2.request_repaint();
-        });
-    }
+    viewer: viewer::Viewer,
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.viewer.filter_input(raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                Msg::Image { seq, img } if seq == self.seq => match img {
-                    Ok(Some(img)) => self.set_image(&ctx, img),
-                    Ok(None) => {}
-                    Err(e) => ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                        "{} — {e}",
-                        title(None)
-                    ))),
-                },
-                Msg::Image { .. } => {}
-                Msg::Listing(Ok((entries, idx))) => {
-                    self.entries = entries;
-                    self.idx = idx;
-                }
-                Msg::Listing(Err(e)) => log::warn!("folder scan failed: {e:#}"),
-            }
-        }
-        let (next, prev, quit) = ctx.input(|i| {
-            use egui::Key::*;
-            (
-                i.key_pressed(ArrowRight) || i.key_pressed(Space) || i.key_pressed(PageDown),
-                i.key_pressed(ArrowLeft) || i.key_pressed(Backspace) || i.key_pressed(PageUp),
-                i.key_pressed(Escape) || i.key_pressed(Q),
-            )
-        });
-        if quit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        if next || prev {
-            self.go(&ctx, if next { 1 } else { -1 });
-        }
-        let rect = ui.max_rect();
-        ui.painter().rect_filled(rect, 0.0, Color32::from_gray(18));
-        if let Some(tex) = &self.tex {
-            // Fit, never upscale: texture pixels -> points.
-            let px = tex.resolution_vec2() / ctx.pixels_per_point();
-            let scale = (rect.width() / px.x).min(rect.height() / px.y).min(1.0);
-            let r = egui::Rect::from_center_size(rect.center(), px * scale);
-            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            ui.painter().image(tex.id(), r, uv, Color32::WHITE);
+        self.viewer.frame(ui);
+        if self.viewer.wants_quit() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }
 
 fn main() -> eframe::Result {
     rapidimg_core::mark_start();
+    // RUST_LOG overrides, e.g. RUST_LOG=rapidimg=debug for per-image decode timings.
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("rapidimg=info,warn"),
     )
     .format_timestamp_millis()
     .init();
-    let path = std::env::args_os()
-        .nth(1)
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--decode-check") {
+        let paths: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
+        let ok = !paths.is_empty() && launch::decode_check(&paths, |line| println!("{line}"));
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    let mut gallery = false;
+    let mut path = None;
+    for a in args {
+        match a.to_str() {
+            Some("--gallery" | "-g") => gallery = true,
+            Some("--help" | "-h") => {
+                print!("{USAGE}");
+                return Ok(());
+            }
+            Some("--version" | "-V") => {
+                println!("rapidimg-egui {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            _ => path = Some(PathBuf::from(a)),
+        }
+    }
+    let path = path.unwrap_or_else(|| PathBuf::from("."));
     if !path.exists() {
-        eprintln!(
-            "rapidimg-egui: {} not found\nusage: rapidimg-egui [PATH]",
-            path.display()
-        );
+        eprintln!("rapidimg-egui: {} not found\n\n{USAGE}", path.display());
         std::process::exit(1);
     }
     let cfg = Arc::new(Config::load());
+    // A folder or archive opens in `general.launch_view`; `--gallery` forces the grid.
+    let container = path.is_dir() || source::is_archive_path(&path);
+    let gallery = gallery || (container && cfg.general.launch_view == config::LaunchView::Gallery);
+    // Decoding runs on its own pool so it never competes with the UI thread.
     let pool = Arc::new(
         rayon::ThreadPoolBuilder::new()
             .num_threads(cfg.decode_threads())
@@ -230,35 +100,50 @@ fn main() -> eframe::Result {
             .build()
             .expect("failed to start decode thread pool"),
     );
-    // Start the first decode before eframe creates the window and GL context.
+    // Start the first decode and the font lookup before eframe creates the window.
     let (boot_tx, boot_rx) = channel();
-    {
+    if gallery {
+        let _ = boot_tx.send(Started::Gallery(path));
+    } else {
         let cfg = cfg.clone();
         pool.spawn(move || {
             let r = launch::prepare(&path, &cfg).map(|mut i| {
-                let img = match &i.image {
-                    Some(Ok(d)) => Some(to_color_image(d)),
-                    _ => None,
-                };
-                // The pixels now live in `img`; drop the RGBA copy on this thread.
-                if let Some(Ok(d)) = &mut i.image {
-                    d.pixels = Vec::new();
-                }
+                let name = i
+                    .entries
+                    .first()
+                    .map(|e| e.name.clone())
+                    .unwrap_or_default();
+                // shortcut: the GL limit is unknown before the window; 16384 px (the decoder
+                // cap) fits current desktop GPUs. Later decodes use the real limit.
+                let img = i.image.take().map(|r| {
+                    r.and_then(|d| viewer::prepare(d, &name, decode::MAX_TEXTURE as usize))
+                });
                 (i, img)
             });
             log::debug!(
                 "startup: first image ready at {} ms",
                 rapidimg_core::since_start()
             );
-            let _ = boot_tx.send(r);
+            let _ = boot_tx.send(Started::Image(Box::new(r)));
         });
     }
+    let (font_tx, font_rx) = channel();
+    {
+        let theme = cfg.theme.clone();
+        pool.spawn(move || {
+            let font = rapidimg_core::font::resolve(&theme, None);
+            let _ = font_tx.send(font.family.as_deref().and_then(theme::find_faces));
+        });
+    }
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(format!("{}rapidimg", title_prefix()))
+        .with_app_id("rapidimg")
+        .with_inner_size([1280.0, 840.0])
+        .with_min_inner_size([320.0, 240.0])
+        .with_decorations(!cfg.general.borderless)
+        .with_fullscreen(cfg.general.start_fullscreen);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(title(None))
-            .with_app_id("rapidimg")
-            .with_inner_size([1280.0, 840.0])
-            .with_min_inner_size([320.0, 240.0]),
+        viewport,
         ..Default::default()
     };
     log::debug!(
@@ -266,8 +151,41 @@ fn main() -> eframe::Result {
         rapidimg_core::since_start()
     );
     eframe::run_native(
-        "rapidimg-egui",
+        "rapidimg",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, cfg, pool, boot_rx)?))),
+        Box::new(move |cc| {
+            log::debug!(
+                "startup: window and GL ready at {} ms",
+                rapidimg_core::since_start()
+            );
+            // Blocks only until the work that started before the window finishes.
+            let started = boot_rx.recv().map_err(|e| e.to_string())?;
+            let faces = font_rx.recv().unwrap_or_else(|e| {
+                log::warn!("font lookup did not finish: {e}");
+                None
+            });
+            let ctx = &cc.egui_ctx;
+            let launch = match started {
+                Started::Gallery(p) => viewer::Launch::Gallery(p),
+                Started::Image(r) => viewer::Launch::Image((*r).map(|(i, img)| {
+                    let name = i
+                        .entries
+                        .first()
+                        .map(|e| e.name.clone())
+                        .unwrap_or_default();
+                    viewer::Initial {
+                        source: i.source,
+                        entries: i.entries,
+                        image: img.map(|r| match r {
+                            Ok(p) => (Some(p.upload(ctx, &name)), None),
+                            Err(e) => (None, Some(e)),
+                        }),
+                        scan_pending: i.scan_pending,
+                    }
+                })),
+            };
+            let viewer = viewer::Viewer::new(ctx, cfg, pool, viewer::Boot { launch, faces });
+            Ok(Box::new(App { viewer }))
+        }),
     )
 }
