@@ -1,0 +1,22 @@
+[package]
+name = "rapidimg-nsh"
+version = "0.3.0"
+edition = "2024"
+description = "Minimal Native Shell (NSH, GTK 4 backend) frontend of rapidimg (benchmark and porting reference)"
+license = "MIT"
+publish = false
+
+[features]
+default = ["codecs"]
+# The same C-library decoders as the GPUI build.
+codecs = ["rapidimg-core/libwebp", "rapidimg-core/libjxl", "rapidimg-core/libavif"]
+
+[dependencies]
+rapidimg-core = { path = "../core" }
+nsh-core = "0.9"
+# Rust-only app: no QuickJS (`js`), web view, shaders, editors or GStreamer.
+nsh-platform-linux = { version = "0.9", default-features = false }
+rayon = "1.12"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+anyhow = "1"

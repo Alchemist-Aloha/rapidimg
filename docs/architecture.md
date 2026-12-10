@@ -6,12 +6,18 @@ reads, folder scans) runs off the UI thread.
 - `crates/core` (`rapidimg-core`): no UI toolkit. Config, sources, decoders, the byte LRU and
   the launch path. Its pixels are straight RGBA8; any frontend links it.
 - the root crate (`rapidimg`): the GPUI frontend, one window and one view (`Viewer`).
+- `crates/egui` (`rapidimg-egui`) and `crates/nsh` (`rapidimg-nsh`): minimal frontends (one
+  fitted image, folder stepping). Each is a single `main.rs`, a working example of the port
+  recipe below. egui converts RGBA to premultiplied `Color32` in one parallel pass. NSH hands
+  the RGBA buffer to `ImageSrc::rgba` without a copy.
+- `tools/firstframe`: launch-to-first-image probe (screencopy), see `docs/development.md`.
   It re-imports the core modules at the crate root (`use rapidimg_core::{cache, config, …}`),
   so `crate::decode` and friends still resolve inside it.
 
 Porting to another toolkit means writing a new frontend crate against `rapidimg-core`:
 `launch::prepare` on a worker thread while the window system starts, then
-`launch::decode_entry` per navigation, and upload `Decoded::pixels` in the order the
+`launch::decode_entry` per navigation (`launch::rescan` lists the folder after a single-file
+launch), and upload `Decoded::pixels` in the order the
 toolkit takes (GPUI calls `Decoded::to_bgra` on the pool first). The scheduler (prefetch,
 cancellation, epochs), theming, keymap and UI stay in the GPUI crate.
 
@@ -21,7 +27,7 @@ cancellation, epochs), theming, keymap and UI stay in the GPUI crate.
 | --- | --- | --- |
 | `main.rs` | CLI, logging init, decode thread pool, GPUI app/window, `--decode-check` canary | everything |
 | `core::lib` | `mark_start` / `since_start` startup clock | — |
-| `core::launch` | `prepare` (path → source, listing, first decode), `decode_entry` with its `decoded … in N ms` log line, `entry_key`, `priority_entry`, `sort_listing` | `config`, `decode`, `source` |
+| `core::launch` | `prepare` (path → source, listing, first decode), `rescan`, `decode_entry` with its `decoded … in N ms` log line, `entry_key`, `priority_entry`, `sort_listing` | `config`, `decode`, `source` |
 | `viewer.rs` | View state, scheduler (request/prefetch/cancel), texture cache, rendering, input actions | all modules |
 | `core::source` | `MediaSource` trait, `DirSource`, `ArchiveSource`, sorting, folder-tree listing (`tree_children`, `tree_root`) and folder-jump walk (`neighbor_container`) | `config` |
 | `core::decode` | Magic-byte sniffing, per-format decoders, EXIF, orientation, resize, animation frames | `config`, `source` |

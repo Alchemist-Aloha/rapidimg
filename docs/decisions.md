@@ -3,6 +3,17 @@
 Short records of choices that differ from `specs.md` or that a future reader would question.
 Newest first. Add an entry whenever you deviate from the spec or pick between real options.
 
+## 2026-12-10: Minimal egui and NSH frontends; glow, source-resolution launch
+
+`crates/egui` and `crates/nsh` are porting references and benchmark subjects, not replacements:
+one fitted image and folder stepping, no gallery, zoom, prefetch or theming. egui uses the
+glow (GL ES) renderer. wgpu was 50–90 ms slower to the first image (docs/benchmarks.md). Both
+keep the launch image at source resolution: shrinking it on the pool was not a consistent
+win. NSH is a Rust-only app (no QuickJS) on its GTK 4 backend with GSK `ngl`. It mounts its
+window at once rather than waiting for the decode, because waiting measured no faster.
+Navigation in NSH decodes for a fixed 2560×1440 cover (`shortcut:` comment): NSH exposes no
+monitor size to the app.
+
 ## 2026-12-10: Toolkit-free core crate; RGBA out of the decoders
 
 To port rapidimg to other toolkits (egui, NSH), config, sources, decoders, the byte LRU and the

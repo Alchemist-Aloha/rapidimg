@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/Alchemist-Aloha/rapidimg"
 
 [workspace]
-members = ["crates/core"]
+members = ["crates/core", "crates/egui", "crates/nsh", "tools/firstframe"]
 # `cargo test` at the root also runs the core's decoder and source tests.
 default-members = [".", "crates/core"]
 

@@ -83,6 +83,19 @@ pub fn decode_entry(
     }
 }
 
+/// List `source` again, sorted, and find `current` in it (index 0 if gone). Used after a
+/// launch with `scan_pending`. Blocking: run it on the decode pool.
+pub fn rescan(
+    source: Arc<dyn MediaSource>,
+    cfg: &Config,
+    current: &str,
+) -> anyhow::Result<(Vec<MediaEntry>, usize)> {
+    let mut entries = source.list_entries()?;
+    sort_listing(&mut entries, cfg);
+    let idx = entries.iter().position(|e| e.name == current).unwrap_or(0);
+    Ok((entries, idx))
+}
+
 /// What a frontend installs before its first frame.
 pub struct Initial {
     pub source: Arc<dyn MediaSource>,
@@ -121,4 +134,36 @@ pub fn prepare(path: &Path, cfg: &Config) -> anyhow::Result<Initial> {
         image,
         scan_pending,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_image_decodes_first_then_rescan_finds_it() {
+        let dir = std::env::temp_dir().join(format!("rapidimg-launch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/pngsuite-rgb8.png"
+        );
+        for name in ["a.png", "b.png", "c.png"] {
+            std::fs::copy(png, dir.join(name)).unwrap();
+        }
+        let cfg = Config::default();
+        let i = prepare(&dir.join("b.png"), &cfg).unwrap();
+        assert!(i.scan_pending);
+        assert_eq!(i.entries.len(), 1);
+        let d = i.image.unwrap().unwrap();
+        assert_eq!((d.width, d.height, d.pixels.len()), (32, 32, 32 * 32 * 4));
+        let (entries, idx) = rescan(i.source, &cfg, "b.png").unwrap();
+        assert_eq!((entries.len(), entries[idx].name.as_str()), (3, "b.png"));
+        // A folder lists and sorts up front and decodes its first entry.
+        let f = prepare(&dir, &cfg).unwrap();
+        assert!(!f.scan_pending);
+        assert_eq!(f.entries.len(), 3);
+        assert!(f.image.unwrap().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

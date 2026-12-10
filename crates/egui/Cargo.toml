@@ -1,0 +1,26 @@
+[package]
+name = "rapidimg-egui"
+version = "0.3.0"
+edition = "2024"
+description = "Minimal egui frontend of rapidimg (benchmark and porting reference)"
+license = "MIT"
+publish = false
+
+[features]
+# Renderer: `glow` (OpenGL ES through EGL) by default; `--no-default-features --features wgpu`
+# builds the wgpu (Vulkan) renderer instead. See docs/benchmarks.md for why glow is default.
+default = ["glow", "codecs"]
+glow = ["eframe/glow"]
+wgpu = ["eframe/wgpu"]
+# The same C-library decoders as the GPUI build.
+codecs = ["rapidimg-core/libwebp", "rapidimg-core/libjxl", "rapidimg-core/libavif"]
+
+[dependencies]
+rapidimg-core = { path = "../core" }
+# No default fonts, accesskit, clipboard or X11: nothing here draws text, and fewer
+# subsystems start before the first frame.
+eframe = { version = "0.38", default-features = false, features = ["wayland"] }
+rayon = "1.12"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+anyhow = "1"

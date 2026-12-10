@@ -6,6 +6,10 @@ All notable changes to this project are documented here. Format:
 
 ## [Unreleased]
 
+### Added
+
+- Experimental minimal frontends `rapidimg-egui` (egui) and `rapidimg-nsh` (Native Shell, GTK 4). Each shows one image and steps through its folder with the arrow keys, built from the workspace with `cargo run --release -p rapidimg-egui` or `-p rapidimg-nsh`. They are not packaged. The egui build shows the first image 1.5–2.5× sooner than the main app (see `docs/benchmarks.md`).
+
 ## [0.3.0] - 2026-12-09
 
 ### Added

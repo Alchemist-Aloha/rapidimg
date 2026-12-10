@@ -73,6 +73,34 @@ never log file contents, EXIF GPS coordinates or other personal data at `info` o
   the image (not a compositor presentation timestamp).
 - **Launch versus other viewers:** see [benchmarks.md](benchmarks.md) (local `bench/` scripts,
   headless umbriel).
+- **Launch to first image, frame-accurate:** `tools/firstframe` (committed) spawns a viewer on a
+  private headless umbriel (`tools/firstframe/umbriel-headless.toml`: 240 Hz, no animations,
+  no cheatsheet) and timestamps the first compositor frame whose window centre shows image
+  content, from `wlr-screencopy` presentation times. `--dump FILE.ppm` saves that frame to
+  check it by eye. `tools/firstframe/bench.sh RUNS OUT.jsonl name=BINARY...` runs the
+  interleaved, shuffled matrix with warm-up launches and fresh config dirs, then
+  `summarize.py` prints medians with bootstrap 95% CIs. Images come from `bench/work/img`
+  (`bench/run.sh` builds it). Needs `umbriel`; no other viewer.
+
+## Alternative frontends
+
+`crates/egui` (`rapidimg-egui`) and `crates/nsh` (`rapidimg-nsh`) are minimal frontends over
+`rapidimg-core`: one image fitted to the window, arrow keys / Space / Backspace / Page keys to
+step through the folder or archive, Escape or Q to quit. No gallery, zoom, prefetch, theming
+or settings; they read the same `rapidimg.toml` for decoder and sort options. They are not in
+`default-members`, so `cargo test` and CI do not build them.
+
+```sh
+cargo run --release -p rapidimg-egui -- photo.jpg   # eframe, OpenGL ES via EGL (glow)
+cargo run --release -p rapidimg-egui --no-default-features --features wgpu,codecs -- photo.jpg
+cargo run --release -p rapidimg-nsh -- photo.jpg    # Native Shell 0.9, GTK 4 backend, Rust only
+```
+
+- egui needs EGL/GL ES (Mesa or the NVIDIA EGL driver) and libxkbcommon; with `wgpu`, Vulkan.
+- NSH needs GTK 4.14+ development files (`gtk4`, `pango`, `cairo`). It is a Rust-only NSH app
+  (`nsh-platform-linux` without default features: no QuickJS, web view, GStreamer). NSH
+  forces `GSK_RENDERER=ngl` on NVIDIA unless the variable is set.
+- Both honour `RAPIDIMG_TITLE_PREFIX` and `RUST_LOG=rapidimg=debug` (`startup: …` lines).
 
 ## GUI testing
 

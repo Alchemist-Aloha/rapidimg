@@ -1,0 +1,12 @@
+[package]
+name = "firstframe"
+version = "0.1.0"
+edition = "2024"
+description = "Launch-to-first-image benchmark probe: screencopy frames of a headless compositor"
+license = "MIT"
+publish = false
+
+[dependencies]
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+libc = "0.2"

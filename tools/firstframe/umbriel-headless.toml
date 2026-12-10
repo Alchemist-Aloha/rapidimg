@@ -1,0 +1,10 @@
+# Headless umbriel for launch benchmarks: 240 Hz so frames are 4.2 ms apart, no window
+# animations (a fade-in would delay "image visible"), no startup cheatsheet overlay.
+[general]
+show_cheatsheet = false
+
+[output.HEADLESS-1]
+mode = "1920x1080@240"
+
+[animation]
+enabled = false

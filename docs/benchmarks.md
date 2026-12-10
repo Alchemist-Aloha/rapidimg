@@ -214,6 +214,92 @@ at the cost of taking longer to fill the entire window. Foreground full-size sti
 keeps the same codecs; its timings are not claimed as a speedup. The raw local measurements
 are in `bench/results-memory-2026-12-09.tsv`.
 
+## 2026-12-10: Launch to first image on screen, GPUI vs egui vs NSH frontends
+
+The three frontends share `rapidimg-core` (same decoders, same launch path: the first decode
+starts on the pool before the toolkit initialises). Only the toolkit differs.
+
+### Method
+
+- **Probe:** `tools/firstframe` (in the repo). It spawns the viewer and reads every damaged
+  output frame through `wlr-screencopy` (`copy_with_damage`). The time is the frame's
+  presentation timestamp on CLOCK_MONOTONIC, from just before `spawn`. "Image on screen" is
+  the first frame whose 24×24 px window-centre patch both differs from the pre-launch desktop
+  in ≥ 90% of its pixels and has luma stdev > 2 (textured image, not a flat background).
+  Toolkit-neutral: no viewer log line or self-report is used.
+- **Compositor:** a private headless umbriel (`tools/firstframe/umbriel-headless.toml`):
+  1920×1080 at 240 Hz (frames 4.2 ms apart), window animations off, startup cheatsheet off.
+  The first harness run found that the cheatsheet overlay at the output centre tripped
+  the detector. That is why the "differs from the desktop" test exists.
+- **Check:** `--dump` frames of every frontend were compared by eye on the 24 MP JPEG and a
+  photo. Same image, same colours (no R/B swap), fitted and centred.
+- **Runs:** 20 trials per cell. In each trial the viewer order is shuffled per image, and two
+  warm-up launches per viewer and image are discarded. The page cache is warm. Every viewer
+  gets an empty `XDG_CONFIG_HOME` (defaults). 0 of 480 measured launches failed detection.
+- **Machine:** 32 threads, RTX 3070 (NVIDIA 620.85), CachyOS kernel 7.4.0-rc5, `powersave`
+  governor. Release builds of `alt-frontends`: GPUI (`rapidimg`), egui 0.38 / eframe with
+  the glow renderer (`rapidimg-egui`), NSH 0.9 on GTK 4.24 with GSK `ngl` (`rapidimg-nsh`).
+- Raw data: `tools/firstframe/results/frontends-2026-12-10.jsonl`.
+
+### First image on screen (ms from spawn)
+
+Median [bootstrap 95% CI of the median] (IQR). "decode" is `--decode-check` on the same file.
+
+| image | decode | GPUI | egui | NSH |
+|---|---:|---|---|---|
+| 32 px PNG | 0 | 195 [185–208] (184–210) | **78** [73–84] (73–86) | 131 [125–139] (124–141) |
+| 24 MP JPEG | 69 | 285 [279–288] (276–290) | **114** [111–120] (109–124) | 148 [142–153] (142–154) |
+| 24 MP PNG | 141 | 362 [352–376] (349–378) | **185** [183–195] (183–198) | 202 [198–215] (198–216) |
+| 24 MP WebP | 75 | 291 [281–300] (279–302) | **123** [118–130] (115–131) | 150 [143–156] (143–160) |
+| 24 MP JXL | 48 | 261 [256–265] (255–266) | **120** [115–126] (114–129) | 180 [173–186] (172–193) |
+| 24 MP AVIF | 120 | 348 [340–356] (337–359) | **183** [177–186] (176–189) | 192 [184–194] (183–195) |
+| 24 MP HEIC | 657 | 881 [873–886] (872–889) | **705** [698–709] (696–710) | 718 [714–726] (708–727) |
+| RAF (preview) | 5 | 194 [191–200] (188–204) | **83** [76–90] (75–91) | 130 [123–137] (122–142) |
+
+Window first visible (median ms): GPUI and egui map with the image already in their first
+buffer (map = image). NSH maps a blank window at 118–151 ms and the image follows.
+
+### Findings
+
+- **egui is fastest for every format**, 1.5–2.5× faster than GPUI to first image. Its floor
+  (window + EGL context + first frame) is about 78 ms. GPUI's is about 195 ms: its
+  Vulkan/GL device setup and surface test (see the 2026-12-08 notes).
+- **NSH** has a floor of about 125–130 ms (GTK 4 start, engine thread, first mount). It shows
+  the window before the decode ends, so for slow formats (HEIC) the window is up at about
+  120 ms while egui and GPUI stay invisible until the image is ready.
+- With a fast decode, all three are bound by toolkit start-up. With a slow decode (HEIC
+  657 ms), all three converge on decode + 50–220 ms of upload and first frame. GPUI adds the
+  most because it creates its window only after the decode (`docs/architecture.md`, Startup).
+- **Refactor check:** GPUI built from `main` (before the core split) against this branch,
+  same harness, 10 trials: 192/283/355/260/874 ms against 193/287/364/264/876 ms for
+  tiny/JPEG/PNG/JXL/HEIC. Within run-to-run noise: the RGBA→BGRA swap moving to the
+  frontend costs nothing measurable.
+
+### Frontend options measured and not adopted
+
+10 trials each, same harness (`tools/firstframe/results/variants-2026-12-10.jsonl`):
+
+| variant | tiny | JPEG | PNG | JXL | HEIC |
+|---|---:|---:|---:|---:|---:|
+| egui glow (default) | 80 | 109 | 185 | 127 | 713 |
+| egui wgpu (Vulkan) | 151 | 173 | 200 | 208 | 702 |
+| egui, launch image shrunk to 2560×1440 on the pool | 89 | 122 | 196 | 117 | 700 |
+| NSH, GSK `ngl` (default; NSH forces it on NVIDIA) | 129 | 142 | 203 | 180 | 711 |
+| NSH, GSK `gl` | 128 | 149 | 212 | 191 | 712 |
+| NSH, GSK `vulkan` | 208 | 225 | 230 | 250 | 715 |
+| NSH, wait ≤150 ms in the root component so the first mount has the image | 124 | 157 | 211 | 175 | 720 |
+| NSH, launch image shrunk to 2560×1440 | 137 | 142 | 212 | 171 | 734 |
+
+- wgpu's Vulkan start-up costs egui 50–90 ms, which is why glow is the default.
+- Shrinking the launch image saves upload and conversion but spends 15–20 ms resizing. The
+  result is mixed, so both frontends keep source resolution at launch.
+- Waiting in NSH's root component only delays the window. GTK's own start-up is the floor
+  either way.
+
+Limits: one machine and one GPU vendor, a headless compositor (no scanout or real vblank),
+and a warm cache only. Cold-cache launches were not measured: dropping caches needs root.
+Navigation (arrow keys) in the egui and NSH frontends was not exercised by the harness.
+
 ## Re-running
 
 The scripts live in `bench/`. That directory is git-ignored, so they exist only in local checkouts.
