@@ -1,0 +1,7 @@
+launch: sleep 0.3
+viewing: key ctrl-,
+performance: key down
+appearance: key down
+interface: key down
+shortcuts: key down
+close: key escape

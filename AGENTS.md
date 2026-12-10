@@ -1,19 +1,20 @@
 ## Project
 
-rapidimg: Wayland-only GPUI + gpui-kit image viewer. Read `docs/README.md` first; `docs/specs.md`
+rapidimg: Wayland-only egui (eframe, glow) image viewer. Read `docs/README.md` first; `docs/specs.md`
 is the source of truth for behavior, `docs/architecture.md` for how the code is laid out.
+UI changes: check them with `tools/guitest` (private headless compositor only; see
+`docs/development.md` → GUI testing).
 
 ## Conventions
 
 - Borrow first. .clone() is a last resort, not a default fix for the
   borrow checker. If you reach for .clone(), justify it in a comment.
-  (Cloning an `Arc`/`Sender` to move into a pool job or GPUI task is expected and needs no comment.)
-- Threads: nothing blocking on the GPUI UI thread. File I/O, decoding, archive reads and
-  folder scans run on the rayon decode pool (`Viewer::pool`); small CPU work may use
-  `cx.background_spawn`. No `std::thread::sleep` anywhere; wait with
-  `cx.background_executor().timer(..)`.
-- Every pool job sends exactly one `Msg` back. Every `RenderImage` removed from the cache or
-  view goes through `pending_drop` → `window.drop_image`.
+  (Cloning an `Arc`/`Tx`/`Context` to move into a pool job is expected and needs no comment.)
+- Threads: nothing blocking on the UI thread. File I/O, decoding, archive reads, font lookups
+  and folder scans run on the rayon decode pool (`Viewer::pool`). No `std::thread::sleep`
+  anywhere; wait with an `Instant` deadline in `Viewer::tick` and `request_repaint_after`.
+- Every pool job sends exactly one `Msg` back. Textures live only in `TextureHandle`s held by
+  the caches and the view; don't stash extra handles, or eviction stops freeing GPU memory.
 - Naming: snake_case for fns/vars, CamelCase for types, SCREAMING_SNAKE
   for consts. Modules are singular nouns (handler, not handlers).
 
@@ -24,7 +25,7 @@ is the source of truth for behavior, `docs/architecture.md` for how the code is 
   `--decode-check`, argument errors). Use the `log` macros.
 - No .clone() in hot loops without a comment.
 - No unsafe blocks without // SAFETY: explaining the invariant.
-- No X11/XCB dependencies or features (`gpui-kit` stays `default-features = false`).
+- No X11/XCB dependencies or features (`eframe` stays `default-features = false` with `wayland`).
 
 ## Logging (required)
 
@@ -40,7 +41,7 @@ is the source of truth for behavior, `docs/architecture.md` for how the code is 
   - `trace!`: per-frame or per-event noise only.
 - Never silently discard a `Result` from I/O, decoding, watchers or trash operations:
   log it or surface it in the UI. `let _ =` is allowed only for channel sends to a closed
-  receiver, GPUI `update` on a dropped entity, and paint/drop_image calls.
+  receiver and paint calls.
 - Never log file contents, EXIF GPS coordinates or other personal data at `info` or above.
 - New code paths that can fail must come with their log line in the same change.
 

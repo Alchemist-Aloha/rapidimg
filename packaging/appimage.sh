@@ -13,7 +13,7 @@ linuxdeploy --appdir "$app" \
   --executable target/release/rapidimg \
   --desktop-file packaging/rapidimg.desktop \
   --icon-file packaging/rapidimg.svg \
-  --exclude-library 'libvulkan.so*' \
+  --exclude-library 'libEGL.so*' \
   --exclude-library 'libwayland-client.so*' \
   --exclude-library 'libwayland-cursor.so*' \
   --exclude-library 'libwayland-egl.so*' \

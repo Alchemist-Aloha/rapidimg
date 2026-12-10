@@ -7,12 +7,16 @@ license = "MIT"
 repository = "https://github.com/Alchemist-Aloha/rapidimg"
 
 [workspace]
-members = ["crates/core", "crates/egui", "crates/nsh", "tools/firstframe"]
+members = ["crates/core", "crates/nsh", "tools/firstframe", "tools/wldrive"]
 # `cargo test` at the root also runs the core's decoder and source tests.
 default-members = [".", "crates/core"]
 
 [features]
-default = ["libwebp", "libjxl", "libavif", "system-libheif"]
+default = ["glow", "libwebp", "libjxl", "libavif", "system-libheif"]
+# Renderer: `glow` (OpenGL ES through EGL) by default; `--no-default-features --features wgpu,…`
+# builds the wgpu (Vulkan) renderer instead. See docs/benchmarks.md for why glow is default.
+glow = ["eframe/glow"]
+wgpu = ["eframe/wgpu"]
 # Large single-picture HEIF through the system libheif + libde265 on all cores; heic-rs
 # keeps grids (phone photos) and is the fallback.
 system-libheif = ["rapidimg-core/system-libheif"]
@@ -26,23 +30,23 @@ libavif = ["rapidimg-core/libavif"]
 
 [dependencies]
 rapidimg-core = { path = "crates/core" }
-gpui-kit = { version = "0.13", default-features = false, features = ["gpui-pre", "component", "assets"] }
-anyhow = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toml = "1"
-# Already built by GPUI for the portal; used for the GNOME accent color.
-ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
-dirs = "7"
+# Text and AccessKit; no X11 or clipboard. `system_fonts`: glyphs the UI font lacks (e.g. ↑)
+# come from system fonts through fontconfig (dlopened), as under GPUI.
+eframe = { version = "0.38", default-features = false, features = ["wayland", "default_fonts", "accesskit", "system_fonts"] }
 rayon = "1.12"
-notify = { version = "9", default-features = false }
-futures = "0.3"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
-image = { version = "0.25", default-features = false, features = ["gif", "png", "bmp", "tiff", "ico"] }
-flashraw = "0.7"
+anyhow = "1"
+# The GNOME accent color through the settings portal.
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
+futures = "0.3"
+notify = { version = "9", default-features = false }
 trash = "5"
-smallvec = "1"
+flashraw = "0.7"
+dirs = "7"
+serde = "1"
+# Icons (Lucide SVGs in assets/icons) and system font lookup (`resvg::usvg::fontdb`).
+resvg = { version = "0.49", default-features = false, features = ["system-fonts", "memmap-fonts"] }
 
 [profile.release]
 lto = "thin"
@@ -54,7 +58,7 @@ strip = "symbols"
 maintainer = "AlchemistAloha"
 section = "graphics"
 priority = "optional"
-depends = "$auto, libwayland-client0, libvulkan1, libxkbcommon0, libfontconfig1, libheif-plugin-libde265"
+depends = "$auto, libwayland-client0, libwayland-egl1, libegl1, libxkbcommon0, libfontconfig1, libfontconfig1, libheif-plugin-libde265"
 assets = [
   ["target/release/rapidimg", "usr/bin/", "755"],
   ["packaging/rapidimg.desktop", "usr/share/applications/", "644"],

@@ -8,13 +8,19 @@ All notable changes to this project are documented here. Format:
 
 ### Added
 
-- `rapidimg-egui`, an egui build of the viewer with the same behavior, keys, settings and config as the main app: gallery and folder tree, Information panel, Jump to file, Settings, trash with undo, animation, zoom and pan, desktop colors and font. Build it with `cargo run --release -p rapidimg-egui`; it is not packaged yet. It shows the first image about 2× sooner than the main app (1.9–2.4×; 1.25× for HEIC, where decoding dominates; see `docs/benchmarks.md`).
 - Experimental minimal frontend `rapidimg-nsh` (Native Shell, GTK 4): shows one image and steps through its folder with the arrow keys (`cargo run --release -p rapidimg-nsh`). Not packaged.
 
 ### Changed
 
+- rapidimg now runs on egui with OpenGL ES (EGL) instead of GPUI and Vulkan. Behavior, keys, settings and config are unchanged, and it shows the first image about 2× sooner (1.9–2.4×; 1.25× for HEIC, where decoding dominates; see `docs/benchmarks.md`). Packages now depend on EGL (`libglvnd`, Debian `libegl1 libwayland-egl1`) instead of the Vulkan loader.
+- With no UI font set (`theme.font = "system"`), or a family that isn't installed, text uses IBM Plex Sans, else Noto Sans, as before. Characters the font lacks come from other installed fonts.
 - HEIC/HEIF photos open about 40% faster (12 MP phone-style photo: 44 → 26 ms; 24 MP: 79 → 44 ms). 10-bit files now decode straight to 8 bits, which rounds the same way as before, and 8-bit files no longer take the 16-bit path. `heif.prefer_10bit` has no effect anymore.
 - Large single-picture HEIC files (as some cameras and encoders write them) decode on all cores through the system libheif (24 MP: 638 → 164 ms). Tiled phone photos stay on the faster built-in decoder, which is also the fallback. `system-libheif` is now a default feature: packages depend on `libheif` (Debian: also `libheif-plugin-libde265`); without the plugin, HEIF still opens through the built-in decoder.
+
+### Fixed
+
+- `g g` goes to the first image, as documented; it did nothing before.
+- With the gallery's folder tree focused (F6), Up/Down/Enter/Escape move, open and leave the tree. Before, the viewer's own bindings took them, so Escape left the gallery.
 
 ## [0.3.0] - 2026-12-09
 

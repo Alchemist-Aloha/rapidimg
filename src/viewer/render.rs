@@ -5,10 +5,12 @@
 
 use super::{Viewer, Workspace, corner_uvs, past_dead_zone};
 use crate::material::{self, Emphasis, Icon};
+use crate::theme::GpuiText;
 use crate::theme::{Palette, Type, Weight, fade};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, Mesh, Order, Pos2, Rect,
-    RichText, Sense, Stroke, TextureOptions, Ui, UiBuilder, Vec2, pos2, text::LayoutJob, vec2,
+    self, Align, Align2, Color32, CornerRadius, Frame, Id, LayerId, Layout, Margin, Mesh, Order,
+    Pos2, Rect, RichText, Sense, Stroke, TextureOptions, Ui, UiBuilder, Vec2, pos2,
+    text::LayoutJob, vec2,
 };
 use rapidimg_core::config::{self, CanvasBg, InfoStyle, OverlayTrigger, ScrollAction, ToolbarShow};
 use rapidimg_core::decode::Stage;
@@ -81,7 +83,7 @@ fn two_lines(ui: &mut Ui, text: &str, t: Type, font: egui::FontId, color: Color3
 /// One line, truncated with `…` at the end.
 fn truncated(ui: &mut Ui, text: &str, font: egui::FontId, color: Color32) -> egui::Response {
     ui.add(
-        egui::Label::new(RichText::new(text).font(font).color(color))
+        egui::Label::new(RichText::new(text).gpui(font).color(color))
             .truncate()
             .selectable(false),
     )
@@ -95,7 +97,7 @@ pub(super) fn pointer_over_area(ctx: &egui::Context) -> bool {
 }
 
 fn pill_text(ui: &mut Ui, text: &str, t: Type, color: Color32) {
-    ui.label(RichText::new(text).font(t.sm()).color(color));
+    ui.label(RichText::new(text).gpui(t.sm()).color(color));
 }
 
 impl Viewer {
@@ -334,10 +336,11 @@ impl Viewer {
                         modifiers,
                         ..
                     } => {
-                        // GPUI's `pixel_delta(px(20.))`: a wheel line is 20 px.
+                        // GPUI on Wayland scales both kinds by 3 (`SCROLL_LINES` per notch,
+                        // `3.0 *` touchpad pixels), then `pixel_delta(px(20.))`: a line is 20 px.
                         let dy = match unit {
-                            egui::MouseWheelUnit::Point => delta.y,
-                            egui::MouseWheelUnit::Line => delta.y * 20.,
+                            egui::MouseWheelUnit::Point => delta.y * 3.,
+                            egui::MouseWheelUnit::Line => delta.y * 3. * 20.,
                             egui::MouseWheelUnit::Page => delta.y * self.viewport.y,
                         };
                         Some((dy, modifiers.ctrl))
@@ -347,7 +350,11 @@ impl Viewer {
                 .collect();
             (
                 i.pointer.latest_pos(),
-                i.pointer.delta() != Vec2::ZERO,
+                // Any motion event, as GPUI's on_mouse_move: `pointer.delta()` is zero for the
+                // first move after the pointer enters, which would arm the dead zone late.
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::PointerMoved(_))),
                 i.pointer.button_pressed(egui::PointerButton::Middle),
                 wheel,
                 i.pointer.primary_down(),
@@ -451,8 +458,10 @@ impl Viewer {
             if resp.double_clicked() {
                 self.toggle_actual();
             } else if resp.drag_started_by(egui::PointerButton::Primary)
-                && let Some(pos) = resp.interact_pointer_pos()
+                && let Some(pos) = ui.ctx().input(|i| i.pointer.press_origin())
             {
+                // From the press, as GPUI's mouse-down: egui reports the drag only after the
+                // pointer passes its threshold, which would drop that first stretch of motion.
                 self.drag = Some((pos, self.pan));
             }
         }
@@ -501,12 +510,15 @@ impl Viewer {
             .inner_margin(Margin::symmetric(16, 8))
             .show(ui, |ui| {
                 ui.set_width(content.width() - 32.);
-                ui.horizontal(|ui| {
+                // Top-aligned: a centred row would start the zero-height title column halfway
+                // down its minimum height. The tools still centre on the title block's height.
+                ui.horizontal_top(|ui| {
                     let tools_w = 4. * 36. + 2. * 36. + 6. * 4.;
-                    ui.allocate_ui_with_layout(
+                    let title = ui.allocate_ui_with_layout(
                         vec2((ui.available_width() - tools_w).max(40.), 0.),
                         Layout::top_down(Align::Min),
                         |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.;
                             let font = t.font(1.125, Weight::Medium);
                             let label = middle_cut(
                                 ui,
@@ -514,15 +526,18 @@ impl Viewer {
                                 &font,
                                 ui.available_width(),
                             );
-                            ui.label(RichText::new(label).font(font).color(p.on_surface));
+                            ui.label(RichText::new(label).gpui(font).color(p.on_surface));
                             ui.label(
                                 RichText::new(format!("{} images", self.entries.len()))
-                                    .font(t.xs())
+                                    .gpui(t.xs())
                                     .color(p.on_surface_variant),
                             );
                         },
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // Bounded to the title's height: unbounded, Center would use the page's.
+                    let h = title.response.rect.height().max(36.);
+                    let size = vec2(ui.available_width(), h);
+                    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.;
                         self.viewer_tools(ui, p, true);
                         self.tile_size_popover(ui, p, t, tile, saved);
@@ -591,7 +606,9 @@ impl Viewer {
                     ui.allocate_exact_size(vec2(grid_rect.width(), row_h), Sense::hover());
                 for (c, i) in (row * cols..((row + 1) * cols).min(self.entries.len())).enumerate() {
                     let x = row_rect.left() + GRID_INSET + c as f32 * (tile + gap);
-                    let cell = Rect::from_min_size(pos2(x, row_rect.top()), vec2(tile, tile_h));
+                    // Centred in the row, as GPUI's `h_flex` rows placed the cards.
+                    let y = row_rect.top() + GRID_INSET / 2.;
+                    let cell = Rect::from_min_size(pos2(x, y), vec2(tile, tile_h));
                     self.gallery_cell(ui, &p, t, &label_font, i, cell);
                 }
             }
@@ -698,11 +715,11 @@ impl Viewer {
             .show(|ui| {
                 ui.set_width(240.);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Card size").font(t.sm()).color(p.on_surface));
+                    ui.label(RichText::new("Card size").gpui(t.sm()).color(p.on_surface));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("{tile:.0} px"))
-                                .font(t.sm())
+                                .gpui(t.sm())
                                 .color(p.on_surface_variant),
                         );
                     });
@@ -864,17 +881,17 @@ impl Viewer {
                         if loading {
                             ui.label(
                                 RichText::new("Loading…")
-                                    .font(font.clone())
+                                    .gpui(font.clone())
                                     .color(p.primary),
                             );
                         }
                         ui.with_layout(Layout::top_down(Align::Max), |ui| {
                             ui.spacing_mut().item_spacing.y = 0.;
                             let c = p.on_surface_variant;
-                            ui.label(RichText::new(&counter).font(font.clone()).color(c));
+                            ui.label(RichText::new(&counter).gpui(font.clone()).color(c));
                             ui.label(
                                 RichText::new(format!("{zoom}%"))
-                                    .font(font.clone())
+                                    .gpui(font.clone())
                                     .color(c),
                             );
                         });
@@ -883,8 +900,11 @@ impl Viewer {
                     ui.vertical_centered(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.;
-                            let total = 10. * 36. + 9. * 4. + 4.;
-                            ui.add_space(((ui.available_width() - total) / 2.).max(0.));
+                            // GPUI's `justify_center`: centre on the row's width as measured
+                            // last frame (it varies with the tool set).
+                            let lead = ((ui.available_width() - self.toolbar_row_w) / 2.).max(0.);
+                            ui.add_space(lead);
+                            let row_left = ui.cursor().left();
                             for (icon, label, action) in [
                                 (Icon::Minus, "Zoom out", "zoom_out"),
                                 (Icon::Maximize, "Fit to window", "fit"),
@@ -903,7 +923,6 @@ impl Viewer {
                                     self.run(action);
                                 }
                             }
-                            ui.add_space(4.);
                             self.viewer_tools(ui, &p, false);
                             let (label, icon) = match self.cfg.toolbar.show {
                                 ToolbarShow::Mouse => {
@@ -918,6 +937,11 @@ impl Viewer {
                                 .clicked()
                             {
                                 self.cycle_toolbar_show();
+                            }
+                            let w = ui.min_rect().right() - row_left;
+                            if (w - self.toolbar_row_w).abs() > 0.5 {
+                                self.toolbar_row_w = w;
+                                ui.ctx().request_discard("toolbar row width");
                             }
                         });
                     });
@@ -963,7 +987,7 @@ impl Viewer {
                     ui.painter().line_segment(edge, stroke);
                     ui.vertical(|ui| {
                         self.info_header(ui, &p, t, dock.width(), None);
-                        self.info_card(ui, &p, t, dock.width(), dock.height() - 48.);
+                        self.info_card(ui, &p, t, dock.width(), dock.height() - 44.);
                     });
                 });
         } else if self.cfg.overlay.style == InfoStyle::Floating {
@@ -988,7 +1012,7 @@ impl Viewer {
                             ui.set_width(w);
                             ui.vertical(|ui| {
                                 self.info_header(ui, &p, t, w, Some(pos));
-                                self.info_card(ui, &p, t, w, max_h - 48.);
+                                self.info_card(ui, &p, t, w, max_h - 44.);
                             });
                         });
                 });
@@ -1026,7 +1050,7 @@ impl Viewer {
         width: f32,
         drag_from: Option<Pos2>,
     ) {
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, 48.), Sense::click_and_drag());
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, 44.), Sense::click_and_drag());
         if let Some(pos) = drag_from {
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -1148,6 +1172,7 @@ impl Viewer {
                             egui::TextFormat {
                                 font_id: t.font(0.875, Weight::Semibold),
                                 color: p.on_surface,
+                                line_height: Some(t.line(&t.font(0.875, Weight::Semibold))),
                                 ..Default::default()
                             },
                         );
@@ -1158,7 +1183,7 @@ impl Viewer {
                         ui.label(job);
                         ui.label(
                             RichText::new(label)
-                                .font(t.xs())
+                                .gpui(t.xs())
                                 .color(p.on_surface_variant),
                         );
                         for (section, k, v) in rows {
@@ -1169,7 +1194,7 @@ impl Viewer {
                                 ui.spacing_mut().item_spacing.x = 12.;
                                 let kw = ui
                                     .label(
-                                        RichText::new(&k).font(t.sm()).color(p.on_surface_variant),
+                                        RichText::new(&k).gpui(t.sm()).color(p.on_surface_variant),
                                     )
                                     .rect
                                     .width();
@@ -1177,7 +1202,7 @@ impl Viewer {
                                     ui.set_max_width(width - 32. - kw - 12.);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&v).font(t.sm()).color(p.on_surface),
+                                            RichText::new(&v).gpui(t.sm()).color(p.on_surface),
                                         )
                                         .wrap()
                                         .halign(Align::Max),
@@ -1187,6 +1212,11 @@ impl Viewer {
                         }
                     });
             });
+        // The area sizes itself from last frame's content (stale after a dock/float switch or
+        // a new image): lay out again when the details no longer fit but there is room.
+        if out.inner_rect.height() + 0.5 < out.content_size.y.min(max_h.max(40.)) {
+            ui.ctx().request_discard("info details grew");
+        }
         // Scrolling the details keeps a mouse-triggered card up.
         if mouse
             && out
@@ -1242,6 +1272,8 @@ impl Viewer {
                         bottom: 4,
                     })
                     .show(ui, |ui| {
+                        // The field spans the card, as GPUI's `w_full` input.
+                        ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.;
                             let (r, _) = ui.allocate_exact_size(vec2(16., 36.), Sense::hover());
@@ -1253,13 +1285,14 @@ impl Viewer {
                             } else {
                                 (query.clone(), p.on_surface)
                             };
-                            ui.allocate_ui(vec2(avail, 36.), |ui| {
-                                ui.centered_and_justified(|ui| {
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        truncated(ui, &text, t.base(), color);
-                                    });
-                                });
-                            });
+                            ui.allocate_ui_with_layout(
+                                vec2(avail, 36.),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_min_width(avail);
+                                    truncated(ui, &text, t.base(), color);
+                                },
+                            );
                             if material::icon_button(
                                 ui,
                                 &mut self.icons,
@@ -1274,9 +1307,10 @@ impl Viewer {
                             }
                         });
                     });
-                egui::ScrollArea::vertical()
+                let max_h = (self.viewport.y - 40. - 16. - 100.).max(60.);
+                let list = egui::ScrollArea::vertical()
                     .id_salt("search-results")
-                    .max_height((self.viewport.y - 40. - 16. - 100.).max(60.))
+                    .max_height(max_h)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.;
                         if rows.is_empty() {
@@ -1285,7 +1319,7 @@ impl Viewer {
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new("No matching files")
-                                            .font(t.sm())
+                                            .gpui(t.sm())
                                             .color(p.on_surface_variant),
                                     );
                                 });
@@ -1324,12 +1358,24 @@ impl Viewer {
                             }
                         }
                     });
-                (close, pick)
+                let grew = list.inner_rect.height() + 0.5 < list.content_size.y.min(max_h);
+                (close, pick, grew)
             });
         if let Some(st) = &mut self.palette {
             st.reveal = false;
         }
-        let (close, pick) = modal.inner;
+        let (close, pick, grew) = modal.inner;
+        // The dialog's area keeps last frame's size and caps the list with it, so more matches
+        // (reopening after a filtered search, deleting query text) would stay clipped: give the
+        // area room and lay this frame out again.
+        if grew && let Some(mut a) = egui::AreaState::load(ctx, id) {
+            a.size = a.size.map(|s| vec2(s.x, self.viewport.y));
+            ctx.memory_mut(|m| {
+                m.areas_mut()
+                    .set_state(LayerId::new(Order::Foreground, id), a)
+            });
+            ctx.request_discard("palette results grew");
+        }
         if let Some(n) = pick {
             if let Some(st) = &mut self.palette {
                 st.sel = n;

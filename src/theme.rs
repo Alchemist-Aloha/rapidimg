@@ -133,13 +133,29 @@ impl PartialEq for Faces {
     }
 }
 
-/// Find `family` in the system fonts. Blocking (scans the font directories): pool only.
+/// Families tried when no font is set or the set one isn't installed: GPUI's default, then a
+/// common system sans. egui's bundled font is the last resort.
+const DEFAULT_FAMILIES: [&str; 2] = ["IBM Plex Sans", "Noto Sans"];
+
+/// Faces for `family`, or the default families when it is `None` or not installed (one
+/// warning). Blocking (scans the font directories): pool only.
 /// shortcut: no fontconfig aliases or fallback chains; a family fontconfig would substitute
-/// (e.g. `sans-serif`) falls back to egui's default font. Use fontconfig if users ask.
-pub fn find_faces(family: &str) -> Option<Faces> {
+/// (e.g. `sans-serif`) gets the defaults. Use fontconfig if users ask.
+pub fn find_faces(family: Option<&str>) -> Option<Faces> {
     let t = std::time::Instant::now();
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
+    if let Some(f) = family {
+        if let Some(faces) = query(&db, f) {
+            log::debug!("font {f:?} loaded in {} ms", t.elapsed().as_millis());
+            return Some(faces);
+        }
+        log::warn!("UI font {f:?} not found; using the default font");
+    }
+    DEFAULT_FAMILIES.iter().find_map(|f| query(&db, f))
+}
+
+fn query(db: &fontdb::Database, family: &str) -> Option<Faces> {
     let face = |weight: u16| {
         let id = db.query(&fontdb::Query {
             families: &[fontdb::Family::Name(family)],
@@ -148,10 +164,7 @@ pub fn find_faces(family: &str) -> Option<Faces> {
         })?;
         db.with_face_data(id, |data, index| (id, (Arc::new(data.to_vec()), index)))
     };
-    let Some((regular_id, regular)) = face(400) else {
-        log::warn!("UI font {family:?} not found; using the default font");
-        return None;
-    };
+    let (regular_id, regular) = face(400)?;
     // A family without the weight answers with its nearest face; keep only real ones.
     let other = |w| face(w).filter(|(id, _)| *id != regular_id).map(|f| f.1);
     let faces = Faces {
@@ -160,7 +173,6 @@ pub fn find_faces(family: &str) -> Option<Faces> {
         semibold: other(600),
         regular,
     };
-    log::debug!("font {family:?} loaded in {} ms", t.elapsed().as_millis());
     Some(faces)
 }
 
@@ -237,5 +249,19 @@ impl Type {
     /// GPUI's line height (golden ratio) for `font`.
     pub fn line(self, font: &FontId) -> f32 {
         font.size * 1.618
+    }
+}
+
+/// GPUI's text box for egui text: every line is 1.618 × the font size (GPUI's default
+/// `line_height`), with the glyphs centred in it as GPUI's half-leading does.
+pub trait GpuiText {
+    /// Set `font` and GPUI's line height for it.
+    fn gpui(self, font: FontId) -> Self;
+}
+
+impl GpuiText for egui::RichText {
+    fn gpui(self, font: FontId) -> Self {
+        let h = font.size * 1.618;
+        self.font(font).line_height(Some(h))
     }
 }

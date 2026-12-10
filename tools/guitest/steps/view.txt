@@ -1,0 +1,27 @@
+launch: sleep 0.3
+toolbar: move 960 540; move 980 560
+info: key i
+info-next: key l
+info-close: key i
+last: key shift-g
+first: key home
+zoom-in: key +; key +
+actual: key 1
+pan: key d; key s
+fit: key f
+rotate: key r
+flip: key x
+flip-v: key y
+restore: key shift-r; key x; key y
+pill-hidden: key b
+pill-back: key b
+webp: key l
+png: key l
+svg: key l
+heic: key l; sleep 0.5
+raw: key l; sleep 1
+raw-toggle: key shift-e; sleep 1
+past-end: key l; sleep 0.5
+fullscreen: key f11; sleep 0.5
+fullscreen-exit: key f11; sleep 0.5
+quit: key q; sleep 1

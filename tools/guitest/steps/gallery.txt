@@ -1,0 +1,9 @@
+launch: sleep 0.3
+gallery: key tab; sleep 0.5
+grid-right: key right
+grid-down: key down
+grid-open: key enter
+gallery-again: key tab; sleep 0.5
+tree-focus: key f6
+tree-up: key up
+tree-open: key enter; sleep 0.5

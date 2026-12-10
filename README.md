@@ -89,12 +89,12 @@ Release builds for Arch Linux (pacman), Debian/Ubuntu (`.deb`) and a portable Ap
 attached to each [GitHub release](https://github.com/Alchemist-Aloha/rapidimg/releases).
 
 rapidimg needs a Wayland desktop (GNOME, KDE Plasma, Sway, Hyprland, niri and others) and a GPU
-with Vulkan drivers. It does not run on X11.
+with OpenGL ES 3 through EGL (Mesa or the NVIDIA driver). It does not run on X11.
 
 ### Build from source
 
 You need Rust 1.100.1 (installed automatically through `rust-toolchain.toml`), `nasm`, a C
-compiler, and the Wayland, Vulkan, xkbcommon and fontconfig development libraries.
+compiler, and the liblzma, libjxl, libavif and libheif development libraries.
 
 ```sh
 cargo build --release          # binary at target/release/rapidimg

@@ -3,6 +3,35 @@
 Short records of choices that differ from `specs.md` or that a future reader would question.
 Newest first. Add an entry whenever you deviate from the spec or pick between real options.
 
+## 2026-12-10: egui replaces GPUI as the app
+
+The egui frontend is now the root `rapidimg` crate and the GPUI frontend (`gpui-pre`,
+`gpui-kit`) is gone. This departs from `specs.md` §1.1 (framework `gpui` + `gpui-kit`, Vulkan
+rendering, `RenderImage` uploads) and §6 (Vulkan runtime dependencies): rendering is OpenGL ES
+through EGL (eframe's glow backend, the faster of eframe's two renderers to first image), so
+the packages depend on `libEGL`/`libwayland-egl` instead of the Vulkan loader. `--features
+wgpu` (with the codec features) still builds a Vulkan renderer.
+
+Parity was checked with a headless A/B harness (`tools/guitest`, `tools/wldrive`): the same
+input on the same disposable data against the last GPUI build, a screenshot per step (view,
+pointer and drag-pan, toolbar clicks, gallery and tree, jump palette, Settings pages and edits,
+trash/undo, folder watcher, animation, live font reload). Differences found that way were fixed
+in egui to match GPUI (toolbar dead zone on the first move, Ctrl+wheel rate, line heights,
+Settings focus and rail pitch, palette width and result count, tree divider, drag start, toolbar
+centring, gallery header and Information card heights, default font). What remains is
+sub-pixel text and image filtering.
+
+Deliberately not carried over, because GPUI contradicted the documented behavior:
+
+- `g g` (go to first image) never fired under GPUI; it works.
+- With the folder tree focused (F6), GPUI's global keymap took Up/Down/Enter/Escape, so Escape
+  left the gallery. The tree now gets those keys first, as the CHANGELOG described.
+
+Font fallback now follows GPUI rather than egui: with no font set, or a family that isn't
+installed, IBM Plex Sans then Noto Sans; glyphs the font lacks come from system fonts through
+fontconfig (eframe `system_fonts`, dlopened). This supersedes the "unknown family uses
+egui's built-in font" note in the port entry below.
+
 ## 2026-12-10: HEIF decodes to RGBA8; libheif (default) only for large single pictures
 
 `heif.prefer_10bit` decoded 10-bit HEIF to RGBA16 and rounded to 8 bits on one thread, on

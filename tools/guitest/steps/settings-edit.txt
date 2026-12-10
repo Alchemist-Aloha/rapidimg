@@ -1,0 +1,5 @@
+launch: sleep 0.3
+open: key ctrl-,
+dropdown: click left 1236 350
+pick: key down; key enter
+close: key escape

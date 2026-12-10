@@ -1,0 +1,9 @@
+launch: sleep 0.3
+palette: key ctrl-p
+type: type pla
+down: key down
+confirm: key enter
+reopen: key ctrl-p
+filter: type pl
+unfilter: key backspace backspace
+escape: key escape

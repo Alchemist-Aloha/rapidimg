@@ -8,11 +8,13 @@ reads, folder scans) runs off the UI thread.
   (`palette`, colors as `Rgba`), UI font (`font`), default keymap and action labels
   (`keymap`), and layout constants, choice tables and small UI helpers (`ui`: grid layout,
   fuzzy palette match, prefetch window, name truncation). Its pixels are straight RGBA8.
-- the root crate (`rapidimg`): the GPUI frontend, one window and one view (`Viewer`).
-- `crates/egui` (`rapidimg-egui`): the GPUI viewer ported to egui/eframe (glow) with the same
-  behavior, see "egui frontend" below.
+- the root crate (`rapidimg`): the egui/eframe frontend (glow: OpenGL ES through EGL), one
+  window and one view (`Viewer`). Until 0.4 this was a GPUI frontend; see
+  `docs/decisions.md` (2026-12-10).
 - `crates/nsh` (`rapidimg-nsh`): minimal frontend (one fitted image, folder stepping), a
   single `main.rs`. It hands the RGBA buffer to `ImageSrc::rgba` without a copy.
+- `tools/guitest` + `tools/wldrive`: scripted GUI scenarios with screenshots on a private
+  headless compositor, see `docs/development.md`.
 - `tools/firstframe`: launch-to-first-image probe (screencopy), see `docs/development.md`.
   It re-imports the core modules at the crate root (`use rapidimg_core::{cache, config, …}`),
   so `crate::decode` and friends still resolve inside it.
@@ -21,7 +23,7 @@ Porting to another toolkit means writing a new frontend crate against `rapidimg-
 `launch::prepare` on a worker thread while the window system starts, then
 `launch::decode_entry` per navigation (`launch::rescan` lists the folder after a single-file
 launch), and upload `Decoded::pixels` in the order the
-toolkit takes (GPUI calls `Decoded::to_bgra` on the pool first). Colors, fonts, default keys
+toolkit takes (egui takes RGBA as is; `Decoded::to_bgra` exists for BGRA toolkits). Colors, fonts, default keys
 and layout rules come from the core; the scheduler (prefetch, cancellation, epochs) is
 written per frontend against its toolkit's executor and texture type.
 
@@ -29,35 +31,39 @@ written per frontend against its toolkit's executor and texture type.
 
 | Module | Owns | Talks to |
 | --- | --- | --- |
-| `main.rs` | CLI, logging init, decode thread pool, GPUI app/window, `--decode-check` canary | everything |
+| `main.rs` | CLI, logging init, decode thread pool, boot decode and font lookup on the pool before eframe starts, `eframe::App` glue (`raw_input_hook` → `Viewer::filter_input`, `ui` → `Viewer::frame`), `--decode-check` canary | everything |
 | `core::lib` | `mark_start` / `since_start` startup clock | — |
 | `core::launch` | `prepare` (path → source, listing, first decode), `rescan`, `decode_entry` with its `decoded … in N ms` log line, `entry_key`, `priority_entry`, `sort_listing` | `config`, `decode`, `source` |
-| `viewer.rs` | View state, scheduler (request/prefetch/cancel), texture cache, rendering, input actions | all modules |
+| `viewer.rs` | View state, scheduler (request/prefetch/cancel), texture cache, `Msg` handling, actions (`run(name)`), key dispatch, timers (`tick`), theme reload | all modules |
+| `viewer/render.rs` | Per-frame layout: canvas (image mesh, checkerboard), toolbar, edge pill, toast, gallery grid, Information panel, Jump to file, pointer input | `viewer`, `material`, `theme` |
+| `viewer/tree.rs` | Gallery folder tree: listings, expansion, flattened rows | `core::source` |
+| `viewer/settings.rs` | Settings modal: rail, pages, dropdowns, key capture | `core::ui`, `keys` |
 | `core::source` | `MediaSource` trait, `DirSource`, `ArchiveSource`, sorting, folder-tree listing (`tree_children`, `tree_root`) and folder-jump walk (`neighbor_container`) | `config` |
 | `core::decode` | Magic-byte sniffing, per-format decoders, EXIF, orientation, resize, animation frames | `config`, `source` |
 | `core::cache` | `ByteLru`: byte-bounded LRU with pinning, returns evicted values | — |
 | `core::palette` | Color schemes (Noctalia, KDE `kdeglobals`, GNOME, built-ins), Material 3 role mapping to `Rgba` | `config` |
-| `palette.rs` | GPUI `Palette` (`Hsla`) from the core one, gpui-kit theme push | `core::palette` |
 | `core::font` | UI font (`UiFont`: family + rem size) from Noctalia, KDE, GNOME (portal) or the config | `config` |
-| `font.rs` | GPUI `UiFont` global over `core::font` | `core::font` |
+| `theme.rs` | egui `Palette` (`Color32`) from `core::palette`, visuals, system font faces via fontdb, type scale and GPUI-compatible line heights (`GpuiText`) | `core::palette`, `core::font` |
 | `core::keymap` | Default bindings in display order (`DEFAULT_KEYS`), `[keys]` overrides, action labels | `config` |
 | `core::ui` | Shared constants (thumb size, delays, toast time), Settings choice tables, `grid`, `palette_matches`, `in_window`, `frame_delay_ms`, name and size formatting | — |
-| `material.rs` | Material 3 button variants, tonal toolbar, dialog and section primitives | `palette`, gpui-kit |
-| `keys.rs` | Actions (`actions!`) bound from `core::keymap`, key contexts, rebinding | `core::keymap` |
+| `material.rs` | Lucide icons (resvg, tinted, cached), Material 3 buttons, rail items, dialog and toolbar containers | `theme` |
+| `keys.rs` | Keystroke syntax (`ctrl-shift-x`, `g g`), exact-modifier matching, 1 s sequence timeout, key contexts (Main, Palette, Settings, Capture) | `core::keymap` |
+| `portal.rs` | `rapidimg-portal` thread: color-scheme, accent, GNOME font name, reduced motion via ashpd | — |
 | `core::config` | `rapidimg.toml` schema with defaults, `read`, comment-preserving `write` (`toml_edit`) | — |
 
 ## Startup
 
 1. `main` loads the config, builds the decode pool and calls `viewer::boot`. A folder or archive
    path starts in the gallery only with `--gallery` or `general.launch_view = "gallery"`.
-2. Otherwise `boot` prepares the first displayable image on the pool while GPUI starts. For a
+2. Otherwise `main` prepares the first displayable image (and resolves the UI font) on the
+   pool while eframe starts. For a
    folder or archive this includes opening and sorting its entries. RAW starts with its configured preview or full development.
-3. GPUI awaits the pool's one-shot result without blocking its event loop, then opens the
-   window. Its first frame uses the prepared image or the open/decode error. Window creation,
-   including GPUI's surface-dependent GPU setup, follows the decode.
+3. eframe creates the window and GL context; the app creator then waits for the pool's
+   one-shot result and uploads it, so the first frame already shows the prepared image or the
+   open/decode error.
 4. For a single image the folder scan and prefetch do not gate the window. Prefetch (neighbour
    decodes and folder preload) stays closed until the first image or its error has been
-   presented: the first `render` that has either registers `window.on_next_frame`, which sets
+   presented: the frame that shows either arms `prefetch_armed`, and the next frame sets
    `Viewer::prefetch_open` and calls `prefetch`. Until then `prefetch` returns at once, so
    neighbour decodes never compete with GPU setup, texture upload or the first present. For a gallery
    launch, neither the listing nor any thumbnail decode gates the window.
@@ -68,22 +74,22 @@ written per frontend against its toolkit's executor and texture type.
 ## Threads and data flow
 
 ```text
- UI thread (GPUI)                          rapidimg-decode-N (rayon pool)
- ────────────────                          ──────────────────────────────
+ UI thread (eframe)                        rapidimg-decode-N (rayon pool)
+ ──────────────────                        ──────────────────────────────
  action / mouse ─► Viewer::set_index
                    ├─ cache hit ─► display()
                    └─ request(idx) ─────────► job: check epoch + prefetch window
-                      prefetch(±N) ───────►      read_bytes ─► decode ─► RenderImage
+                      prefetch(±N) ───────►      read_bytes ─► decode ─► load_texture
                                                  │
- on_msg(Msg::Image) ◄── unbounded channel ◄──────┘
-   ├─ cache.insert (evicted → pending_drop → window.drop_image next frame)
+ on_msg(Msg::Image) ◄── channel + repaint ◄──────┘
+   ├─ cache.insert (evicted TextureHandle dropped → texture freed)
    └─ if still current → display() (RAW preview → full hot-swap keeps zoom/pan)
 ```
 
 - **Pool:** `rayon::ThreadPool` built in `main` (`performance.decode_threads`, 0 = cores−1).
   Decoders that parallelize internally (heic-rs grids, flashraw, jxl-oxide) run on the same pool.
-- **Channel:** `futures::channel::mpsc::unbounded<Msg>`; one GPUI task drains it and calls
-  `Viewer::on_msg`. Every job sends exactly one message so in-flight bookkeeping can't leak.
+- **Channel:** an mpsc channel wrapped in `Tx`, whose `send` also requests a repaint; each
+  frame drains it into `Viewer::on_msg`. Every job sends exactly one message so in-flight bookkeeping can't leak.
 - **Epoch:** `Viewer::epoch` increments on every `open()`. Jobs carry the epoch they were
   started under; results for an old epoch are ignored. (`gen` is reserved in edition 2024.)
 - **Cancellation:** before and after a speculative decode, its worker checks the source epoch,
@@ -107,7 +113,9 @@ written per frontend against its toolkit's executor and texture type.
   with random sort, which would reshuffle the order. Otherwise a pool job runs the same walk and
   replies with `Msg::Jump`, which calls `open()` (or flashes "No next folder"). `leave_source` and sort/archive config changes clear the slots;
   the epoch makes in-flight preload replies stale.
-- **Small UI-thread work** (rotate/flip re-layout of pixels) uses `cx.background_spawn`.
+- **Timers** (rescan debounce, full-resolution delay, animation frames, auto-hide, toast) are
+  `Instant` deadlines checked by `tick` each frame; `frame` ends with
+  `request_repaint_after(next deadline)`.
 - **Watcher thread (`notify`):** one watcher covers `~/.config/rapidimg/` (config and
   `colors.toml`), Noctalia, Luciole, for the KDE scheme or font `~/.config` itself (only
   `kdeglobals` counts) and, for the Noctalia font, Noctalia's state dir (only `settings.toml`
@@ -118,8 +126,9 @@ written per frontend against its toolkit's executor and texture type.
   job runs `config::write` (read, edit with `toml_edit`, write a temp file, rename) under a
   process-wide mutex and replies with `Msg::Saved`. The watcher then delivers an equal config,
   which `apply_config` ignores.
-- **Portal accent:** a GPUI task reads the xdg-desktop-portal accent color through `ashpd`
-  (already built by GPUI) and follows changes. It only feeds the GNOME scheme.
+- **Portal:** the `rapidimg-portal` thread reads the xdg-desktop-portal color scheme, accent
+  color, GNOME font name and reduced-motion setting through `ashpd` and follows changes. The
+  accent only feeds the GNOME scheme.
 
 | `Msg` | Sent by | Effect |
 | --- | --- | --- |
@@ -145,9 +154,8 @@ written per frontend against its toolkit's executor and texture type.
 3. EXIF via `kamadak-exif` fills the HUD and gives orientation; applied for formats whose
    decoders don't already orient (JPEG/PNG/WebP/TIFF…, not HEIF/JXL/RAW display output).
 4. `limit_size` downsamples anything over `MAX_TEXTURE` (16384 px) once.
-5. The core returns RGBA. The GPUI frontend swaps to BGRA in place on the pool
-   (`Decoded::to_bgra`; GPUI `RenderImage` is BGRA), after any display-copy resize, so only
-   the retained pixels get converted.
+5. The core returns RGBA; the decode job uploads it as an egui `TextureHandle` on the pool
+   (`Context::load_texture` is thread-safe), so the UI thread never copies pixels.
 6. `Want::Fast` navigation and prefetch shrink native RGBA to cover the screen. `Decoded::full_width` carries
    the source width when the result is smaller.
 
@@ -216,19 +224,21 @@ copy or RAW preview. A screen copy or preview that arrives late never replaces t
 texture on screen.
 Weight = width × height × 4 × frames. `MemoryPolicy` resolves the preset and explicit cache
 overrides. Changes resize both `ByteLru` caches live. The displayed image and visible
-thumbnails are pinned. Evicted textures go through `pending_drop` → `window.drop_image`.
+thumbnails are pinned. Dropping the last `TextureHandle` of an evicted entry frees its texture.
 
 ## Rendering
 
-- Canvas: a GPUI `canvas()` element calls `window.paint_image(bounds, image_bounds, …)`;
-  zoom is device pixels per image pixel, so 100% is 1:1 on fractional-scale outputs. The
-  checkerboard background tiles a cached 240×240 `RenderImage` (`Viewer::checker_tex`),
-  dropped via `pending_drop` on theme changes.
-- Rotation/flip are CPU re-layouts of the base texture (GPUI sprites can't be transformed).
-- The canvas toolbar, gallery controls and dialogs share Material 3 components. Missing
-  tonal-container roles are derived once when resolving the selected desktop or built-in scheme.
-- Gallery: `uniform_list` of rows. The rows laid out in a frame queue their thumbnails
-  (`request_thumb` → `thumbs_queue`, in reading order) and record `gallery_visible`.
+- Canvas: one textured mesh per image; zoom is device pixels per image pixel, so 100% is 1:1
+  on fractional-scale outputs. Rotation and flips permute the quad's UVs (`corner_uvs`), no
+  pixel re-layout. The checkerboard tiles a cached 240×240 texture (`Viewer::checker`),
+  rebuilt when its colors change.
+- The canvas toolbar, gallery controls and dialogs share Material 3 components
+  (`material.rs`). Missing tonal-container roles are derived once when resolving the selected
+  desktop or built-in scheme. Text uses GPUI's 1.618× line height (`GpuiText`) so layouts keep
+  the sizes they had under GPUI. The toolbar's button row is centered with its measured width
+  (`toolbar_row_w`); a frame whose measurement changed is discarded and laid out again.
+- Gallery: a `ScrollArea::show_rows` of grid rows. The rows laid out in a frame queue their
+  thumbnails (`request_thumb` → `thumbs_queue`, in reading order) and record `gallery_visible`.
   `start_thumbs` caps concurrent decodes at one (Low), two (Balanced), or four (High),
   limited by pool size. It drops queued cells that have scrolled out of view. A listing
   generation prevents late thumbnails from being assigned to a reordered row. Jobs are
@@ -238,32 +248,32 @@ thumbnails are pinned. Evicted textures go through `pending_drop` → `window.dr
   later ones down. The generation bump discards in-flight jobs for old indices.
 - The jump palette caches its matches (`PaletteState::matches`) and re-scores only when the
   query or listing changes.
-- Key contexts on the root: `RapidImg` normally, `RapidImgPalette` while the jump palette is
-  open, `RapidImgSettings` on the settings page (only Escape/Ctrl+, bound), and
-  `RapidImgCapture` (nothing bound) while a rebind waits, so the keystroke reaches
-  `on_key_down`. `keys::bind` clears and rebuilds the whole keymap on config changes,
-  including gpui-kit's `PopupMenu` keys for the settings dropdowns.
+- Keys are filtered in `raw_input_hook` before egui widgets see them, so bound keys never
+  reach focus traversal or text fields; unbound keys pass through. `keys::Context` picks the
+  bindings: `Main` normally, `Palette` while the jump palette is open, `Settings` on the
+  settings page (only Escape/Ctrl+, bound) and `Capture` (nothing bound) while a rebind waits.
+  The folder tree, when focused (F6), takes Up/Down/Enter/Escape before the keymap.
 - `viewer::tree` owns the gallery folder panel: listed children per folder, the expanded set and
-  flattened rows (rebuilt only when a listing or expansion changes, rendered by `uniform_list`).
+  flattened rows (rebuilt only when a listing or expansion changes, rendered with `show_rows`).
   `source_ready` reveals each newly opened location by expanding its ancestors from `tree_root`.
   Collapsing drops that folder's listing, so the next expand re-lists it on the pool.
-- `viewer::settings` renders only the selected page, with a scroll handle separate from the rail.
+- `viewer::settings` renders only the selected page, with a scroll area separate from the rail.
   The rail can collapse to icons without unmounting the page or resetting its scroll.
   Keyboard traversal stays in the dialog; capturing a shortcut returns focus to its binding.
-- `palette::apply` pushes the palette into the kit theme with `Theme::update`, which keeps the
-  kit's paint tokens in step (`global_mut` would leave them stale).
 - `Workspace` partitions the viewport into media and the optional Information dock. The dock can
   be on any edge (from `overlay.*_position` by aspect ratio), so the media region has an
   `origin`. Window-coordinate pointer positions go through `Workspace::local` before canvas math
   such as the zoom anchor. The floating Information card never docks; its position lives in
-  `Viewer::info_pos`, and the drag is tracked on both the card and the root, because GPUI only
-  sends mouse-move events to the element under the pointer.
+  `Viewer::info_pos`.
 - Toolbar visibility: `toolbar_visible()` combines `toolbar.show` with the `toggle_pill` flip,
-  pointer hover and a mouse idle timer (`hide_later`, shared with the Information card). While
+  pointer hover and a mouse idle timer (shared with the Information card). While
   the toolbar is hidden, the pointer must move more than `TOOLBAR_DEAD_ZONE` (8 logical px)
   from where it was first seen (`toolbar_anchor`, `past_dead_zone`) to show it. Gallery
   columns, preset zoom, cursor anchoring and keyboard pan all use the media size. Manual zoom
   stays a fixed device-pixel ratio. A pointer-triggered info card does not change the layout.
+- egui sizes scroll areas and popups from the previous frame's content. Where that would show a
+  stale size for one frame (Jump to file results, Information details, the toolbar row), the
+  frame calls `request_discard` and is laid out again before it is shown.
 
 ## Theme
 
@@ -271,45 +281,13 @@ thumbnails are pinned. Evicted textures go through `pending_drop` → `window.dr
 Noctalia `palettes/<Name>.json` (v5), `colorschemes/` (v4), `~/.config/rapidimg/colors.toml`
 (Noctalia template output), Luciole's `colors.toml`, built-in. `kde` parses `kdeglobals`;
 `gnome` uses libadwaita colors plus the portal accent; built-ins are 9-role tables. The
-watcher, `observe_window_appearance` (portal color-scheme) and accent changes trigger reloads;
-`palette::apply` sets the global and repaints.
+watcher and the portal thread (color scheme, accent) trigger reloads; `reload_theme`
+resolves off the UI thread and `Msg::ThemeResolved` → `apply_theme` sets visuals and fonts.
 
-`font::resolve` dispatches on `theme.font` and returns a `UiFont`. `main` resolves it right
-after `gpui_kit::init` (with no GNOME font yet) and names the family on the gpui-kit theme, so
-gpui-kit's deferred `.SystemUIFont` probe is skipped. `reload_theme` re-resolves it, using the
-GNOME `font-name` the portal task reads once after the accent. `render` sets the window rem
-size and the root `font_family` from the global.
-
-## egui frontend (`crates/egui`)
-
-A module-for-module port of the GPUI viewer: the same `Viewer` fields, `Msg` variants,
-scheduler (prefetch window, cancellation, epochs, preloads, thumbnails), watcher, trash/undo,
-gallery, folder tree, Information panel, Jump to file, toast and Settings pages.
-
-| Module | Owns |
-| --- | --- |
-| `main.rs` | CLI (same flags as GPUI), boot decode and font lookup on the pool before eframe starts, `eframe::App` glue (`raw_input_hook` → `Viewer::filter_input`, `ui` → `Viewer::frame`) |
-| `viewer.rs` | State, scheduler, `Msg` handling, actions (`run(name)`), key dispatch, theme reload |
-| `viewer/render.rs` | Per-frame layout: canvas, toolbar, edge pill, toast, Information panel, Jump to file, pointer input |
-| `viewer/tree.rs`, `viewer/settings.rs` | Folder tree; Settings modal with rail, pages and key capture |
-| `keys.rs` | GPUI keystroke syntax (`ctrl-shift-x`, `g g`), exact-modifier matching, 1 s sequence timeout, key contexts (Main, Palette, Settings, Capture) |
-| `theme.rs` | egui `Palette` (`Color32`) from `core::palette`, visuals, system font faces via fontdb, type scale |
-| `material.rs` | Lucide icons (resvg, tinted, cached), Material 3 buttons, rail items, dialog and toolbar containers |
-| `portal.rs` | `rapidimg-portal` thread: color-scheme, accent, GNOME font name, reduced motion via ashpd |
-
-Differences from the GPUI data flow:
-
-- **Textures are created on the pool.** egui's `Context::load_texture` is thread-safe, so a
-  decode job uploads its `TextureHandle` and the `Msg` carries it; the UI thread never copies
-  pixels. Dropping the last handle frees the texture (no `pending_drop`).
-- **Timers** (rescan debounce, full-resolution delay, animation frames, auto-hide) are
-  `Instant` deadlines checked by `tick` each frame; `frame` ends with
-  `request_repaint_after(next deadline)`. `Tx::send` requests a repaint so pool replies wake
-  the UI.
-- **Rotation and flips** are UV permutations on one textured quad (`corner_uvs`), not a CPU
-  re-layout.
-- **Keys** are filtered in `raw_input_hook` before egui widgets see them, so bound keys never
-  reach focus traversal or text fields; unbound keys pass through.
+`font::resolve` dispatches on `theme.font` and returns a `UiFont`. `main` resolves it on the
+pool during startup (with no GNOME font yet) and `theme.rs` loads the family's faces from the
+system fontdb into egui (`set_fonts`), with egui's default fonts as fallback. `reload_theme`
+re-resolves it, using the GNOME `font-name` from the portal thread.
 
 ## Invariants
 
@@ -320,7 +298,8 @@ Differences from the GPUI data flow:
 - File and archive headers are untrusted. Sizes they declare never become an allocation as is:
   pixel buffers are capped at `decode::MAX_PIXELS` (2^28) before decoding where the decoder
   allows it, and archive entry buffers reserve at most 64 MiB up front (`source::entry_buf`).
-- Every `RenderImage` that leaves the cache or the view is passed to `window.drop_image`.
+- Textures are owned only by `TextureHandle`s in the caches and the view; nothing else keeps
+  one alive, so eviction frees GPU memory.
 - Cache keys are built only by `Viewer::key` (through `launch::entry_key`).
 - Decode results are matched to the screen by cache key, never by index: a folder scan or
   rescan can reorder entries while a job is in flight. Index-keyed thumbnails are dropped

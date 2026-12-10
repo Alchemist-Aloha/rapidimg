@@ -16,7 +16,7 @@ One native viewer for ordinary images, camera RAW, HEIF and image archives. An i
 
 ## Operating Context
 
-- Native Linux desktop app on Wayland, built with Rust, GPUI and gpui-kit. No web UI or X11/XWayland fallback.
+- Native Linux desktop app on Wayland, built with Rust and egui (eframe, OpenGL ES through EGL). No web UI or X11/XWayland fallback.
 - Start from a file manager or the `rapidimg` CLI with an image, folder or archive path. `--gallery` opens the thumbnail grid directly.
 - Use keyboard and mouse to move between images, zoom and pan, search filenames in the current source, and show file and EXIF information on demand.
 - Settings and key bindings are user-configurable. Noctalia is the default theme source; KDE, GNOME and built-in alternatives are available.

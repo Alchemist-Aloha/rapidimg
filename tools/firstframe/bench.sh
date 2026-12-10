@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Launch-to-first-image benchmark of rapidimg frontends on a private headless umbriel.
 # usage: tools/firstframe/bench.sh RUNS OUT.jsonl VIEWER=BINARY... 
-#   e.g. bench.sh 20 out.jsonl gpui=target/release/rapidimg egui=target/release/rapidimg-egui
+#   e.g. bench.sh 20 out.jsonl egui=target/release/rapidimg nsh=target/release/rapidimg-nsh
 # Images: one directory per image under $IMG (default bench/work/img, see bench/run.sh), so no
 # viewer lists or prefetches neighbours. Trials are interleaved and the viewer order is shuffled
 # per trial; WARMUP launches per viewer and image are discarded.

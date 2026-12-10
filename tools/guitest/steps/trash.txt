@@ -1,0 +1,5 @@
+launch: sleep 0.3
+trash: key delete; sleep 0.5
+undo: key u; sleep 0.7
+trash-again: key delete; sleep 0.5
+toast-expired: sleep 5

@@ -1,0 +1,4 @@
+launch: sleep 0.3
+gallery: key tab; sleep 0.5
+file-added: sh cp "photos/03 tiny.png" "photos/07 added.png"; sleep 1.5
+file-removed: sh rm "photos/02 plasma.webp"; sleep 1.5

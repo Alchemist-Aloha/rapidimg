@@ -1,0 +1,6 @@
+launch: sleep 0.3
+next-folder: key ]; sleep 0.7
+archive: key ]; sleep 0.7
+archive-next: key l
+prev-folder: key [; sleep 0.7
+edge-first: key [; key [; sleep 0.7

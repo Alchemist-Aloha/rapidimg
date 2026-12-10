@@ -1,96 +1,87 @@
-//! The single GPUI view: navigation state, the decode/prefetch scheduler, the texture cache,
-//! and rendering of the canvas, gallery grid, settings page and Material 3 overlays.
+//! The egui viewer: navigation state, the decode/prefetch scheduler, the texture cache and
+//! every action, ported from the GPUI frontend's `viewer.rs` with the same behavior.
+//! Rendering lives in [`render`], the settings dialog in [`settings`], the gallery folder
+//! tree in [`tree`].
 //!
-//! Threading: decodes run on the dedicated rayon pool and report back through an unbounded
-//! channel drained on the UI thread (`Msg`). Every job carries the source `epoch`, so results
-//! from a folder the user already left are dropped. See `docs/architecture.md`.
+//! Threading: decodes run on the dedicated rayon pool and report back through a channel
+//! drained at the start of each frame (`Msg`); each send also requests a repaint. Every job
+//! carries the source `epoch`, so results from a folder the user already left are dropped.
+//! GPUI's timer tasks are deadlines here (`Timers`), checked every frame; the frame loop
+//! sleeps until the nearest one with `request_repaint_after`. Textures are created on the
+//! pool (`Context::load_texture` is thread-safe) and freed when their last handle drops.
 
+mod render;
 mod settings;
 mod tree;
 
-use crate::cache::{ByteLru, Weigh};
-use crate::config::{
-    self, Boundary, CanvasBg, Config, DisplaySize, DockSide, Edit, InfoStyle, MemoryPolicy,
-    OverlayTrigger, RawMode, ScrollAction, SortBy, ToolbarShow,
+use crate::keys::{self, Keymap, Keystroke, Matcher, Outcome};
+use crate::material::Icons;
+use crate::portal::Portal;
+use crate::theme::{self, Faces, Palette, Type};
+use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, TextureHandle, Vec2, pos2, vec2};
+use rapidimg_core::cache::{ByteLru, Weigh};
+use rapidimg_core::config::{
+    self, Boundary, Config, DisplaySize, DockSide, Edit, InfoStyle, MemoryPolicy, OverlayTrigger,
+    RawMode, SortBy, ToolbarShow,
 };
-use crate::decode::{self, ImageInfo, Stage, Want};
-use crate::keys::{self, *};
-use crate::material;
-use crate::palette::{self, Palette};
-use crate::source::{self, DirSource, MediaEntry, MediaSource};
-use anyhow::Context as _;
-use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedSender, unbounded};
-use futures::channel::oneshot;
-use futures::future::{Either, ready};
-use gpui_kit::assets::IconName;
-use gpui_kit::base::{Disableable, h_flex, v_flex};
-use gpui_kit::component::Sizable;
-use gpui_kit::component::popover::Popover;
-use gpui_kit::component::progress::ProgressCircle;
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::prelude::*;
-use gpui_kit::*;
+use rapidimg_core::decode::{self, ImageInfo, Stage, Want};
 use rapidimg_core::launch::{self, entry_key, priority_entry, sort_listing};
-use rapidimg_core::ui::{
-    GRID_INSET, LOADING_DELAY_MS, RESCAN_DEBOUNCE_MS, SORTS, THUMB, TOOLBAR_DEAD_ZONE, base_name,
-    grid, human_size, in_window, utc_minutes,
-};
-use settings::SettingsState;
+use rapidimg_core::source::{self, DirSource, MediaEntry, MediaSource};
+use rapidimg_core::ui::{RESCAN_DEBOUNCE_MS, THUMB, TOOLBAR_DEAD_ZONE, in_window};
+use rapidimg_core::{font, keymap, palette as core_palette};
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::Duration;
-
-/// Logical size (width and height) of one cached checkerboard tile (20 × 12 px cells).
-const CHECKER_TILE: u32 = 240;
-const CHECKER_CELL: u32 = 12;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 /// The window split into the image region and the optional Information panel.
-struct Workspace {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Workspace {
     /// Top-left of the image region in window coordinates.
-    origin: Point<Pixels>,
-    content: Size<Pixels>,
-    dock: Option<Bounds<Pixels>>,
+    pub origin: Pos2,
+    pub content: Vec2,
+    pub dock: Option<Rect>,
 }
 
 impl Workspace {
-    fn new(viewport: Size<Pixels>, dock: Option<DockSide>) -> Self {
+    pub fn new(viewport: Vec2, dock: Option<DockSide>) -> Self {
         let Some(side) = dock else {
             return Self {
-                origin: Point::default(),
+                origin: Pos2::ZERO,
                 content: viewport,
                 dock: None,
             };
         };
         // Side docks need room for the header and metadata rows; fall back to bottom on narrow windows.
         let side = match side {
-            DockSide::Left | DockSide::Right if viewport.width < px(600.) => DockSide::Bottom,
+            DockSide::Left | DockSide::Right if viewport.x < 600. => DockSide::Bottom,
             other => other,
         };
-        let w = (viewport.width * 0.33).clamp(px(220.), px(344.));
-        let h = (viewport.height * 0.44).min(px(300.));
+        let w = (viewport.x * 0.33).clamp(220., 344.);
+        let h = (viewport.y * 0.44).min(300.);
         let (origin, content, pane) = match side {
             DockSide::Right => (
-                Point::default(),
-                size(viewport.width - w, viewport.height),
-                Bounds::new(point(viewport.width - w, px(0.)), size(w, viewport.height)),
+                Pos2::ZERO,
+                vec2(viewport.x - w, viewport.y),
+                Rect::from_min_size(pos2(viewport.x - w, 0.), vec2(w, viewport.y)),
             ),
             DockSide::Left => (
-                point(w, px(0.)),
-                size(viewport.width - w, viewport.height),
-                Bounds::new(Point::default(), size(w, viewport.height)),
+                pos2(w, 0.),
+                vec2(viewport.x - w, viewport.y),
+                Rect::from_min_size(Pos2::ZERO, vec2(w, viewport.y)),
             ),
             DockSide::Bottom => (
-                Point::default(),
-                size(viewport.width, viewport.height - h),
-                Bounds::new(point(px(0.), viewport.height - h), size(viewport.width, h)),
+                Pos2::ZERO,
+                vec2(viewport.x, viewport.y - h),
+                Rect::from_min_size(pos2(0., viewport.y - h), vec2(viewport.x, h)),
             ),
             DockSide::Top => (
-                point(px(0.), h),
-                size(viewport.width, viewport.height - h),
-                Bounds::new(Point::default(), size(viewport.width, h)),
+                pos2(0., h),
+                vec2(viewport.x, viewport.y - h),
+                Rect::from_min_size(Pos2::ZERO, vec2(viewport.x, h)),
             ),
         };
         Self {
@@ -100,53 +91,59 @@ impl Workspace {
         }
     }
 
-    /// Window point -> image-region point.
-    fn local(&self, p: Point<Pixels>) -> Point<Pixels> {
-        p - self.origin
+    /// The image region in window coordinates.
+    pub fn rect(&self) -> Rect {
+        Rect::from_min_size(self.origin, self.content)
     }
 
-    fn contains_canvas_point(&self, p: Point<Pixels>) -> bool {
+    /// Window point -> image-region point.
+    pub fn local(&self, p: Pos2) -> Pos2 {
+        (p - self.origin).to_pos2()
+    }
+
+    pub fn contains_canvas_point(&self, p: Pos2) -> bool {
         let p = self.local(p);
-        p.x >= px(0.) && p.y >= px(0.) && p.x < self.content.width && p.y < self.content.height
+        p.x >= 0. && p.y >= 0. && p.x < self.content.x && p.y < self.content.y
     }
 }
 
 type Key = (String, bool); // (location + entry name, is full RAW development)
 
+/// A decoded image on the GPU: one texture per animation frame.
 #[derive(Clone)]
-struct Tex {
-    img: Arc<RenderImage>,
+pub(crate) struct Tex {
+    frames: Arc<[(TextureHandle, u32)]>,
+    size: [u32; 2],
     info: Arc<ImageInfo>,
     stage: Stage,
-    /// Width of this decode before the screen copy shrank it (`img` width when not shrunk).
+    /// Width of this decode before the screen copy shrank it (texture width when not shrunk).
     source_w: u32,
 }
 
 impl Tex {
     /// Texture pixels per source pixel: below 1 for a screen copy.
     fn scale(&self) -> f32 {
-        self.img.size(0).width.0 as f32 / self.source_w.max(1) as f32
+        self.size[0] as f32 / self.source_w.max(1) as f32
     }
 }
 
 impl Weigh for Tex {
     fn bytes(&self) -> usize {
-        let s = self.img.size(0);
-        (s.width.0 * s.height.0 * 4) as usize * self.img.frame_count()
+        self.size[0] as usize * self.size[1] as usize * 4 * self.frames.len()
     }
 }
 
 #[derive(Clone)]
-struct Thumb(Arc<RenderImage>);
+struct Thumb(TextureHandle);
 
 impl Weigh for Thumb {
     fn bytes(&self) -> usize {
-        let s = self.0.size(0);
-        (s.width.0 * s.height.0 * 4) as usize
+        let [w, h] = self.0.resolution();
+        w * h * 4
     }
 }
 
-enum Msg {
+pub(crate) enum Msg {
     Opened {
         epoch: u64,
         source: Arc<dyn MediaSource>,
@@ -167,7 +164,7 @@ enum Msg {
     Thumb {
         generation: u64,
         idx: usize,
-        img: Option<Arc<RenderImage>>,
+        img: Option<TextureHandle>,
     },
     Rescan {
         epoch: u64,
@@ -187,7 +184,8 @@ enum Msg {
     Theme,
     /// Theme and UI font resolved off the UI thread.
     ThemeResolved {
-        font: crate::font::UiFont,
+        font: font::UiFont,
+        faces: Option<Faces>,
         palette: Palette,
         dark: bool,
     },
@@ -213,6 +211,23 @@ enum Msg {
         forward: bool,
         listing: Option<(Arc<dyn MediaSource>, Vec<MediaEntry>)>,
     },
+    /// A desktop setting from the portal.
+    Portal(Portal),
+}
+
+/// Sends a `Msg` and wakes the frame loop.
+#[derive(Clone)]
+pub(crate) struct Tx {
+    tx: Sender<Msg>,
+    ctx: egui::Context,
+}
+
+impl Tx {
+    fn send(&self, msg: Msg) {
+        // The receiver is gone only while the app shuts down.
+        let _ = self.tx.send(msg);
+        self.ctx.request_repaint();
+    }
 }
 
 /// A sibling folder listed ahead of time, so crossing a folder boundary skips the scan.
@@ -225,13 +240,13 @@ struct Preload {
 }
 
 #[derive(Clone)]
-enum At {
+pub(crate) enum At {
     Name(String),
     First,
     Last,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum ViewMode {
     /// Recomputed from the window size on every frame.
     Preset(DisplaySize),
@@ -242,14 +257,12 @@ enum ViewMode {
 struct Shown {
     key: Key,
     base: Tex,
-    /// `base` after user rotate/flip (same as base when untransformed).
-    view: Arc<RenderImage>,
 }
 
 struct Toast {
     text: String,
     undo: Option<PathBuf>,
-    _hide: Task<()>,
+    until: Instant,
 }
 
 struct PaletteState {
@@ -258,14 +271,51 @@ struct PaletteState {
     /// listing changes (scoring every entry per frame stalls large folders).
     matches: Vec<usize>,
     sel: usize,
-    scroll: ScrollHandle,
+    /// Scroll the selected row into view on the next frame.
+    reveal: bool,
+}
+
+/// What the startup path hands the viewer before its first frame.
+pub(crate) enum Launch {
+    Gallery(PathBuf),
+    Image(anyhow::Result<Initial>),
+}
+
+/// The launch decode, as textures.
+pub(crate) struct Initial {
+    pub source: Arc<dyn MediaSource>,
+    pub entries: Vec<MediaEntry>,
+    pub image: Option<(Option<Tex>, Option<String>)>,
+    pub scan_pending: bool,
+}
+
+/// Everything the startup thread prepared before the window opened.
+pub(crate) struct Boot {
+    pub launch: Launch,
+    pub faces: Option<Faces>,
+}
+
+/// GPUI timer tasks as deadlines (see the module docs).
+#[derive(Default)]
+struct Timers {
+    /// Folder-watcher debounce for this epoch.
+    rescan: Option<(Instant, u64)>,
+    /// Full decode of `(idx, epoch)` after a pause (RAW development or source resolution).
+    full: Option<(Instant, usize, u64)>,
+    /// Next animation frame of the entry with this key.
+    anim: Option<(Instant, String)>,
+    /// Mouse-trigger Information hide.
+    info_mouse: Option<Instant>,
+    /// Mouse-mode toolbar hide.
+    toolbar_mouse: Option<Instant>,
 }
 
 pub struct Viewer {
     cfg: Arc<Config>,
-    focus: FocusHandle,
     pool: Arc<rayon::ThreadPool>,
-    tx: UnboundedSender<Msg>,
+    tx: Tx,
+    rx: Receiver<Msg>,
+    ctx: egui::Context,
 
     epoch: u64,
     epoch_atomic: Arc<AtomicU64>,
@@ -292,65 +342,65 @@ pub struct Viewer {
     thumbs_queue: VecDeque<usize>,
     /// Entry indices of the gallery rows laid out in the last frame.
     gallery_visible: std::ops::Range<usize>,
-    pending_drop: Vec<Arc<RenderImage>>,
     raw_cancel: Option<flashraw::CancelToken>,
-    /// Pause timer before the shown entry's full decode (RAW development or source resolution).
-    full_timer: Option<Task<()>>,
     /// Shift+E pins the embedded RAW preview instead of the full development.
     raw_prefer_preview: bool,
     /// Preloaded sibling folders, indexed by `forward as usize` (`next_folder` boundary only).
     folders: [Option<Preload>; 2],
-    /// Neighbour prefetch waits until the first image (or its error) has been presented, so
-    /// it never competes with GPU setup and the first decode. Set once, from `on_next_frame`.
+    /// Neighbour prefetch waits until the first image (or its error) has been presented.
     prefetch_open: bool,
-    /// The `on_next_frame` that opens `prefetch_open` is registered.
+    /// The frame that presents the first image (or error) ran; the next one opens prefetch.
     prefetch_armed: bool,
     /// Device pixels a screen copy must cover (monitor, else window); `None` before a window.
     screen: Option<(u32, u32)>,
+    /// Largest texture side the GPU takes.
+    max_texture: usize,
 
     shown: Option<Shown>,
     mode: ViewMode,
-    pan: Point<Pixels>,
+    pan: Vec2,
     rot: u8,
     flip_h: bool,
     flip_v: bool,
-    transform_task: Option<Task<()>>,
-    /// Current animation frame and the timer advancing it.
+    /// Current animation frame.
     frame: usize,
-    anim_task: Option<Task<()>>,
+    timers: Timers,
+
+    /// Window size in logical px, scale factor and fullscreen state from the last frame.
+    viewport: Vec2,
+    ppp: f32,
+    fullscreen: bool,
 
     title: String,
     gallery: bool,
-    gallery_scroll: UniformListScrollHandle,
+    /// Gallery row to center on the next frame.
+    gallery_scroll_to: Option<usize>,
     gallery_cols: usize,
-    /// Memoized middle-truncated gallery labels for `(tile, rem_size)`, cleared on listing change.
-    gallery_labels: (f32, f32, HashMap<usize, SharedString>),
-    /// Canvas loading indicator: the entry key being waited for, and its show delay. The
-    /// indicator appears once the timer has run (`None`), so fast decodes never flash it.
-    wait: Option<(String, Option<Task<()>>)>,
+    /// Memoized middle-truncated gallery labels for `(tile, rem)`, cleared on listing change.
+    gallery_labels: (f32, f32, HashMap<usize, String>),
+    /// Canvas loading indicator: the entry key being waited for, and when the indicator
+    /// shows (`None`: showing), so fast decodes never flash it.
+    wait: Option<(String, Option<Instant>)>,
     /// Gallery folder tree panel.
     tree: tree::FolderTree,
-    /// Gallery card size slider (top bar popover).
-    tile_slider: Entity<SliderState>,
     /// Card size while the slider is dragged; saved to `view.gallery_tile_size` on release.
     tile_drag: Option<f32>,
     /// Info overlay pinned by the key (toggle and mouse triggers).
     show_info: bool,
     /// Hold trigger: the key is down.
     info_held: bool,
-    /// Mouse trigger: shown until this hide timer fires.
-    info_mouse: Option<Task<()>>,
-    settings: Option<SettingsState>,
+    settings: Option<settings::SettingsState>,
     /// Icon-only Settings rail preference for this app session.
     settings_rail_collapsed: bool,
-    /// Cached checkerboard texture keyed by `(surface_container, hover)` so transparent
-    /// images paint a handful of tiles instead of tens of thousands of quads per frame.
-    checker_tex: Option<(Hsla, Hsla, Arc<RenderImage>)>,
+    /// Checkerboard texture (two cells, repeated) and the colors it was built from.
+    checker: Option<(Color32, Color32, TextureHandle)>,
     /// Portal accent color, used by the GNOME scheme.
-    accent: Option<rapidimg_core::palette::Rgba>,
+    accent: Option<core_palette::Rgba>,
+    /// Portal color scheme (GPUI's window appearance).
+    system_dark: bool,
     /// Portal `org.gnome.desktop.interface font-name`, used by `theme.font = "gnome"`.
     gnome_font: Option<String>,
-    /// Portal `org.gnome.desktop.interface enable-animations == false` (prefers reduced motion).
+    /// Portal `enable-animations == false` (prefers reduced motion).
     reduced_motion: bool,
     /// The watcher covers `rapidimg.toml` (its directory existed when armed).
     watching_config: bool,
@@ -358,149 +408,67 @@ pub struct Viewer {
     config_err: Option<String>,
     /// The `toggle_pill` key flipped the toolbar from its `toolbar.show` default.
     pill_toggled: bool,
-    /// Coalesces folder-watcher events into one rescan per `RESCAN_DEBOUNCE_MS`.
-    rescan_timer: Option<Task<()>>,
     /// A trash or restore job is running; further presses wait for it.
     trash_busy: bool,
     /// The pointer is over the toolbar (keeps a mouse-shown toolbar up).
     pill_hover: bool,
-    /// Mouse mode: toolbar shown until this hide timer fires.
-    toolbar_mouse: Option<Task<()>>,
-    /// Toolbar filename column width from the last layout, for two-line middle truncation.
-    toolbar_name_w: std::rc::Rc<std::cell::Cell<Pixels>>,
+    /// Width of the toolbar's button row last frame, to centre it (GPUI `justify_center`).
+    toolbar_row_w: f32,
     /// Where the pointer was first seen while the toolbar was hidden (dead-zone origin).
-    toolbar_anchor: Option<Point<Pixels>>,
+    toolbar_anchor: Option<Pos2>,
     /// Floating Information card position (window coordinates); `None` = top-right default.
     /// shortcut: not persisted across restarts; save it to the config if users ask.
-    info_pos: Option<Point<Pixels>>,
+    info_pos: Option<Pos2>,
     /// Card drag in progress: (pointer at press, card position at press).
-    info_drag: Option<(Point<Pixels>, Point<Pixels>)>,
-    drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    info_drag: Option<(Pos2, Pos2)>,
+    /// Image drag in progress: (pointer at press, pan at press).
+    drag: Option<(Pos2, Vec2)>,
     scroll_accum: f32,
     palette: Option<PaletteState>,
     toast: Option<Toast>,
-    edge: Option<(String, Task<()>)>,
+    edge: Option<(String, Instant)>,
+
+    /// Theme.
+    pal: Palette,
+    dark: bool,
+    font: font::UiFont,
+    faces: Option<Faces>,
+    icons: Icons,
+
+    keymap: Keymap,
+    matcher: Matcher,
+    /// The viewer asked the window to close.
+    quit: bool,
 
     _dir_watcher: Option<notify::RecommendedWatcher>,
     _theme_watcher: Option<notify::RecommendedWatcher>,
-    _appearance: Option<Subscription>,
-    _tile_slider: Subscription,
-    _accent: Task<()>,
 }
 
 impl Viewer {
     /// Create the startup view, with the initial image (or error) already available.
     pub fn new(
+        ctx: &egui::Context,
         cfg: Arc<Config>,
         pool: Arc<rayon::ThreadPool>,
         boot: Boot,
-        window: &mut Window,
-        cx: &mut Context<Self>,
     ) -> Self {
-        let default_size = cfg.view.default_size;
-        let (tx, mut rx) = unbounded();
-
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
-
-        let appearance = cx.observe_window_appearance(window, |v, _, cx| v.reload_theme(cx));
-        let tile_slider = cx.new(|_| {
-            SliderState::new()
-                .min(*config::TILE_SIZES.start() as f32)
-                .max(*config::TILE_SIZES.end() as f32)
-                .step(8.)
-                .default_value(config::tile_size(cfg.view.gallery_tile_size))
-        });
-        let tile_sub = cx.subscribe(&tile_slider, |v, _, e: &SliderEvent, cx| match e {
-            SliderEvent::Change(s) => {
-                v.tile_drag = Some(s.end());
-                cx.notify();
-            }
-            SliderEvent::Release(s) => {
-                let size = s.end().round() as u32;
-                v.tile_drag = None;
-                let edit = (
-                    vec!["view".to_string(), "gallery_tile_size".to_string()],
-                    config::item(&size),
-                );
-                v.save(vec![edit], |c| c.view.gallery_tile_size = size, cx);
+        let (tx, rx) = channel();
+        let tx = Tx {
+            tx,
+            ctx: ctx.clone(),
+        };
+        let portal_tx = tx.clone();
+        crate::portal::spawn(move |p| {
+            portal_tx.tx.send(Msg::Portal(p)).is_ok() && {
+                portal_tx.ctx.request_repaint();
+                true
             }
         });
-        // The portal accent (GNOME scheme): read once, then follow changes.
-        let accent = cx.spawn(async move |this, cx| {
-            use ashpd::desktop::settings::Settings;
-            let settings = match Settings::new().await {
-                Ok(s) => s,
-                Err(e) => return log::debug!("no settings portal: {e}"),
-            };
-            let set = |c: ashpd::desktop::Color, cx: &mut AsyncApp| {
-                let rgb = [c.red(), c.green(), c.blue()];
-                // Out-of-range components mean "no accent set".
-                let accent = rgb.iter().all(|v| (0.0..=1.0).contains(v)).then(|| {
-                    rapidimg_core::palette::Rgba {
-                        r: rgb[0] as f32,
-                        g: rgb[1] as f32,
-                        b: rgb[2] as f32,
-                        a: 1.,
-                    }
-                });
-                this.update(cx, |v, cx| {
-                    if v.accent != accent {
-                        v.accent = accent;
-                        v.reload_theme(cx);
-                    }
-                })
-                .is_ok()
-            };
-            match settings.accent_color().await {
-                Ok(c) if !set(c, cx) => return,
-                Ok(_) => {}
-                Err(e) => log::debug!("no portal accent color: {e}"),
-            }
-            // shortcut: read once; a GNOME font change applies on the next start.
-            match settings
-                .read::<String>("org.gnome.desktop.interface", "font-name")
-                .await
-            {
-                Ok(f) => {
-                    let ok = this.update(cx, |v, cx| {
-                        v.gnome_font = Some(f);
-                        v.reload_theme(cx);
-                    });
-                    if ok.is_err() {
-                        return;
-                    }
-                }
-                Err(e) => log::debug!("no portal GNOME font: {e}"),
-            }
-            match settings
-                .read::<bool>("org.gnome.desktop.interface", "enable-animations")
-                .await
-            {
-                Ok(enable) => {
-                    let ok = this.update(cx, |v, cx| {
-                        let reduced = !enable;
-                        if v.reduced_motion != reduced {
-                            v.reduced_motion = reduced;
-                            cx.notify();
-                        }
-                    });
-                    if ok.is_err() {
-                        return;
-                    }
-                }
-                Err(e) => log::debug!("no portal animation preference: {e}"),
-            }
-            if let Ok(mut changes) = settings.receive_accent_color_changed().await {
-                while let Some(c) = changes.next().await {
-                    if !set(c, cx) {
-                        break;
-                    }
-                }
-            }
-        });
-
+        // Text zoom and keyboard zoom are the viewer's own (ctrl-scroll zooms the image).
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let memory = cfg.memory_policy();
+        let keymap = Keymap::new(&cfg);
+        let default_size = cfg.view.default_size;
         let mut this = Self {
             memory,
             preload_revision: Arc::new(AtomicU64::new(0)),
@@ -508,10 +476,13 @@ impl Viewer {
             preload_queue: VecDeque::new(),
             cache: ByteLru::new(memory.image_bytes),
             thumbs: ByteLru::new(memory.thumb_bytes),
+            keymap,
+            matcher: Matcher::default(),
             cfg,
-            focus,
             pool,
             tx,
+            rx,
+            ctx: ctx.clone(),
             epoch: 1,
             epoch_atomic: Arc::new(AtomicU64::new(1)),
             cur_atomic: Arc::new(AtomicUsize::new(0)),
@@ -527,49 +498,47 @@ impl Viewer {
             thumbs_running: 0,
             thumbs_queue: VecDeque::new(),
             gallery_visible: 0..0,
-            pending_drop: Vec::new(),
             raw_cancel: None,
-            full_timer: None,
             raw_prefer_preview: false,
             folders: [None, None],
             prefetch_open: false,
             prefetch_armed: false,
-            screen: screen_px(window, cx),
+            screen: None,
+            max_texture: ctx.input(|i| i.max_texture_side),
             shown: None,
             mode: ViewMode::Preset(default_size),
-            pan: Point::default(),
+            pan: Vec2::ZERO,
             rot: 0,
             flip_h: false,
             flip_v: false,
-            transform_task: None,
             frame: 0,
-            anim_task: None,
+            timers: Timers::default(),
+            viewport: vec2(1280., 840.),
+            ppp: ctx.pixels_per_point(),
+            fullscreen: false,
             title: String::new(),
-            gallery: matches!(&boot.0, Launch::Gallery(_)),
-            gallery_scroll: UniformListScrollHandle::new(),
+            gallery: matches!(&boot.launch, Launch::Gallery(_)),
+            gallery_scroll_to: None,
             gallery_cols: 6,
             gallery_labels: (0., 0., HashMap::new()),
             wait: None,
-            tree: tree::FolderTree::new(cx),
-            tile_slider,
+            tree: tree::FolderTree::default(),
             tile_drag: None,
             show_info: false,
             info_held: false,
-            info_mouse: None,
             settings: None,
             settings_rail_collapsed: false,
-            checker_tex: None,
+            checker: None,
             accent: None,
+            system_dark: true,
             gnome_font: None,
             reduced_motion: false,
             watching_config: false,
             config_err: None,
             pill_toggled: false,
-            rescan_timer: None,
             trash_busy: false,
             pill_hover: false,
-            toolbar_mouse: None,
-            toolbar_name_w: Default::default(),
+            toolbar_row_w: 0.,
             toolbar_anchor: None,
             info_pos: None,
             info_drag: None,
@@ -578,30 +547,36 @@ impl Viewer {
             palette: None,
             toast: None,
             edge: None,
+            pal: core_palette::resolve(&Default::default(), true, None)
+                .0
+                .into(),
+            dark: true,
+            font: font::UiFont::default(),
+            faces: None,
+            icons: Icons::default(),
+            quit: false,
             _dir_watcher: None,
             _theme_watcher: None,
-            _appearance: Some(appearance),
-            _tile_slider: tile_sub,
-            _accent: accent,
         };
         this.arm_watcher();
-        this.reload_theme_sync(cx);
-        log::debug!("startup: theme applied at {} ms", crate::since_start());
-        this.start(boot.0, cx);
-        cx.spawn(async move |this, cx| {
-            while let Some(msg) = rx.next().await {
-                if this.update(cx, |v, cx| v.on_msg(msg, cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        this.reload_theme_sync(boot.faces);
+        log::debug!(
+            "startup: theme applied at {} ms",
+            rapidimg_core::since_start()
+        );
+        this.start(boot.launch);
         this
+    }
+
+    fn type_scale(&self) -> Type {
+        Type {
+            rem: self.font.rem.unwrap_or(theme::DEFAULT_REM),
+        }
     }
 
     // ------------------------------------------------------------ sources
 
-    fn start(&mut self, launch: Launch, cx: &mut Context<Self>) {
+    fn start(&mut self, launch: Launch) {
         let epoch = self.epoch;
         let initial = match launch {
             Launch::Gallery(path) => {
@@ -612,13 +587,10 @@ impl Viewer {
             }
             Launch::Image(Ok(initial)) => initial,
             Launch::Image(Err(e)) => {
-                self.on_msg(
-                    Msg::OpenFailed {
-                        epoch,
-                        err: format!("{e:#}"),
-                    },
-                    cx,
-                );
+                self.on_msg(Msg::OpenFailed {
+                    epoch,
+                    err: format!("{e:#}"),
+                });
                 return;
             }
         };
@@ -627,16 +599,13 @@ impl Viewer {
         self.gallery_labels.2.clear();
         self.total_bytes = self.entries.iter().map(|e| e.size).sum();
         if let Some((tex, err)) = initial.image {
-            self.on_msg(
-                Msg::Image {
-                    epoch,
-                    preload_revision: None,
-                    key: (self.key(0), false),
-                    tex,
-                    err,
-                },
-                cx,
-            );
+            self.on_msg(Msg::Image {
+                epoch,
+                preload_revision: None,
+                key: (self.key(0), false),
+                tex,
+                err,
+            });
         }
         if initial.scan_pending {
             let at = At::Name(self.entries[0].name.clone());
@@ -656,7 +625,7 @@ impl Viewer {
     }
 
     /// Open a file, directory or archive. `at` overrides which entry is shown first.
-    fn open(&mut self, path: PathBuf, at: Option<At>, cx: &mut Context<Self>) {
+    fn open(&mut self, path: PathBuf, at: Option<At>) {
         self.leave_source();
         let mut at = at.unwrap_or(At::First);
 
@@ -669,7 +638,7 @@ impl Viewer {
             self.total_bytes = entry.size;
             self.entries = vec![entry];
             self.gallery_labels.2.clear();
-            self.set_index(0, cx);
+            self.set_index(0);
             at = At::Name(name);
         }
 
@@ -704,8 +673,8 @@ impl Viewer {
         self.thumbs_inflight.clear();
         self.thumbs_queue.clear();
         self.gallery_visible = 0..0;
-        let dropped = self.thumbs.rekey(f);
-        self.pending_drop.extend(dropped.into_iter().map(|t| t.0));
+        // Dropped handles free their textures.
+        self.thumbs.rekey(f);
     }
 
     fn queue_listing(
@@ -720,7 +689,7 @@ impl Viewer {
                 let at = o.select.map(At::Name).unwrap_or(at);
                 (o.source, o.entries, at)
             });
-            let _ = tx.unbounded_send(match res {
+            tx.send(match res {
                 Ok((source, entries, at)) => Msg::Opened {
                     epoch,
                     source,
@@ -751,7 +720,7 @@ impl Viewer {
             match src.list_entries() {
                 Ok(mut entries) => {
                     sort_listing(&mut entries, &cfg);
-                    let _ = tx.unbounded_send(Msg::Opened {
+                    tx.send(Msg::Opened {
                         epoch,
                         source: src,
                         entries,
@@ -780,7 +749,7 @@ impl Viewer {
                             notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
                         )
                 }) {
-                    let _ = tx.unbounded_send(Msg::Rescan { epoch });
+                    tx.send(Msg::Rescan { epoch });
                 }
             })
             .inspect_err(|e| log::warn!("folder live watch disabled: {e}"))
@@ -800,7 +769,7 @@ impl Viewer {
     fn arm_watcher(&mut self) {
         let tx = self.tx.clone();
         let cfg_root = dirs::config_dir().unwrap_or_default();
-        let state = crate::font::noctalia_state_dir();
+        let state = font::noctalia_state_dir();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let Ok(e) = res else { return };
             if e.kind.is_access() {
@@ -814,7 +783,7 @@ impl Viewer {
             if named(config::FILE_NAME) {
                 // Read here, on the watcher thread, so the UI thread does no file I/O.
                 let cfg = Config::read().map_err(|e| format!("{e:#}"));
-                let _ = tx.unbounded_send(Msg::Config(cfg));
+                tx.send(Msg::Config(cfg));
             } else if named("kdeglobals")
                 || e.paths.iter().any(|p| match p.parent() {
                     Some(d) if d == cfg_root => false,
@@ -824,7 +793,7 @@ impl Viewer {
             {
                 // Other files directly in ~/.config only matter for the KDE scheme; of
                 // Noctalia's state dir only `settings.toml` (its font) matters.
-                let _ = tx.unbounded_send(Msg::Theme);
+                tx.send(Msg::Theme);
             }
         });
         self._theme_watcher = watcher
@@ -833,7 +802,7 @@ impl Viewer {
             .map(|mut w| {
                 use notify::Watcher;
                 self.watching_config = false;
-                for (p, recursive) in palette::watch_paths(&self.cfg.theme) {
+                for (p, recursive) in core_palette::watch_paths(&self.cfg.theme) {
                     let mode = if recursive {
                         notify::RecursiveMode::Recursive
                     } else {
@@ -850,7 +819,7 @@ impl Viewer {
     }
 
     /// Switch to a new configuration (file reload or settings page). Only what changed is redone.
-    fn apply_config(&mut self, new: Config, cx: &mut Context<Self>) {
+    fn apply_config(&mut self, new: Config) {
         if *self.cfg == new {
             return;
         }
@@ -865,15 +834,11 @@ impl Viewer {
         if self.memory != memory {
             self.memory = memory;
             let shown = self.shown.as_ref().map(|s| &s.key);
-            let evicted = self
-                .cache
+            self.cache
                 .set_limit(memory.image_bytes, |k| Some(k) == shown);
-            self.pending_drop.extend(evicted.into_iter().map(|t| t.img));
             let visible = &self.gallery_visible;
-            let evicted = self
-                .thumbs
+            self.thumbs
                 .set_limit(memory.thumb_bytes, |i| visible.contains(i));
-            self.pending_drop.extend(evicted.into_iter().map(|t| t.0));
             self.start_thumbs();
         }
         if old.general.include_archives != c.general.include_archives {
@@ -885,7 +850,8 @@ impl Viewer {
             self.prefetch();
         }
         if old.keys != c.keys {
-            keys::bind(&c, cx);
+            self.keymap = Keymap::new(&c);
+            self.matcher.reset();
         }
         if (
             old.general.sort_by,
@@ -900,20 +866,20 @@ impl Viewer {
         }
         if old.theme != c.theme {
             self.arm_watcher();
-            self.reload_theme(cx);
+            self.reload_theme();
         }
         if old.view.default_size != c.view.default_size {
             self.mode = ViewMode::Preset(c.view.default_size);
-            self.pan = Point::default();
+            self.pan = Vec2::ZERO;
         }
         if old.overlay.trigger != c.overlay.trigger {
             self.info_held = false;
-            self.info_mouse = None;
+            self.timers.info_mouse = None;
         }
         if old.toolbar.show != c.toolbar.show {
             // The key toggle means "opposite of the default", so it restarts with the mode.
             self.pill_toggled = false;
-            self.toolbar_mouse = None;
+            self.timers.toolbar_mouse = None;
         }
         if old.performance.decode_threads != c.performance.decode_threads
             || (old.general.start_fullscreen, old.general.borderless)
@@ -922,19 +888,18 @@ impl Viewer {
             log::info!("decode thread count and window settings take effect after a restart");
         }
         log::info!("configuration applied");
-        cx.notify();
     }
 
     /// Settings page: apply `update` now and write `edits` to `rapidimg.toml` on the pool.
-    fn save(&mut self, edits: Vec<Edit>, update: impl FnOnce(&mut Config), cx: &mut Context<Self>) {
+    fn save(&mut self, edits: Vec<Edit>, update: impl FnOnce(&mut Config)) {
         // The config is shared with pool jobs through the Arc; a change needs a new value.
         let mut new = (*self.cfg).clone();
         update(&mut new);
-        self.apply_config(new, cx);
+        self.apply_config(new);
         let tx = self.tx.clone();
         self.pool.spawn(move || {
             let err = config::write(&edits).err().map(|e| format!("{e:#}"));
-            let _ = tx.unbounded_send(Msg::Saved(err));
+            tx.send(Msg::Saved(err));
         });
     }
 
@@ -961,7 +926,13 @@ impl Viewer {
         self.reveal_in_tree();
     }
 
-    fn on_msg(&mut self, msg: Msg, cx: &mut Context<Self>) {
+    fn drain(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            self.on_msg(msg);
+        }
+    }
+
+    fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Opened {
                 epoch,
@@ -1021,10 +992,10 @@ impl Viewer {
                 if keep_current {
                     self.index = idx;
                     self.cur_atomic.store(idx, Relaxed);
-                    self.schedule_full(cx);
+                    self.schedule_full();
                     self.prefetch();
                 } else if !self.entries.is_empty() {
-                    self.set_index(idx, cx);
+                    self.set_index(idx);
                 }
                 if !same_source || self._dir_watcher.is_none() {
                     self.watch_dir();
@@ -1047,9 +1018,7 @@ impl Viewer {
                 }
                 if epoch == self.epoch {
                     self.inflight.remove(&key);
-                    self.finish_image(key, preload_revision, tex, err, cx);
-                } else if let Some(t) = tex {
-                    self.pending_drop.push(t.img);
+                    self.finish_image(key, preload_revision, tex, err);
                 }
                 self.start_preloads();
             }
@@ -1063,29 +1032,19 @@ impl Viewer {
                     self.thumbs_inflight.remove(&idx);
                     if let Some(img) = img {
                         let visible = &self.gallery_visible;
-                        let ev = self.thumbs.insert(idx, Thumb(img), |i| visible.contains(i));
-                        self.pending_drop.extend(ev.into_iter().map(|t| t.0));
+                        self.thumbs.insert(idx, Thumb(img), |i| visible.contains(i));
                     }
-                } else if let Some(img) = img {
-                    self.pending_drop.push(img);
                 }
                 self.start_thumbs();
             }
             Msg::Rescan { epoch } if epoch == self.epoch => {
                 // shortcut: a scan slower than the debounce can overlap the next; add an
                 // in-flight flag if huge network folders show it.
-                if self.rescan_timer.is_none() {
-                    self.rescan_timer = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(RESCAN_DEBOUNCE_MS))
-                            .await;
-                        let _ = this.update(cx, |v, _| {
-                            v.rescan_timer = None;
-                            if v.epoch == epoch {
-                                v.rescan();
-                            }
-                        });
-                    }));
+                if self.timers.rescan.is_none() {
+                    self.timers.rescan = Some((
+                        Instant::now() + Duration::from_millis(RESCAN_DEBOUNCE_MS),
+                        epoch,
+                    ));
                 }
             }
             Msg::Trashed {
@@ -1093,24 +1052,24 @@ impl Viewer {
                 name,
                 path,
                 err,
-            } => self.trashed(epoch, name, path, err, cx),
-            Msg::Restored { path, err } => self.restored(path, err, cx),
-            Msg::Theme => self.reload_theme(cx),
+            } => self.trashed(epoch, name, path, err),
+            Msg::Restored { path, err } => self.restored(path, err),
+            Msg::Theme => self.reload_theme(),
             Msg::ThemeResolved {
                 font,
+                faces,
                 palette,
                 dark,
-            } => self.apply_theme(font, palette, dark, cx),
+            } => self.apply_theme(font, faces, palette, dark),
             Msg::Config(Ok(c)) => {
                 self.config_err = None;
-                self.apply_config(c, cx)
+                self.apply_config(c)
             }
             Msg::Config(Err(e)) if self.config_err.as_ref() != Some(&e) => {
                 log::error!("keeping current settings: {e}");
                 self.toast(
                     format!("{} is invalid; settings unchanged", config::FILE_NAME),
                     None,
-                    cx,
                 );
                 self.config_err = Some(e);
             }
@@ -1122,7 +1081,7 @@ impl Viewer {
             }
             Msg::Saved(Some(e)) => {
                 log::error!("saving settings failed: {e}");
-                self.toast("Couldn't save settings".into(), None, cx);
+                self.toast("Couldn't save settings".into(), None);
             }
             Msg::Jump {
                 epoch,
@@ -1130,10 +1089,10 @@ impl Viewer {
                 target,
             } => {
                 if epoch == self.epoch {
-                    self.finish_jump(forward, target, cx);
+                    self.finish_jump(forward, target);
                 }
             }
-            Msg::Tree { dir, children } => self.tree_listed(dir, children, cx),
+            Msg::Tree { dir, children } => self.tree_listed(dir, children),
             Msg::Folder {
                 epoch,
                 revision,
@@ -1146,9 +1105,28 @@ impl Viewer {
                 }
                 self.start_preloads();
             }
+            Msg::Portal(p) => self.on_portal(p),
             _ => {}
         }
-        cx.notify();
+    }
+
+    fn on_portal(&mut self, p: Portal) {
+        match p {
+            Portal::Dark(d) if d != self.system_dark => {
+                self.system_dark = d;
+                self.reload_theme();
+            }
+            Portal::Accent(a) if a != self.accent => {
+                self.accent = a;
+                self.reload_theme();
+            }
+            Portal::Font(f) => {
+                self.gnome_font = Some(f);
+                self.reload_theme();
+            }
+            Portal::ReducedMotion(r) => self.reduced_motion = r,
+            _ => {}
+        }
     }
 
     fn finish_image(
@@ -1157,7 +1135,6 @@ impl Viewer {
         preload_revision: Option<u64>,
         tex: Option<Tex>,
         err: Option<String>,
-        cx: &mut Context<Self>,
     ) {
         // A startup listing can move the current index after a job was queued.
         let cur = self.entries.get(self.index).map(|_| self.key(self.index));
@@ -1165,7 +1142,6 @@ impl Viewer {
         let Some(tex) = tex else {
             match err {
                 Some(err) if is_current && !self.gallery => {
-                    self.drop_view(None);
                     self.shown = None;
                     self.error = Some(err);
                 }
@@ -1178,7 +1154,6 @@ impl Viewer {
         };
         if !is_current && preload_revision.is_some_and(|r| r != self.preload_revision.load(Relaxed))
         {
-            self.pending_drop.push(tex.img);
             return;
         }
         let showing_full = self
@@ -1187,22 +1162,19 @@ impl Viewer {
             .is_some_and(|s| s.key.0 == key.0 && s.key.1);
         let show =
             is_current && !self.gallery && !(showing_full && !key.1 && !self.raw_prefer_preview);
-        let display = show.then(|| {
-            // Separate owners for the cache and the display share the texture's pixels.
-            (key.clone(), tex.clone())
-        });
+        // Separate owners for the cache and the display share the textures.
+        let display = show.then(|| (key.clone(), tex.clone()));
         let pinned = display
             .as_ref()
             .map(|(k, _)| k)
             .or_else(|| self.shown.as_ref().map(|s| &s.key));
-        let evicted = self.cache.insert(key, tex, |k| Some(k) == pinned);
-        self.pending_drop.extend(evicted.into_iter().map(|t| t.img));
+        self.cache.insert(key, tex, |k| Some(k) == pinned);
         if let Some((key, tex)) = display {
-            self.display(key, tex, cx);
+            self.display(key, tex);
         }
     }
 
-    fn set_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+    fn set_index(&mut self, idx: usize) {
         if self.entries.is_empty() {
             return;
         }
@@ -1215,14 +1187,12 @@ impl Viewer {
             if let Some(t) = self.raw_cancel.take() {
                 t.cancel()
             }
-            self.full_timer = None;
+            self.timers.full = None;
             self.raw_prefer_preview = false;
             self.error = None;
         }
         if self.gallery {
-            self.gallery_scroll
-                .scroll_to_item(idx / self.gallery_cols.max(1), ScrollStrategy::Center);
-            cx.notify();
+            self.gallery_scroll_to = Some(idx / self.gallery_cols.max(1));
             return;
         }
         let k = self.key(idx);
@@ -1230,11 +1200,10 @@ impl Viewer {
             .into_iter()
             .find_map(|key| self.cache.get(&key).cloned().map(|t| (key, t)));
         match cached {
-            Some((key, tex)) => self.display(key, tex, cx),
+            Some((key, tex)) => self.display(key, tex),
             None => self.request(idx, Want::Fast),
         }
         self.prefetch();
-        cx.notify();
     }
 
     fn prefetch(&mut self) {
@@ -1337,7 +1306,7 @@ impl Viewer {
         let revision = revision_a.load(Relaxed);
         self.pool.spawn(move || {
             let done = |listing| {
-                let _ = tx.unbounded_send(Msg::Folder {
+                tx.send(Msg::Folder {
                     epoch,
                     revision,
                     forward,
@@ -1425,6 +1394,7 @@ impl Viewer {
             self.cfg.navigation.folder_boundary == Boundary::Wrap,
         );
         let screen = self.screen.filter(|_| want == Want::Fast);
+        let max_texture = self.max_texture;
         self.pool.spawn(move || {
             let needed = || {
                 let cur = cur_a.load(Relaxed);
@@ -1434,7 +1404,16 @@ impl Viewer {
                             && idx.is_none_or(|idx| in_window(cur, idx, n, ahead, behind, wrap)))
             };
             let (tex, err) = if needed() {
-                let result = decode_entry(src.as_ref(), &entry, want, &cfg, cancel, screen);
+                let result = decode_entry(
+                    src.as_ref(),
+                    &entry,
+                    want,
+                    &cfg,
+                    cancel,
+                    screen,
+                    &tx.ctx,
+                    max_texture,
+                );
                 if speculative && !needed() {
                     (None, None)
                 } else {
@@ -1443,7 +1422,7 @@ impl Viewer {
             } else {
                 (None, None)
             };
-            let _ = tx.unbounded_send(Msg::Image {
+            tx.send(Msg::Image {
                 key,
                 epoch,
                 preload_revision: revision,
@@ -1491,7 +1470,7 @@ impl Viewer {
         );
         self.pool.spawn(move || {
             if epoch_a.load(Relaxed) != epoch {
-                let _ = tx.unbounded_send(Msg::Thumb {
+                tx.send(Msg::Thumb {
                     generation,
                     idx,
                     img: None,
@@ -1503,11 +1482,15 @@ impl Viewer {
                 .and_then(|b| decode::thumbnail(&b, &entry.name, THUMB))
                 .inspect_err(|e| log::warn!("thumbnail failed: {}: {e:#}", entry.name))
                 .ok()
-                .and_then(|mut d| {
-                    d.to_bgra();
-                    to_render(d.width, d.height, d.take_frames())
+                .map(|mut d| {
+                    let pixels = std::mem::take(&mut d.pixels);
+                    tx.ctx.load_texture(
+                        "thumb",
+                        color_image(d.width, d.height, &pixels),
+                        egui::TextureOptions::LINEAR,
+                    )
                 });
-            let _ = tx.unbounded_send(Msg::Thumb {
+            tx.send(Msg::Thumb {
                 generation,
                 idx,
                 img,
@@ -1516,78 +1499,41 @@ impl Viewer {
     }
 
     /// Put a decoded texture on screen. Same entry (RAW preview -> full) hot-swaps in place.
-    fn display(&mut self, key: Key, tex: Tex, cx: &mut Context<Self>) {
+    fn display(&mut self, key: Key, tex: Tex) {
         self.error = None;
         let same_entry = self.shown.as_ref().is_some_and(|s| s.key.0 == key.0);
         if same_entry {
-            let old_w = self
-                .shown
-                .as_ref()
-                .map_or(1, |s| s.base.img.size(0).width.0.max(1));
+            let old_w = self.shown.as_ref().map_or(1, |s| s.base.size[0].max(1));
             if let ViewMode::Zoom(z) = self.mode {
-                self.mode =
-                    ViewMode::Zoom(z * old_w as f32 / tex.img.size(0).width.0.max(1) as f32);
+                self.mode = ViewMode::Zoom(z * old_w as f32 / tex.size[0].max(1) as f32);
             }
         } else {
             self.mode = ViewMode::Preset(self.cfg.view.default_size);
-            self.pan = Point::default();
+            self.pan = Vec2::ZERO;
             (self.rot, self.flip_h, self.flip_v) = (0, false, false);
-            self.transform_task = None;
             self.frame = 0;
         }
-        let view = self
-            .shown
-            .take()
-            .filter(|_| same_entry && self.transformed())
-            .map(|s| s.view);
-        self.drop_view(view.clone());
-        self.shown = Some(Shown {
-            key,
-            view: view.unwrap_or_else(|| tex.img.clone()),
-            base: tex.clone(),
-        });
-        if self.transformed() {
-            self.retransform(cx);
-        }
-        self.schedule_full(cx);
-        self.start_animation(cx);
-        cx.notify();
+        self.shown = Some(Shown { key, base: tex });
+        self.schedule_full();
+        self.start_animation();
     }
 
     /// Advance animation frames on their own delays while this entry stays on screen.
-    fn start_animation(&mut self, cx: &mut Context<Self>) {
-        self.anim_task = None;
+    fn start_animation(&mut self) {
+        self.timers.anim = None;
         let Some(s) = &self.shown else { return };
-        let n = s.view.frame_count();
+        let n = s.base.frames.len();
         if n <= 1 || self.gallery {
             return;
         }
-        let key = s.key.0.clone();
-        self.anim_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let delay = this.update(cx, |v, _| {
-                    v.shown
-                        .as_ref()
-                        .filter(|s| s.key.0 == key)
-                        .map(|s| frame_delay(&s.view, v.frame.min(n - 1)))
-                });
-                let Ok(Some(delay)) = delay else { break };
-                cx.background_executor().timer(delay).await;
-                let alive = this.update(cx, |v, cx| {
-                    v.frame = (v.frame + 1) % n;
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        }));
+        let delay = frame_delay(&s.base, self.frame.min(n - 1));
+        self.timers.anim = Some((Instant::now() + delay, s.key.0.clone()));
     }
 
     /// After a pause on the shown entry, replace a RAW preview with the full development
     /// (`raw.decode_delay_ms`) or a screen copy with source resolution
     /// (`view.full_resolution_delay_ms`, 0 = off). A cached full decode shows at once.
-    fn schedule_full(&mut self, cx: &mut Context<Self>) {
+    fn schedule_full(&mut self) {
         let Some(s) = &self.shown else { return };
         let delay_ms = match s.base.stage {
             Stage::RawPreview
@@ -1606,117 +1552,109 @@ impl Viewer {
         };
         let k = (s.key.0.clone(), true);
         if let Some(t) = self.cache.get(&k).cloned() {
-            return self.display(k, t, cx);
+            return self.display(k, t);
         }
-        let (idx, epoch) = (self.index, self.epoch);
-        let delay = Duration::from_millis(delay_ms);
-        self.full_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            let _ = this.update(cx, |v, _| {
-                if v.epoch == epoch && v.index == idx && !v.gallery {
-                    v.request(idx, Want::Full);
-                }
-            });
-        }));
+        self.timers.full = Some((
+            Instant::now() + Duration::from_millis(delay_ms),
+            self.index,
+            self.epoch,
+        ));
     }
 
-    fn transformed(&self) -> bool {
-        self.rot != 0 || self.flip_h || self.flip_v
-    }
+    // ------------------------------------------------------------ timers
 
-    fn drop_view(&mut self, keep: Option<Arc<RenderImage>>) {
-        if let Some(s) = &self.shown
-            && !Arc::ptr_eq(&s.view, &s.base.img)
-            && keep.as_ref().is_none_or(|k| !Arc::ptr_eq(k, &s.view))
+    /// Fire due deadlines; returns the next one.
+    fn tick(&mut self, now: Instant) -> Option<Instant> {
+        if let Some((at, epoch)) = self.timers.rescan
+            && now >= at
         {
-            self.pending_drop.push(s.view.clone());
-        }
-    }
-
-    /// Recompute the rotated/flipped texture off the UI thread.
-    fn retransform(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = &self.shown else { return };
-        if !self.transformed() {
-            self.drop_view(None);
-            if let Some(s) = &mut self.shown {
-                s.view = s.base.img.clone();
+            self.timers.rescan = None;
+            if self.epoch == epoch {
+                self.rescan();
             }
-            cx.notify();
-            return;
         }
-        let (base, key) = (s.base.img.clone(), s.key.clone());
-        let (rot, fh, fv) = (self.rot, self.flip_h, self.flip_v);
-        let job = cx.background_spawn(async move {
-            let sz = base.size(0);
-            let ops: Vec<u32> = [(fh, 2), (fv, 4)]
-                .into_iter()
-                .filter(|o| o.0)
-                .map(|o| o.1)
-                .chain(match rot {
-                    1 => Some(6),
-                    2 => Some(3),
-                    3 => Some(8),
-                    _ => None,
-                })
-                .collect();
-            let (mut out_w, mut out_h) = (sz.width.0 as u32, sz.height.0 as u32);
-            let mut frames = Vec::with_capacity(base.frame_count());
-            for i in 0..base.frame_count() {
-                let (mut px, mut w, mut h) = (
-                    base.as_bytes(i).unwrap_or_default().to_vec(),
-                    sz.width.0 as u32,
-                    sz.height.0 as u32,
-                );
-                for &o in &ops {
-                    (px, w, h) = decode::orient(&px, w, h, o);
-                }
-                (out_w, out_h) = (w, h);
-                frames.push((px, frame_delay(&base, i).as_millis() as u32));
+        if let Some((at, idx, epoch)) = self.timers.full
+            && now >= at
+        {
+            self.timers.full = None;
+            if self.epoch == epoch && self.index == idx && !self.gallery {
+                self.request(idx, Want::Full);
             }
-            to_render(out_w, out_h, frames)
-        });
-        self.transform_task = Some(cx.spawn(async move |this, cx| {
-            let Some(img) = job.await else { return };
-            let _ = this.update(cx, |v, cx| {
-                if v.shown.as_ref().is_some_and(|s| s.key == key)
-                    && (v.rot, v.flip_h, v.flip_v) == (rot, fh, fv)
-                {
-                    v.drop_view(None);
-                    if let Some(s) = &mut v.shown {
-                        s.view = img;
-                    }
-                    cx.notify();
-                }
-            });
-        }));
+        }
+        if let Some((at, key)) = &self.timers.anim
+            && now >= *at
+        {
+            let alive = self
+                .shown
+                .as_ref()
+                .filter(|s| &s.key.0 == key)
+                .map(|s| s.base.frames.len());
+            self.timers.anim = None;
+            if let Some(n) = alive.filter(|n| *n > 1) {
+                self.frame = (self.frame + 1) % n;
+                self.start_animation();
+            }
+        }
+        if self.timers.info_mouse.is_some_and(|t| now >= t) {
+            self.timers.info_mouse = None;
+        }
+        if self.timers.toolbar_mouse.is_some_and(|t| now >= t) {
+            self.timers.toolbar_mouse = None;
+        }
+        if self.edge.as_ref().is_some_and(|e| now >= e.1) {
+            self.edge = None;
+        }
+        if self.toast.as_ref().is_some_and(|t| now >= t.until) {
+            self.toast = None;
+        }
+        if let Some((_, show)) = &mut self.wait
+            && show.is_some_and(|t| now >= t)
+        {
+            *show = None;
+        }
+        let pending = self.matcher.expire(&self.keymap, self.key_context(), now);
+        for a in pending {
+            self.run(a);
+        }
+        [
+            self.timers.rescan.as_ref().map(|t| t.0),
+            self.timers.full.as_ref().map(|t| t.0),
+            self.timers.anim.as_ref().map(|t| t.0),
+            self.timers.info_mouse,
+            self.timers.toolbar_mouse,
+            self.edge.as_ref().map(|e| e.1),
+            self.toast.as_ref().map(|t| t.until),
+            self.wait.as_ref().and_then(|w| w.1),
+            self.matcher.deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     // ------------------------------------------------------------ navigation
 
-    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn step(&mut self, delta: isize) {
         let n = self.entries.len() as isize;
         if n == 0 {
             return;
         }
         let j = self.index as isize + delta;
         if (0..n).contains(&j) {
-            return self.set_index(j as usize, cx);
+            return self.set_index(j as usize);
         }
         match self.cfg.navigation.folder_boundary {
-            Boundary::Stop => self.flash_edge(
-                if delta > 0 {
-                    "Last image"
-                } else {
-                    "First image"
-                },
-                cx,
-            ),
-            Boundary::Wrap => self.set_index(j.rem_euclid(n) as usize, cx),
-            Boundary::NextFolder => self.jump_folder(delta > 0, cx),
+            Boundary::Stop => self.flash_edge(if delta > 0 {
+                "Last image"
+            } else {
+                "First image"
+            }),
+            Boundary::Wrap => self.set_index(j.rem_euclid(n) as usize),
+            Boundary::NextFolder => self.jump_folder(delta > 0),
         }
     }
 
-    fn jump_folder(&mut self, forward: bool, cx: &mut Context<Self>) {
+    fn jump_folder(&mut self, forward: bool) {
         let from = self.source.location();
         if let Some((source, entries)) = self.folders[forward as usize]
             .take()
@@ -1731,21 +1669,18 @@ impl Viewer {
             self.leave_source();
             let at = if forward { At::First } else { At::Last };
             let epoch = self.epoch;
-            self.on_msg(
-                Msg::Opened {
-                    epoch,
-                    source,
-                    entries,
-                    at,
-                },
-                cx,
-            );
+            self.on_msg(Msg::Opened {
+                epoch,
+                source,
+                entries,
+                at,
+            });
             // shortcut: the listing may be minutes old; this rescan catches changes since.
             // Random order would reshuffle on a rescan, so it keeps the preloaded listing.
             if self.cfg.general.sort_by != SortBy::Random {
                 self.rescan();
             }
-            return self.flash_edge(&label, cx);
+            return self.flash_edge(&label);
         }
         // The tree walk can list many folders; find the target on the pool.
         let (tx, epoch, from) = (self.tx.clone(), self.epoch, from.to_path_buf());
@@ -1753,7 +1688,7 @@ impl Viewer {
         self.pool.spawn(move || {
             let root = source::tree_root(&from);
             let target = source::neighbor_container(&from, forward, archives, &root);
-            let _ = tx.unbounded_send(Msg::Jump {
+            tx.send(Msg::Jump {
                 epoch,
                 forward,
                 target,
@@ -1762,67 +1697,48 @@ impl Viewer {
     }
 
     /// The pool found (or did not find) the folder a jump goes to.
-    fn finish_jump(&mut self, forward: bool, target: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn finish_jump(&mut self, forward: bool, target: Option<PathBuf>) {
         match target {
             Some(next) => {
                 let label = next
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.open(next, Some(if forward { At::First } else { At::Last }), cx);
-                self.flash_edge(&label, cx);
+                self.open(next, Some(if forward { At::First } else { At::Last }));
+                self.flash_edge(&label);
             }
-            None => self.flash_edge(
-                if forward {
-                    "No next folder"
-                } else {
-                    "No previous folder"
-                },
-                cx,
-            ),
+            None => self.flash_edge(if forward {
+                "No next folder"
+            } else {
+                "No previous folder"
+            }),
         }
     }
 
-    fn flash_edge(&mut self, text: &str, cx: &mut Context<Self>) {
-        let hide = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1200))
-                .await;
-            let _ = this.update(cx, |v, cx| {
-                v.edge = None;
-                cx.notify();
-            });
-        });
-        self.edge = Some((text.to_string(), hide));
-        cx.notify();
+    fn flash_edge(&mut self, text: &str) {
+        let until = Instant::now() + Duration::from_millis(rapidimg_core::ui::EDGE_MS);
+        self.edge = Some((text.to_string(), until));
     }
 
-    fn toast(&mut self, text: String, undo: Option<PathBuf>, cx: &mut Context<Self>) {
-        let hide = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(5)).await;
-            let _ = this.update(cx, |v, cx| {
-                v.toast = None;
-                cx.notify();
-            });
-        });
+    fn toast(&mut self, text: String, undo: Option<PathBuf>) {
         self.toast = Some(Toast {
             text,
             undo,
-            _hide: hide,
+            until: Instant::now() + Duration::from_millis(rapidimg_core::ui::TOAST_MS),
         });
-        cx.notify();
     }
 
     // ------------------------------------------------------------ view math
 
-    fn workspace(&self, viewport: Size<Pixels>) -> Workspace {
+    fn workspace(&self) -> Workspace {
         let o = &self.cfg.overlay;
         let docked = o.style == InfoStyle::Panel
             && self.entries.get(self.index).is_some()
             && (self.show_info || self.info_held);
+        let vp = self.viewport;
         Workspace::new(
-            viewport,
-            docked.then_some(if viewport.width >= viewport.height {
+            vp,
+            docked.then_some(if vp.x >= vp.y {
                 o.landscape_position
             } else {
                 o.portrait_position
@@ -1835,32 +1751,44 @@ impl Viewer {
         self.shown.as_ref().map_or(1., |s| s.base.scale())
     }
 
+    /// Size of the shown image after rotation, in texture pixels.
+    fn view_size(&self) -> Option<Vec2> {
+        let s = self.shown.as_ref()?;
+        let (w, h) = (s.base.size[0] as f32, s.base.size[1] as f32);
+        Some(if self.rot % 2 == 1 {
+            vec2(h, w)
+        } else {
+            vec2(w, h)
+        })
+    }
+
     /// Swap a screen copy for the source-resolution decode once it would be magnified
     /// (zooming in, 100%, a window larger than the copy). RAW previews keep their own rules.
-    fn ensure_resolution(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn ensure_resolution(&mut self) {
         let Some(s) = &self.shown else { return };
         if self.gallery
             || s.key.1
             || s.base.stage != Stage::Final
             || s.base.scale() >= 1.
-            || self.effective_zoom(window) <= 1.001
+            || self.effective_zoom() <= 1.001
         {
             return;
         }
         let full = (s.key.0.clone(), true);
         match self.cache.get(&full).cloned() {
-            Some(t) => self.display(full, t, cx),
+            Some(t) => self.display(full, t),
             None => self.request(self.index, Want::Full),
         }
     }
 
-    fn effective_zoom(&self, window: &Window) -> f32 {
-        let Some(s) = &self.shown else { return 1. };
-        let sz = s.view.size(0);
-        let vp = self.workspace(window.viewport_size()).content;
-        let sf = window.scale_factor();
-        let fw = f32::from(vp.width) * sf / sz.width.0.max(1) as f32;
-        let fh = f32::from(vp.height) * sf / sz.height.0.max(1) as f32;
+    fn effective_zoom(&self) -> f32 {
+        let (Some(s), Some(sz)) = (&self.shown, self.view_size()) else {
+            return 1.;
+        };
+        let vp = self.workspace().content;
+        let sf = self.ppp;
+        let fw = vp.x * sf / sz.x.max(1.);
+        let fh = vp.y * sf / sz.y.max(1.);
         match self.mode {
             ViewMode::Preset(DisplaySize::Shrink) => fw.min(fh).min(1. / s.base.scale()),
             ViewMode::Preset(DisplaySize::Fit) => fw.min(fh),
@@ -1872,24 +1800,19 @@ impl Viewer {
         }
     }
 
-    fn zoom_at(
-        &mut self,
-        factor: f32,
-        anchor: Option<Point<Pixels>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let old = self.effective_zoom(window);
+    /// Zoom by `factor` keeping the image point under `anchor` (image-region coordinates;
+    /// the center when `None`) fixed.
+    fn zoom_at(&mut self, factor: f32, anchor: Option<Pos2>) {
+        let old = self.effective_zoom();
         let new = (old * factor).clamp(0.01, 64.);
-        let vp = self.workspace(window.viewport_size()).content;
-        let center = point(vp.width / 2., vp.height / 2.);
+        let vp = self.workspace().content;
+        let center = (vp / 2.).to_pos2();
         let a = anchor.unwrap_or(center);
         // Keep the image point under the anchor fixed.
         let rel = a - center - self.pan;
         self.pan = a - center - rel * (new / old);
         self.mode = ViewMode::Zoom(new);
         self.maybe_full_on_zoom(new);
-        cx.notify();
     }
 
     fn maybe_full_on_zoom(&mut self, zoom: f32) {
@@ -1903,201 +1826,184 @@ impl Viewer {
             && self.cfg.raw.mode != RawMode::PreviewOnly
             && !self.raw_prefer_preview
         {
-            self.full_timer = None;
+            self.timers.full = None;
             self.request(self.index, Want::Full);
         }
     }
 
-    fn pan_by(&mut self, dx: f32, dy: f32, window: &Window, cx: &mut Context<Self>) {
-        let vp = self.workspace(window.viewport_size()).content;
-        self.pan.x += vp.width * dx;
-        self.pan.y += vp.height * dy;
-        cx.notify();
+    fn pan_by(&mut self, dx: f32, dy: f32) {
+        let vp = self.workspace().content;
+        self.pan.x += vp.x * dx;
+        self.pan.y += vp.y * dy;
+    }
+
+    /// Double click: 100% ↔ the default size.
+    fn toggle_actual(&mut self) {
+        let actual = 1. / self.shown_scale();
+        self.mode = if matches!(self.mode, ViewMode::Zoom(z) if (z - actual).abs() < 1e-3 * actual)
+        {
+            ViewMode::Preset(self.cfg.view.default_size)
+        } else {
+            ViewMode::Zoom(actual)
+        };
+        self.pan = Vec2::ZERO;
+        self.maybe_full_on_zoom(1.01);
     }
 
     // ------------------------------------------------------------ actions
 
-    fn on_next(&mut self, _: &Next, _: &mut Window, cx: &mut Context<Self>) {
-        self.step(1, cx);
-    }
-    fn on_prev(&mut self, _: &Prev, _: &mut Window, cx: &mut Context<Self>) {
-        self.step(-1, cx);
-    }
-    fn on_first(&mut self, _: &First, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_index(0, cx);
-    }
-    fn on_last(&mut self, _: &Last, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_index(self.entries.len().saturating_sub(1), cx);
-    }
-    fn on_next_folder(&mut self, _: &NextFolder, _: &mut Window, cx: &mut Context<Self>) {
-        self.jump_folder(true, cx);
-    }
-    fn on_prev_folder(&mut self, _: &PrevFolder, _: &mut Window, cx: &mut Context<Self>) {
-        self.jump_folder(false, cx);
-    }
-    fn on_zoom_in(&mut self, _: &ZoomIn, w: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_at(1.25, None, w, cx);
-    }
-    fn on_zoom_out(&mut self, _: &ZoomOut, w: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_at(0.8, None, w, cx);
-    }
-    fn on_fit(&mut self, _: &Fit, _: &mut Window, cx: &mut Context<Self>) {
-        self.mode = ViewMode::Preset(DisplaySize::Fit);
-        self.pan = Point::default();
-        cx.notify();
-    }
-    fn on_actual(&mut self, _: &Actual, _: &mut Window, cx: &mut Context<Self>) {
-        self.mode = ViewMode::Zoom(1. / self.shown_scale());
-        self.pan = Point::default();
-        cx.notify();
-    }
-    fn on_pan_left(&mut self, _: &PanLeft, w: &mut Window, cx: &mut Context<Self>) {
-        self.pan_by(0.15, 0., w, cx);
-    }
-    fn on_pan_right(&mut self, _: &PanRight, w: &mut Window, cx: &mut Context<Self>) {
-        self.pan_by(-0.15, 0., w, cx);
-    }
-    fn on_pan_up(&mut self, _: &PanUp, w: &mut Window, cx: &mut Context<Self>) {
-        self.pan_by(0., 0.15, w, cx);
-    }
-    fn on_pan_down(&mut self, _: &PanDown, w: &mut Window, cx: &mut Context<Self>) {
-        self.pan_by(0., -0.15, w, cx);
-    }
-    fn on_rotate_cw(&mut self, _: &RotateCw, _: &mut Window, cx: &mut Context<Self>) {
-        self.rot = (self.rot + 1) % 4;
-        self.retransform(cx);
-    }
-    fn on_rotate_ccw(&mut self, _: &RotateCcw, _: &mut Window, cx: &mut Context<Self>) {
-        self.rot = (self.rot + 3) % 4;
-        self.retransform(cx);
-    }
-    fn on_flip_h(&mut self, _: &FlipH, _: &mut Window, cx: &mut Context<Self>) {
-        // Flips apply before rotation, so mirror the axis the user sees.
-        if self.rot % 2 == 1 {
-            self.flip_v = !self.flip_v
-        } else {
-            self.flip_h = !self.flip_h
+    /// The key context GPUI would be in.
+    fn key_context(&self) -> keys::Context {
+        match &self.settings {
+            Some(s) if s.capture.is_some() => keys::Context::Capture,
+            Some(_) => keys::Context::Settings,
+            None if self.palette.is_some() => keys::Context::Palette,
+            None => keys::Context::Main,
         }
-        self.retransform(cx);
     }
-    fn on_flip_v(&mut self, _: &FlipV, _: &mut Window, cx: &mut Context<Self>) {
-        if self.rot % 2 == 1 {
-            self.flip_h = !self.flip_h
-        } else {
-            self.flip_v = !self.flip_v
+
+    /// Run a named action (keybindings and buttons).
+    pub(crate) fn run(&mut self, action: &str) {
+        match action {
+            "next" => self.step(1),
+            "prev" => self.step(-1),
+            "first" => self.set_index(0),
+            "last" => self.set_index(self.entries.len().saturating_sub(1)),
+            "next_folder" => self.jump_folder(true),
+            "prev_folder" => self.jump_folder(false),
+            "zoom_in" => self.zoom_at(1.25, None),
+            "zoom_out" => self.zoom_at(0.8, None),
+            "fit" => {
+                self.mode = ViewMode::Preset(DisplaySize::Fit);
+                self.pan = Vec2::ZERO;
+            }
+            "actual" => {
+                self.mode = ViewMode::Zoom(1. / self.shown_scale());
+                self.pan = Vec2::ZERO;
+            }
+            "pan_left" => self.pan_by(0.15, 0.),
+            "pan_right" => self.pan_by(-0.15, 0.),
+            "pan_up" => self.pan_by(0., 0.15),
+            "pan_down" => self.pan_by(0., -0.15),
+            "rotate_cw" => self.rot = (self.rot + 1) % 4,
+            "rotate_ccw" => self.rot = (self.rot + 3) % 4,
+            // Flips apply before rotation, so mirror the axis the user sees.
+            "flip_h" if self.rot % 2 == 1 => self.flip_v = !self.flip_v,
+            "flip_h" => self.flip_h = !self.flip_h,
+            "flip_v" if self.rot % 2 == 1 => self.flip_h = !self.flip_h,
+            "flip_v" => self.flip_v = !self.flip_v,
+            "toggle_raw" => self.toggle_raw(),
+            "toggle_gallery" => self.set_gallery(!self.gallery),
+            "toggle_info" => match self.cfg.overlay.trigger {
+                // Key repeat re-fires this while held; the key-up handler clears it.
+                OverlayTrigger::Hold => self.info_held = true,
+                OverlayTrigger::Toggle | OverlayTrigger::Mouse => self.show_info = !self.show_info,
+            },
+            "toggle_pill" => self.pill_toggled = !self.pill_toggled,
+            "fullscreen" => self
+                .ctx
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!self.fullscreen)),
+            "trash" => self.on_trash(),
+            "undo" => self.undo_trash(),
+            "quit" => self.quit = true,
+            "escape" => self.on_escape(),
+            "palette" => self.open_palette(),
+            "move_up" => self.move_up(),
+            "move_down" => self.move_down(),
+            "confirm" => self.confirm(),
+            "palette_backspace" => {
+                if let Some(p) = &mut self.palette {
+                    p.query.pop();
+                    p.sel = 0;
+                    p.reveal = true;
+                    self.refresh_palette();
+                }
+            }
+            "settings" => self.open_settings(),
+            "focus_tree" => self.focus_tree(),
+            other => log::debug!("unknown action {other}"),
         }
-        self.retransform(cx);
     }
-    fn on_toggle_raw(&mut self, _: &ToggleRaw, _: &mut Window, cx: &mut Context<Self>) {
+
+    fn toggle_raw(&mut self) {
         let Some(s) = &self.shown else { return };
         if s.base.stage == Stage::Final {
             return;
         }
         let k = s.key.0.clone();
         self.raw_prefer_preview = s.base.stage == Stage::RawFull;
-        let want = (k.clone(), !self.raw_prefer_preview);
+        let want = (k, !self.raw_prefer_preview);
         if let Some(t) = self.cache.get(&want).cloned() {
-            self.display(want, t, cx);
+            self.display(want, t);
         } else if self.raw_prefer_preview {
             self.request(self.index, Want::Fast);
         } else {
-            self.full_timer = None;
+            self.timers.full = None;
             self.request(self.index, Want::Full);
         }
-        cx.notify();
     }
-    fn on_toggle_gallery(&mut self, _: &ToggleGallery, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_gallery(!self.gallery, cx);
-    }
-    fn on_focus_tree(&mut self, _: &FocusTree, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_tree(window, cx);
-    }
-    fn set_gallery(&mut self, on: bool, cx: &mut Context<Self>) {
+
+    fn set_gallery(&mut self, on: bool) {
         self.gallery = on;
         if on {
-            self.anim_task = None;
+            self.timers.anim = None;
             self.preload_queue.clear();
             self.preload_revision.fetch_add(1, Relaxed);
             self.folders = [None, None];
         }
         if !on {
             self.gallery_visible = 0..0;
-            let evicted = self.thumbs.set_limit(self.memory.thumb_bytes, |_| false);
-            self.pending_drop.extend(evicted.into_iter().map(|t| t.0));
+            self.thumbs.set_limit(self.memory.thumb_bytes, |_| false);
+            self.tree.focused = false;
         }
         if on && let Some(t) = self.raw_cancel.take() {
             t.cancel()
         }
-        self.set_index(self.index, cx);
+        self.set_index(self.index);
     }
-    fn on_toggle_info(&mut self, _: &ToggleInfo, _: &mut Window, cx: &mut Context<Self>) {
-        match self.cfg.overlay.trigger {
-            // Key repeat re-fires this while held; the key-up listener clears it.
-            OverlayTrigger::Hold => self.info_held = true,
-            OverlayTrigger::Toggle | OverlayTrigger::Mouse => self.show_info = !self.show_info,
-        }
-        cx.notify();
-    }
-    fn pin_info(&mut self, cx: &mut Context<Self>) {
+
+    fn pin_info(&mut self) {
         self.show_info = !self.show_info;
         self.info_held = false;
-        self.info_mouse = None;
-        cx.notify();
+        self.timers.info_mouse = None;
     }
 
     fn info_visible(&self) -> bool {
         self.show_info
             || match self.cfg.overlay.trigger {
                 OverlayTrigger::Toggle => false,
-                OverlayTrigger::Mouse => self.info_mouse.is_some(),
+                OverlayTrigger::Mouse => self.timers.info_mouse.is_some(),
                 OverlayTrigger::Hold => self.info_held,
             }
     }
-    /// A task that runs `clear` and repaints after `overlay.hide_delay_ms` (replacing the task
-    /// restarts the countdown).
-    fn hide_later(&self, clear: fn(&mut Self), cx: &mut Context<Self>) -> Task<()> {
-        let delay = Duration::from_millis(self.cfg.overlay.hide_delay_ms);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            let _ = this.update(cx, |v, cx| {
-                clear(v);
-                cx.notify();
-            });
-        })
+
+    /// When a hide timer started now fires (`overlay.hide_delay_ms`).
+    fn hide_at(&self) -> Instant {
+        Instant::now() + Duration::from_millis(self.cfg.overlay.hide_delay_ms)
     }
+
     /// Mouse trigger: show the overlay and restart its hide timer.
-    fn poke_info(&mut self, cx: &mut Context<Self>) {
-        let was = self
-            .info_mouse
-            .replace(self.hide_later(|v| v.info_mouse = None, cx));
-        if was.is_none() {
-            cx.notify();
-        }
+    fn poke_info(&mut self) {
+        self.timers.info_mouse = Some(self.hide_at());
     }
+
     /// Mouse toolbar mode: show the toolbar and restart its hide timer.
-    fn poke_toolbar(&mut self, cx: &mut Context<Self>) {
-        let was = self
-            .toolbar_mouse
-            .replace(self.hide_later(|v| v.toolbar_mouse = None, cx));
-        if was.is_none() {
-            cx.notify();
-        }
+    fn poke_toolbar(&mut self) {
+        self.timers.toolbar_mouse = Some(self.hide_at());
     }
+
     fn toolbar_visible(&self) -> bool {
         match self.cfg.toolbar.show {
             ToolbarShow::Mouse => {
-                self.pill_toggled || self.pill_hover || self.toolbar_mouse.is_some()
+                self.pill_toggled || self.pill_hover || self.timers.toolbar_mouse.is_some()
             }
             ToolbarShow::Always => !self.pill_toggled,
             ToolbarShow::Key => self.pill_toggled,
         }
     }
-    fn on_toggle_pill(&mut self, _: &TogglePill, _: &mut Window, cx: &mut Context<Self>) {
-        self.pill_toggled = !self.pill_toggled;
-        cx.notify();
-    }
+
     /// Toolbar button: cycle `toolbar.show` (mouse → always → key) and save it.
-    fn cycle_toolbar_show(&mut self, cx: &mut Context<Self>) {
+    fn cycle_toolbar_show(&mut self) {
         let next = match self.cfg.toolbar.show {
             ToolbarShow::Mouse => ToolbarShow::Always,
             ToolbarShow::Always => ToolbarShow::Key,
@@ -2107,19 +2013,20 @@ impl Viewer {
             vec!["toolbar".to_string(), "show".to_string()],
             config::item(&next),
         );
-        self.save(vec![edit], |c| c.toolbar.show = next, cx);
+        self.save(vec![edit], |c| c.toolbar.show = next);
         let text = match next {
             ToolbarShow::Mouse => "Toolbar shows when the mouse moves".to_string(),
             ToolbarShow::Always => "Toolbar always shown".to_string(),
-            ToolbarShow::Key => match keys::keys_for(&self.cfg, "toggle_pill").first() {
+            ToolbarShow::Key => match keymap::keys_for(&self.cfg, "toggle_pill").first() {
                 Some(k) => format!("Toolbar hidden — press {} to show", k.to_uppercase()),
                 None => "Toolbar hidden".to_string(),
             },
         };
-        self.flash_edge(&text, cx);
+        self.flash_edge(&text);
     }
+
     /// Information header button: switch `overlay.style` between panel and floating card.
-    fn toggle_info_style(&mut self, cx: &mut Context<Self>) {
+    fn toggle_info_style(&mut self) {
         let next = match self.cfg.overlay.style {
             InfoStyle::Panel => InfoStyle::Floating,
             InfoStyle::Floating => InfoStyle::Panel,
@@ -2129,12 +2036,10 @@ impl Viewer {
             config::item(&next),
         );
         self.info_drag = None;
-        self.save(vec![edit], |c| c.overlay.style = next, cx);
+        self.save(vec![edit], |c| c.overlay.style = next);
     }
-    fn on_fullscreen(&mut self, _: &Fullscreen, w: &mut Window, _: &mut Context<Self>) {
-        w.toggle_fullscreen();
-    }
-    fn on_trash(&mut self, _: &Trash, _: &mut Window, cx: &mut Context<Self>) {
+
+    fn on_trash(&mut self) {
         if self.trash_busy {
             return;
         }
@@ -2142,14 +2047,14 @@ impl Viewer {
             return;
         };
         let Some(path) = self.source.file_path(entry) else {
-            return self.toast("Can't delete inside an archive".into(), None, cx);
+            return self.toast("Can't delete inside an archive".into(), None);
         };
         // Moving to trash can copy across filesystems; never on the UI thread.
         self.trash_busy = true;
         let (tx, epoch, name) = (self.tx.clone(), self.epoch, entry.name.clone());
         self.pool.spawn(move || {
             let err = trash::delete(&path).err().map(|e| e.to_string());
-            let _ = tx.unbounded_send(Msg::Trashed {
+            tx.send(Msg::Trashed {
                 epoch,
                 name,
                 path,
@@ -2157,18 +2062,12 @@ impl Viewer {
             });
         });
     }
-    fn trashed(
-        &mut self,
-        epoch: u64,
-        name: String,
-        path: PathBuf,
-        err: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
+
+    fn trashed(&mut self, epoch: u64, name: String, path: PathBuf, err: Option<String>) {
         self.trash_busy = false;
         if let Some(e) = err {
             log::error!("trash failed for {}: {e}", path.display());
-            return self.toast(format!("Trash failed: {e}"), None, cx);
+            return self.toast(format!("Trash failed: {e}"), None);
         }
         log::info!("trashed {}", path.display());
         let gone = (epoch == self.epoch)
@@ -2195,14 +2094,12 @@ impl Viewer {
                 };
                 self.shown = self.shown.take().filter(|_| i < self.index);
                 self.index = usize::MAX; // force refresh
-                self.set_index(next.min(self.entries.len() - 1), cx);
+                self.set_index(next.min(self.entries.len() - 1));
             }
         }
-        self.toast(format!("Moved {name} to trash"), Some(path), cx);
+        self.toast(format!("Moved {name} to trash"), Some(path));
     }
-    fn on_undo(&mut self, _: &Undo, _: &mut Window, _: &mut Context<Self>) {
-        self.undo_trash();
-    }
+
     fn undo_trash(&mut self) {
         if self.trash_busy {
             return;
@@ -2226,14 +2123,15 @@ impl Viewer {
             let err = item
                 .and_then(|i| trash::os_limited::restore_all([i]).map_err(|e| e.to_string()))
                 .err();
-            let _ = tx.unbounded_send(Msg::Restored { path, err });
+            tx.send(Msg::Restored { path, err });
         });
     }
-    fn restored(&mut self, path: PathBuf, err: Option<String>, cx: &mut Context<Self>) {
+
+    fn restored(&mut self, path: PathBuf, err: Option<String>) {
         self.trash_busy = false;
         if let Some(e) = err {
             log::error!("restore of {} failed: {e}", path.display());
-            return self.toast("Couldn't restore from trash".into(), None, cx);
+            return self.toast("Couldn't restore from trash".into(), None);
         }
         log::info!("restored {}", path.display());
         let name = path
@@ -2244,80 +2142,66 @@ impl Viewer {
         self.open(
             path.parent().map(PathBuf::from).unwrap_or_default(),
             Some(At::Name(name)),
-            cx,
         );
     }
-    fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
-        cx.quit();
-    }
-    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+
+    fn on_escape(&mut self) {
         if self.settings.take().is_some() || self.palette.take().is_some() {
-            window.focus(&self.focus, cx);
-            cx.notify();
+            self.tree.focused = false;
         } else if self.gallery {
-            self.set_gallery(false, cx);
+            self.set_gallery(false);
         } else {
-            cx.quit();
+            self.quit = true;
         }
     }
-    fn on_open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
+
+    fn open_palette(&mut self) {
         self.palette = Some(PaletteState {
             query: String::new(),
             matches: Vec::new(),
             sel: 0,
-            scroll: ScrollHandle::new(),
+            reveal: true,
         });
+        self.tree.focused = false;
         self.refresh_palette();
-        window.focus(&self.focus, cx);
-        cx.notify();
     }
-    fn on_move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
+
+    fn move_up(&mut self) {
         if let Some(p) = &mut self.palette {
             p.sel = p.sel.saturating_sub(1);
-            p.scroll.scroll_to_item(p.sel);
-            cx.notify();
+            p.reveal = true;
         } else if self.gallery {
-            self.set_index(self.index.saturating_sub(self.gallery_cols), cx);
+            self.set_index(self.index.saturating_sub(self.gallery_cols));
         }
     }
-    fn on_move_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
+
+    fn move_down(&mut self) {
         if let Some(p) = &mut self.palette {
-            p.sel = (p.sel + 1).min(p.matches.len().min(12).saturating_sub(1));
-            p.scroll.scroll_to_item(p.sel);
-            cx.notify();
+            p.sel = (p.sel + 1).min(
+                p.matches
+                    .len()
+                    .min(rapidimg_core::ui::PALETTE_ROWS)
+                    .saturating_sub(1),
+            );
+            p.reveal = true;
         } else if self.gallery {
             let j = self.index + self.gallery_cols;
             if j < self.entries.len() {
-                self.set_index(j, cx);
+                self.set_index(j);
             }
         }
     }
-    fn on_confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+
+    fn confirm(&mut self) {
         if let Some(p) = self.palette.take() {
-            window.focus(&self.focus, cx);
             if let Some(&i) = p.matches.get(p.sel) {
                 if self.gallery {
-                    self.set_gallery(false, cx);
+                    self.set_gallery(false);
                 }
-                self.set_index(i, cx);
+                self.set_index(i);
             }
-            cx.notify();
         } else if self.gallery {
-            self.set_gallery(false, cx);
-        }
-    }
-    fn on_palette_backspace(
-        &mut self,
-        _: &PaletteBackspace,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(p) = &mut self.palette {
-            p.query.pop();
-            p.sel = 0;
-            p.scroll.set_offset(Point::default());
-            self.refresh_palette();
-            cx.notify();
+            self.set_gallery(false);
         }
     }
 
@@ -2331,67 +2215,164 @@ impl Viewer {
         st.sel = st.sel.min(st.matches.len().saturating_sub(1));
     }
 
-    fn reload_theme_sync(&mut self, cx: &mut Context<Self>) {
-        let system_dark = matches!(
-            cx.window_appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
-        let font = crate::font::resolve(&self.cfg.theme, self.gnome_font.as_deref());
-        let (p, dark) = palette::resolve(&self.cfg.theme, system_dark, self.accent);
-        self.apply_theme(font, p, dark, cx);
+    // ------------------------------------------------------------ input
+
+    /// Keyboard input before egui sees it: bound keys run their action and are removed, so
+    /// widgets only get keys the viewer leaves alone (GPUI's `stop_propagation`).
+    pub fn filter_input(&mut self, raw: &mut egui::RawInput) {
+        let now = Instant::now();
+        let events = std::mem::take(&mut raw.events);
+        let mut kept = Vec::with_capacity(events.len());
+        for ev in events {
+            if !self.key_event(&ev, now) {
+                kept.push(ev);
+            }
+        }
+        raw.events = kept;
     }
 
-    fn reload_theme(&mut self, cx: &mut Context<Self>) {
-        let system_dark = matches!(
-            cx.window_appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
+    /// Handle one input event; true when it was consumed.
+    fn key_event(&mut self, ev: &egui::Event, now: Instant) -> bool {
+        match ev {
+            egui::Event::Key {
+                key,
+                pressed: false,
+                ..
+            } => {
+                if self.info_held
+                    && let Some(name) = keys::key_name(*key)
+                    && keymap::is_bound(&keymap::keys_for(&self.cfg, "toggle_info"), name)
+                {
+                    self.info_held = false;
+                }
+                false
+            }
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let Some(ks) = Keystroke::from_event(*key, *modifiers) else {
+                    return false;
+                };
+                // Key-down listeners first: settings capture, the tree, palette typing.
+                if self.settings_key_down(&ks) {
+                    return true;
+                }
+                if self.tree_key_down(&ks) {
+                    return true;
+                }
+                let cx = self.key_context();
+                match self.matcher.press(&self.keymap, cx, ks, now) {
+                    Outcome::Actions(actions) => {
+                        for a in actions {
+                            self.run(a);
+                        }
+                        true
+                    }
+                    Outcome::Pending => true,
+                    // Settings: unbound keys drive the dialog's own widgets.
+                    Outcome::Unbound => {
+                        cx == keys::Context::Palette && key_types_text(*key, *modifiers)
+                    }
+                }
+            }
+            egui::Event::Text(t) if self.palette.is_some() && self.settings.is_none() => {
+                if let Some(p) = &mut self.palette
+                    && !t.chars().any(char::is_control)
+                {
+                    p.query.push_str(t);
+                    p.sel = 0;
+                    p.reveal = true;
+                    self.refresh_palette();
+                }
+                true
+            }
+            // Typed text only feeds the palette; egui never needs it here otherwise.
+            egui::Event::Text(_) => self.settings.is_none(),
+            _ => false,
+        }
+    }
+
+    // ------------------------------------------------------------ theme
+
+    fn reload_theme_sync(&mut self, faces: Option<Faces>) {
+        let font = font::resolve(&self.cfg.theme, self.gnome_font.as_deref());
+        let (p, dark) = core_palette::resolve(&self.cfg.theme, self.system_dark, self.accent);
+        self.apply_theme(font, faces, p.into(), dark);
+    }
+
+    fn reload_theme(&mut self) {
         // Cloned to move into the decode pool so file I/O stays off the UI thread.
         let theme_cfg = self.cfg.theme.clone();
         let gnome_font = self.gnome_font.clone();
-        let accent = self.accent;
+        let (accent, system_dark) = (self.accent, self.system_dark);
+        let loaded = self.faces.clone();
         let tx = self.tx.clone();
         self.pool.spawn(move || {
-            let font = crate::font::resolve(&theme_cfg, gnome_font.as_deref());
-            let (palette, dark) = palette::resolve(&theme_cfg, system_dark, accent);
-            let _ = tx.unbounded_send(Msg::ThemeResolved {
+            let font = font::resolve(&theme_cfg, gnome_font.as_deref());
+            let faces = match &font.family {
+                Some(f) if loaded.as_ref().is_some_and(|l| &l.family == f) => loaded,
+                family => theme::find_faces(family.as_deref()),
+            };
+            let (palette, dark) = core_palette::resolve(&theme_cfg, system_dark, accent);
+            tx.send(Msg::ThemeResolved {
                 font,
-                palette,
+                faces,
+                palette: palette.into(),
                 dark,
             });
         });
     }
 
-    fn apply_theme(
-        &mut self,
-        font: crate::font::UiFont,
-        p: Palette,
-        dark: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if cx.try_global::<crate::font::UiFont>() != Some(&font) {
+    fn apply_theme(&mut self, font: font::UiFont, faces: Option<Faces>, p: Palette, dark: bool) {
+        if self.font != font || self.faces != faces {
             log::info!("UI font: {:?}", font.family.as_deref().unwrap_or("default"));
-            // Restore gpui-kit's default family when switching back to `system`, and use
-            // `Theme::update` so kit paint tokens stay in step.
-            let family = font
-                .family
-                .clone()
-                .unwrap_or_else(|| SharedString::from(".SystemUIFont"));
-            gpui_kit::component::theme::Theme::update(cx, |t| t.font_family = family);
-            cx.set_global(font);
-            cx.notify();
+            theme::install_fonts(&self.ctx, faces.as_ref());
+            self.font = font;
+            self.faces = faces;
+            self.gallery_labels.2.clear();
         }
         // Appearance and file-watch events repeat; only repaint and log on a real change.
-        if cx.try_global::<Palette>() == Some(&p) {
-            return;
+        if self.title.is_empty() || self.pal != p || self.dark != dark {
+            if !self.title.is_empty() {
+                log::info!("theme applied ({})", if dark { "dark" } else { "light" });
+            }
+            theme::apply(&self.ctx, &p, dark);
+            self.pal = p;
+            self.dark = dark;
         }
-        log::info!("theme applied ({})", if dark { "dark" } else { "light" });
-        palette::apply(&p, dark, cx);
-        cx.notify();
+    }
+
+    /// The window should close (quit action or Escape with nothing open).
+    pub fn wants_quit(&self) -> bool {
+        self.quit
     }
 }
 
-/// Read and decode one entry into a texture. `(None, None)` means cancelled. Runs on the pool.
+/// Keys that type into the palette query (their `Text` event follows).
+fn key_types_text(key: egui::Key, m: egui::Modifiers) -> bool {
+    !m.ctrl && !m.alt && !m.mac_cmd && keys::key_name(key).is_some_and(|k| k.chars().count() == 1)
+        || key == egui::Key::Space
+}
+
+/// How long frame `i` stays up (see [`rapidimg_core::ui::frame_delay_ms`]).
+fn frame_delay(t: &Tex, i: usize) -> Duration {
+    Duration::from_millis(rapidimg_core::ui::frame_delay_ms(t.frames[i].1))
+}
+
+/// Straight RGBA -> egui's premultiplied `Color32`, in one parallel pass.
+fn color_image(w: u32, h: u32, rgba: &[u8]) -> ColorImage {
+    let mut px = Vec::new();
+    rgba.par_chunks_exact(4)
+        .map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
+        .collect_into_vec(&mut px);
+    ColorImage::new([w as usize, h as usize], px)
+}
+
+/// Read and decode one entry into textures. `(None, None)` means cancelled. Runs on the pool.
+#[allow(clippy::too_many_arguments)]
 fn decode_entry(
     src: &dyn MediaSource,
     entry: &MediaEntry,
@@ -2399,1513 +2380,141 @@ fn decode_entry(
     cfg: &Config,
     cancel: Option<flashraw::CancelToken>,
     screen: Option<(u32, u32)>,
+    ctx: &egui::Context,
+    max_texture: usize,
 ) -> (Option<Tex>, Option<String>) {
     match launch::decode_entry(src, entry, want, cfg, cancel, screen) {
-        Ok(Some(d)) => tex_of(d, &entry.name),
+        Ok(Some(d)) => tex_of(d, &entry.name, ctx, max_texture),
         Ok(None) => (None, None),
         Err(e) => (None, Some(e)),
     }
 }
 
-/// RGBA decode -> BGRA texture. Runs on the pool.
-fn tex_of(mut d: decode::Decoded, name: &str) -> (Option<Tex>, Option<String>) {
+/// A decode converted to egui pixels, not yet on the GPU (the launch decode runs before
+/// the window and its GL context exist).
+pub(crate) struct Prepared {
+    frames: Vec<(ColorImage, u32)>,
+    size: [u32; 2],
+    info: ImageInfo,
+    stage: Stage,
+    source_w: u32,
+}
+
+impl Prepared {
+    /// Queue the frames for upload. Cheap; callable from any thread.
+    pub fn upload(self, ctx: &egui::Context, name: &str) -> Tex {
+        let frames: Arc<[(TextureHandle, u32)]> = self
+            .frames
+            .into_iter()
+            .map(|(img, ms)| {
+                (
+                    ctx.load_texture(name, img, egui::TextureOptions::LINEAR),
+                    ms,
+                )
+            })
+            .collect();
+        Tex {
+            frames,
+            size: self.size,
+            info: Arc::new(self.info),
+            stage: self.stage,
+            source_w: self.source_w,
+        }
+    }
+}
+
+/// RGBA decode -> egui pixels (one image per frame). Images larger than the GPU's texture
+/// limit are shrunk to fit, like a screen copy (`source_w` keeps the real width). Pool only.
+pub(crate) fn prepare(
+    mut d: decode::Decoded,
+    name: &str,
+    max_texture: usize,
+) -> Result<Prepared, String> {
     let source_w = d.full_width.unwrap_or(d.width);
-    d.to_bgra();
-    match to_render(d.width, d.height, d.take_frames()) {
-        Some(img) => (
-            Some(Tex {
-                img,
-                info: Arc::new(d.info),
-                stage: d.stage,
-                source_w,
-            }),
-            None,
-        ),
-        None => (None, Some(format!("{name}: bad pixel buffer"))),
+    let (mut w, mut h) = (d.width, d.height);
+    let max = max_texture.max(1) as u32;
+    let mut frames = d.take_frames();
+    if w > max || h > max {
+        let s = max as f32 / w.max(h) as f32;
+        let (nw, nh) = (
+            ((w as f32 * s) as u32).max(1),
+            ((h as f32 * s) as u32).max(1),
+        );
+        for f in &mut frames {
+            f.0 =
+                decode::resize(&f.0, w, h, nw, nh, false).map_err(|e| format!("{name}: {e:#}"))?;
+        }
+        log::debug!("{name}: {w}x{h} exceeds the {max} px texture limit; shown at {nw}x{nh}");
+        (w, h) = (nw, nh);
+    }
+    if frames
+        .iter()
+        .any(|f| f.0.len() != w as usize * h as usize * 4)
+    {
+        return Err(format!("{name}: bad pixel buffer"));
+    }
+    Ok(Prepared {
+        frames: frames
+            .into_iter()
+            .map(|(px, ms)| (color_image(w, h, &px), ms))
+            .collect(),
+        size: [w, h],
+        info: std::mem::take(&mut d.info),
+        stage: d.stage,
+        source_w,
+    })
+}
+
+/// [`prepare`] and upload. Runs on the pool.
+fn tex_of(
+    d: decode::Decoded,
+    name: &str,
+    ctx: &egui::Context,
+    max_texture: usize,
+) -> (Option<Tex>, Option<String>) {
+    match prepare(d, name, max_texture) {
+        Ok(p) => (Some(p.upload(ctx, name)), None),
+        Err(e) => (None, Some(e)),
     }
 }
 
 /// True once `pos` is more than `TOOLBAR_DEAD_ZONE` from `anchor`, which the first call sets.
 /// Resets the anchor when it fires, so the next hidden period measures afresh.
-fn past_dead_zone(anchor: &mut Option<Point<Pixels>>, pos: Point<Pixels>) -> bool {
+fn past_dead_zone(anchor: &mut Option<Pos2>, pos: Pos2) -> bool {
     let d = pos - *anchor.get_or_insert(pos);
-    let past = f32::from(d.x).hypot(f32::from(d.y)) > TOOLBAR_DEAD_ZONE;
+    let past = d.length() > TOOLBAR_DEAD_ZONE;
     if past {
         *anchor = None;
     }
     past
 }
 
-struct Initial {
-    source: Arc<dyn MediaSource>,
-    entries: Vec<MediaEntry>,
-    image: Option<(Option<Tex>, Option<String>)>,
-    scan_pending: bool,
-}
-
-enum Launch {
-    Gallery(PathBuf),
-    Image(anyhow::Result<Initial>),
-}
-
-/// Initial view state to install before the first Wayland frame.
-pub struct Boot(Launch);
-
-/// Start resolving and decoding the initial image on the pool. Gallery launches don't wait
-/// for a full-size decode. The caller awaits this before requesting a GPUI window.
-pub fn boot(
-    cfg: &Arc<Config>,
-    pool: &rayon::ThreadPool,
-    path: PathBuf,
-    gallery: bool,
-) -> impl Future<Output = Boot> + use<> {
-    if gallery {
-        return Either::Left(ready(Boot(Launch::Gallery(path))));
-    }
-    let (tx, rx) = oneshot::channel();
-    let cfg = cfg.clone();
-    pool.spawn(move || {
-        let _ = tx.send(prepare_image(&path, &cfg));
-    });
-    Either::Right(async move {
-        Boot(Launch::Image(
-            rx.await
-                .context("startup decode did not finish")
-                .and_then(|r| r),
-        ))
+/// Texture coordinates of the displayed image's corners (top-left, top-right, bottom-right,
+/// bottom-left) for `rot` quarter turns clockwise after the flips, as `decode::orient` would
+/// lay the pixels out.
+fn corner_uvs(rot: u8, flip_h: bool, flip_v: bool) -> [Pos2; 4] {
+    [(0., 0.), (1., 0.), (1., 1.), (0., 1.)].map(|(x, y): (f32, f32)| {
+        // Undo the rotation: display (x, y) -> the flipped image's (s, t).
+        let (s, t) = match rot % 4 {
+            1 => (y, 1. - x),
+            2 => (1. - x, 1. - y),
+            3 => (1. - y, x),
+            _ => (x, y),
+        };
+        pos2(
+            if flip_h { 1. - s } else { s },
+            if flip_v { 1. - t } else { t },
+        )
     })
-}
-
-fn prepare_image(path: &Path, cfg: &Config) -> anyhow::Result<Initial> {
-    let i = launch::prepare(path, cfg)?;
-    let image = i.image.map(|r| match r {
-        Ok(d) => tex_of(d, &i.entries[0].name),
-        Err(e) => (None, Some(e)),
-    });
-    Ok(Initial {
-        source: i.source,
-        entries: i.entries,
-        image,
-        scan_pending: i.scan_pending,
-    })
-}
-
-/// Device-pixel size a screen copy must cover: the window's monitor, else the window itself.
-fn screen_px(window: &Window, cx: &App) -> Option<(u32, u32)> {
-    let logical = window
-        .display(cx)
-        .map(|d| d.bounds().size)
-        .filter(|s| s.width > px(0.) && s.height > px(0.))
-        .unwrap_or_else(|| window.viewport_size());
-    let sf = window.scale_factor();
-    let (w, h) = (
-        (f32::from(logical.width) * sf).round() as u32,
-        (f32::from(logical.height) * sf).round() as u32,
-    );
-    (w > 0 && h > 0).then_some((w, h))
-}
-
-/// BGRA pixels -> GPU-uploadable image (`None` if the buffer doesn't match the size).
-fn to_render(w: u32, h: u32, frames: Vec<(Vec<u8>, u32)>) -> Option<Arc<RenderImage>> {
-    let frames = frames
-        .into_iter()
-        .map(|(px, ms)| {
-            let delay = image::Delay::from_numer_denom_ms(ms, 1);
-            Some(image::Frame::from_parts(
-                image::RgbaImage::from_raw(w, h, px)?,
-                0,
-                0,
-                delay,
-            ))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(Arc::new(RenderImage::new(frames)))
-}
-
-/// How long frame `i` stays up (see [`rapidimg_core::ui::frame_delay_ms`]).
-fn frame_delay(img: &RenderImage, i: usize) -> Duration {
-    let (n, d) = img.delay(i).numer_denom_ms();
-    Duration::from_millis(rapidimg_core::ui::frame_delay_ms(n / d.max(1)))
-}
-
-// ---------------------------------------------------------------- rendering
-
-/// Two lines of small text, height reserved so rows of tiles stay aligned; the end is cut
-/// if wrapping still needs a third line.
-fn two_lines(d: Div) -> Div {
-    d.text_xs()
-        .h(rems(0.75 * 1.618 * 2.))
-        .line_clamp(2)
-        .text_ellipsis()
-}
-
-/// `text` with its middle replaced by `…` so it fills at most two lines of `width`.
-/// shortcut: measured on one unwrapped line with a 10% allowance for word-wrap slack; a name
-/// that still wraps to three lines loses its end to the clamp. Shape per line if that shows.
-fn two_line_middle(text: &str, width: Pixels, window: &Window, cx: &App) -> SharedString {
-    let size = window.rem_size() * 0.75;
-    let mut font = window.text_style().font();
-    if let Some(family) = &cx.global::<crate::font::UiFont>().family {
-        // SharedString: an Arc clone.
-        font.family = family.clone();
-    }
-    let runs = [TextRun {
-        len: text.len(),
-        font: font.clone(),
-        ..Default::default()
-    }];
-    let mut wrapper = cx.text_system().line_wrapper(font, size);
-    let (cut, _) = wrapper.truncate_line(
-        SharedString::from(text.to_string()),
-        width * 1.8,
-        "…",
-        &runs,
-        TruncateFrom::Middle,
-    );
-    cut
-}
-
-fn pill(p: &Palette) -> Div {
-    h_flex()
-        .gap_3()
-        .px_4()
-        .py_2()
-        .rounded_full()
-        .bg(p.surface_container_high)
-        .shadow_md()
-        .text_color(p.on_surface)
-        .text_sm()
-}
-
-fn badge(text: impl Into<SharedString>, p: &Palette, strong: bool) -> Div {
-    div()
-        .px_2()
-        .rounded_full()
-        .text_xs()
-        .when(strong, |d| {
-            d.bg(p.secondary_container)
-                .text_color(p.on_secondary_container)
-        })
-        .when(!strong, |d| {
-            d.bg(p.surface_container_highest)
-                .text_color(p.on_surface_variant)
-        })
-        .child(text.into())
-}
-
-fn icon_action<A: Action + Clone>(
-    id: &'static str,
-    label: &'static str,
-    icon: IconName,
-    action: A,
-    p: &Palette,
-    cx: &App,
-) -> gpui_kit::component::button::Button {
-    material::icon_button(id, label, icon, p, false, cx)
-        .on_click(move |_, window, cx| window.dispatch_action(Box::new(action.clone()), cx))
-}
-
-/// Build a cached `CHECKER_TILE × CHECKER_TILE` BGRA checkerboard texture for transparent images.
-fn build_checker_tile(c1: Hsla, c2: Hsla) -> Option<Arc<RenderImage>> {
-    let to_bgra = |c: Hsla| {
-        let rgb = c.to_rgb();
-        [
-            (rgb.b * 255.).round() as u8,
-            (rgb.g * 255.).round() as u8,
-            (rgb.r * 255.).round() as u8,
-            (rgb.a * 255.).round() as u8,
-        ]
-    };
-    let (b1, b2) = (to_bgra(c1), to_bgra(c2));
-    let n = CHECKER_TILE as usize;
-    let cell = CHECKER_CELL as usize;
-    let mut buf = vec![0u8; n * n * 4];
-    for y in 0..n {
-        let row_parity = (y / cell) & 1;
-        let row_off = y * n * 4;
-        for x in 0..n {
-            let px_bytes = if ((x / cell) & 1) == row_parity {
-                b1
-            } else {
-                b2
-            };
-            let off = row_off + x * 4;
-            buf[off..off + 4].copy_from_slice(&px_bytes);
-        }
-    }
-    to_render(CHECKER_TILE, CHECKER_TILE, vec![(buf, 0)])
-}
-
-impl Viewer {
-    fn render_canvas(&mut self, p: &Palette, window: &mut Window) -> AnyElement {
-        let img = self.shown.as_ref().map(|s| s.view.clone());
-        let frame = img
-            .as_ref()
-            .map_or(0, |i| self.frame.min(i.frame_count().saturating_sub(1)));
-        let zoom = self.effective_zoom(window);
-        let sf = window.scale_factor();
-        let pan = self.pan;
-        let checker = if self.cfg.theme.canvas_background == CanvasBg::Checkerboard {
-            let (c1, c2) = (p.surface_container, p.hover);
-            if !matches!(&self.checker_tex, Some((a, b, _)) if *a == c1 && *b == c2) {
-                if let Some((_, _, old)) = self.checker_tex.take() {
-                    self.pending_drop.push(old);
-                }
-                self.checker_tex = build_checker_tile(c1, c2).map(|t| (c1, c2, t));
-            }
-            self.checker_tex.as_ref().map(|(_, _, t)| t.clone())
-        } else {
-            None
-        };
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let Some(img) = img else { return };
-                let sz = img.size(0);
-                let isz = size(
-                    px(sz.width.0 as f32 * zoom / sf),
-                    px(sz.height.0 as f32 * zoom / sf),
-                );
-                let origin = bounds.center() + pan - point(isz.width / 2., isz.height / 2.);
-                let ib = Bounds { origin, size: isz };
-                if let Some(tile) = checker {
-                    let vis = bounds.intersect(&ib);
-                    let step = px(CHECKER_TILE as f32);
-                    let mut y = vis.origin.y;
-                    while y < vis.bottom() {
-                        let mut x = vis.origin.x;
-                        while x < vis.right() {
-                            let tb = Bounds::new(point(x, y), size(step, step));
-                            let clip = tb.intersect(&vis);
-                            // Arc clone of the cached 240×240 checkerboard tile.
-                            let _ = window.paint_image(
-                                clip,
-                                tb,
-                                Corners::default(),
-                                tile.clone(),
-                                0,
-                                false,
-                            );
-                            x += step;
-                        }
-                        y += step;
-                    }
-                }
-                let _ = window.paint_image(bounds, ib, Corners::default(), img, frame, false);
-            },
-        )
-        .size_full()
-        .into_any_element()
-    }
-
-    fn render_gallery(
-        &mut self,
-        p: &Palette,
-        width: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let saved = config::tile_size(self.cfg.view.gallery_tile_size);
-        let tile = self.tile_drag.unwrap_or(saved);
-        // Follow a file reload; a drag in progress owns the slider.
-        if self.tile_drag.is_none() && self.tile_slider.read(cx).value().end() != saved {
-            self.tile_slider
-                .update(cx, |s, cx| s.set_value(saved, window, cx));
-        }
-        let tree_w = self.tree_width(width);
-        let (cols, gap) = grid(f32::from(width - tree_w), tile);
-        if self.gallery_cols != cols {
-            self.gallery_cols = cols;
-            self.gallery_scroll
-                .scroll_to_item(self.index / cols, ScrollStrategy::Center);
-        }
-        let rows = self.entries.len().div_ceil(cols);
-        // Grow tile height when desktop font scale exceeds 16 px rem so labels never crush thumbnails.
-        let rem = f32::from(window.rem_size());
-        let extra_label = (rem - 16.).max(0.) * (0.75 * 1.618 * 2.);
-        let tile_h = tile + extra_label;
-        if (self.gallery_labels.0 - tile).abs() > 0.5 || (self.gallery_labels.1 - rem).abs() > 0.1 {
-            self.gallery_labels = (tile, rem, HashMap::new());
-        }
-        let p = *p;
-        let list = uniform_list(
-            "gallery",
-            rows,
-            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
-                this.gallery_visible = range.start * cols..range.end * cols;
-                let rows = range
-                    .map(|row| {
-                        let cells = (row * cols..((row + 1) * cols).min(this.entries.len()))
-                            .map(|i| {
-                                this.request_thumb(i);
-                                let thumb = this.thumbs.get(&i).map(|t| t.0.clone());
-                                let selected = i == this.index;
-                                let label = base_name(&this.entries[i].name);
-                                // Cached SharedString (Arc clone) per visible entry so scrolling
-                                // doesn't re-shape labels on every frame.
-                                let display = this
-                                    .gallery_labels
-                                    .2
-                                    .entry(i)
-                                    .or_insert_with(|| {
-                                        two_line_middle(label, px(tile - 20.), window, cx)
-                                    })
-                                    .clone();
-                                v_flex()
-                                    .id(("cell", i))
-                                    .role(gpui_kit::accesskit::Role::GridCell)
-                                    .aria_label(label.to_string())
-                                    .aria_selected(selected)
-                                    .flex_none()
-                                    .w(px(tile))
-                                    .h(px(tile_h))
-                                    .p_2()
-                                    .gap_1()
-                                    .rounded_xl()
-                                    .bg(if selected {
-                                        p.secondary_container
-                                    } else {
-                                        p.surface_container_low
-                                    })
-                                    .text_color(if selected {
-                                        p.on_secondary_container
-                                    } else {
-                                        p.on_surface_variant
-                                    })
-                                    .border_2()
-                                    .border_color(if selected {
-                                        p.primary
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .hover(|s| {
-                                        if selected {
-                                            s.bg(p.secondary_container)
-                                        } else {
-                                            s.bg(p.hover).text_color(p.on_hover)
-                                        }
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .w_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .overflow_hidden()
-                                            .child(match thumb {
-                                                Some(t) => img(ImageSource::Render(t))
-                                                    .size_full()
-                                                    .object_fit(ObjectFit::Contain)
-                                                    .into_any_element(),
-                                                None => div()
-                                                    .size_full()
-                                                    .rounded_lg()
-                                                    .bg(p.surface_container_highest)
-                                                    .into_any_element(),
-                                            }),
-                                    )
-                                    .child(two_lines(div().flex_none().w_full()).child(display))
-                                    .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
-                                        v.set_index(i, cx);
-                                        if e.click_count() >= 2 {
-                                            v.set_gallery(false, cx);
-                                        }
-                                    }))
-                            })
-                            .collect::<Vec<_>>();
-                        h_flex()
-                            .h(px(tile_h + GRID_INSET))
-                            .px(px(GRID_INSET))
-                            .gap(px(gap))
-                            .children(cells)
-                    })
-                    .collect();
-                this.start_thumbs();
-                rows
-            }),
-        )
-        .track_scroll(&self.gallery_scroll)
-        .flex_1()
-        .min_w_0()
-        .h_full();
-        v_flex()
-            .size_full()
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_2()
-                    .gap_2()
-                    .flex_wrap()
-                    .justify_between()
-                    .bg(p.surface_container)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .text_ellipsis_middle()
-                                    .child(self.source.source_label()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.on_surface_variant)
-                                    .child(format!("{} images", self.entries.len())),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                material::icon_button(
-                                    "folder-tree-toggle",
-                                    if self.tree.open {
-                                        "Hide folders"
-                                    } else {
-                                        "Show folders"
-                                    },
-                                    if self.tree.open {
-                                        IconName::PanelLeftClose
-                                    } else {
-                                        IconName::PanelLeftOpen
-                                    },
-                                    &p,
-                                    self.tree.open,
-                                    cx,
-                                )
-                                .on_click(cx.listener(
-                                    |v, _, _, cx| {
-                                        v.tree.open = !v.tree.open;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(self.tile_size_popover(&p, tile, cx))
-                            .child(self.viewer_tools(&p, cx)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .when(tree_w > px(0.), |d| {
-                        d.child(self.render_tree(&p, tree_w, cx))
-                    })
-                    .child(list),
-            )
-            .into_any_element()
-    }
-
-    /// Top-bar icon button opening a card-size slider.
-    fn tile_size_popover(&self, p: &Palette, tile: f32, cx: &Context<Self>) -> Popover {
-        let slider = self.tile_slider.clone();
-        let p = *p;
-        Popover::new("tile-size")
-            .anchor(Anchor::TopRight)
-            .trigger(material::icon_button(
-                "tile-size-trigger",
-                "Card size",
-                IconName::LayoutGrid,
-                &p,
-                false,
-                cx,
-            ))
-            .content(move |_, _, _| {
-                v_flex()
-                    .w(px(240.))
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .text_sm()
-                            .child(div().text_color(p.on_surface).child("Card size"))
-                            .child(
-                                div()
-                                    .text_color(p.on_surface_variant)
-                                    .child(format!("{tile:.0} px")),
-                            ),
-                    )
-                    .child(Slider::new(&slider).accessibility_label("Card size"))
-            })
-    }
-
-    fn viewer_tools(&self, p: &Palette, cx: &Context<Self>) -> Div {
-        h_flex()
-            .gap_1()
-            .child(icon_action(
-                "view-mode",
-                if self.gallery { "Canvas" } else { "Gallery" },
-                if self.gallery {
-                    IconName::Frame
-                } else {
-                    IconName::GalleryVerticalEnd
-                },
-                ToggleGallery,
-                p,
-                cx,
-            ))
-            .child(icon_action(
-                "find-file",
-                "Jump to file",
-                IconName::Search,
-                OpenPalette,
-                p,
-                cx,
-            ))
-            .child(
-                material::icon_button(
-                    "inspect-file",
-                    "Information",
-                    IconName::Info,
-                    p,
-                    self.info_visible(),
-                    cx,
-                )
-                .disabled(self.entries.get(self.index).is_none())
-                .on_click(cx.listener(|v, _, _, cx| v.pin_info(cx))),
-            )
-            .child(icon_action(
-                "open-settings",
-                "Settings",
-                IconName::Settings,
-                OpenSettings,
-                p,
-                cx,
-            ))
-    }
-
-    fn render_toolbar(
-        &self,
-        p: &Palette,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        if self.gallery || !self.toolbar_visible() {
-            return None;
-        }
-        let e = self.entries.get(self.index)?;
-        let zoom = (self.effective_zoom(window) * self.shown_scale() * 100.).round();
-        // The name column's width is only known after layout; use last frame's.
-        let measured = self.toolbar_name_w.clone();
-        let name_w = measured.get();
-        let name = base_name(&e.name);
-        let status = h_flex()
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .px_2()
-            .text_xs()
-            .text_color(p.on_surface_variant)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(two_lines(div().w_full()).text_color(p.on_surface).child(
-                        if name_w > px(0.) {
-                            two_line_middle(name, name_w, window, cx)
-                        } else {
-                            SharedString::from(name.to_string())
-                        },
-                    ))
-                    .on_children_prepainted(move |b, window, _| {
-                        if let Some(b) = b.first()
-                            && (b.size.width - measured.get()).abs() > px(0.5)
-                        {
-                            measured.set(b.size.width);
-                            window.refresh();
-                        }
-                    }),
-            )
-            .when(self.source.is_archive(), |d| {
-                d.child(
-                    two_lines(div().flex_none().max_w(px(108.)))
-                        .text_color(p.on_surface_variant)
-                        .child(two_line_middle(
-                            &self.source.source_label(),
-                            px(108.),
-                            window,
-                            cx,
-                        )),
-                )
-            });
-        let status = match self.shown.as_ref().map(|s| s.base.stage) {
-            Some(Stage::RawPreview) => status.child(badge("RAW (Preview)", p, false).flex_none()),
-            Some(Stage::RawFull) => status.child(badge("RAW", p, true).flex_none()),
-            _ => status,
-        };
-        let status = status.when(
-            self.error.is_none()
-                && self
-                    .shown
-                    .as_ref()
-                    .is_none_or(|s| s.key.0 != self.key(self.index)),
-            |d| d.child(div().flex_none().text_color(p.primary).child("Loading…")),
-        );
-        let status = status.child(
-            v_flex()
-                .flex_none()
-                .items_end()
-                .child(format!("{} / {}", self.index + 1, self.entries.len()))
-                .child(format!("{zoom}%")),
-        );
-        Some(
-            material::toolbar(p)
-                .id("toolbar")
-                .bg(p
-                    .surface_container_high
-                    .opacity(config::alpha(self.cfg.toolbar.opacity)))
-                .occlude()
-                .on_hover(cx.listener(|v, hovered: &bool, _, cx| {
-                    v.pill_hover = *hovered;
-                    // Leaving it starts the idle countdown afresh.
-                    if !*hovered && v.cfg.toolbar.show == ToolbarShow::Mouse {
-                        v.poke_toolbar(cx);
-                    }
-                    cx.notify();
-                }))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .w_full()
-                .max_w(px(440.))
-                .child(status)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .gap_1()
-                        .justify_center()
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .child(icon_action(
-                                    "zoom-out",
-                                    "Zoom out",
-                                    IconName::Minus,
-                                    ZoomOut,
-                                    p,
-                                    cx,
-                                ))
-                                .child(icon_action(
-                                    "fit-image",
-                                    "Fit to window",
-                                    IconName::Maximize,
-                                    Fit,
-                                    p,
-                                    cx,
-                                ))
-                                .child(icon_action(
-                                    "zoom-in",
-                                    "Zoom in",
-                                    IconName::Plus,
-                                    ZoomIn,
-                                    p,
-                                    cx,
-                                )),
-                        )
-                        .child(self.viewer_tools(p, cx).child({
-                            let (label, icon) = match self.cfg.toolbar.show {
-                                ToolbarShow::Mouse => {
-                                    ("Toolbar: show on mouse movement", IconName::MousePointer)
-                                }
-                                ToolbarShow::Always => ("Toolbar: always shown", IconName::Pin),
-                                ToolbarShow::Key => {
-                                    ("Toolbar: hidden, toggle with key", IconName::EyeOff)
-                                }
-                            };
-                            material::icon_button("toolbar-show", label, icon, p, false, cx)
-                                .on_click(cx.listener(|v, _, _, cx| v.cycle_toolbar_show(cx)))
-                        })),
-                ),
-        )
-    }
-
-    /// The info overlay: file name, position in the folder, folder totals, then image and EXIF
-    /// details for the image on screen (the gallery shows only the file and folder parts).
-    fn render_info(
-        &self,
-        p: &Palette,
-        workspace: &Workspace,
-        cx: &Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        let e = self.entries.get(self.index)?;
-        let row = |k: &str, v: String| {
-            h_flex()
-                .flex_none()
-                .gap_3()
-                .items_start()
-                .justify_between()
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_color(p.on_surface_variant)
-                        .child(k.to_string()),
-                )
-                .child(div().min_w_0().text_right().child(v))
-        };
-        let section = |t: &str| material::section(t.to_string(), p);
-        let n = self.entries.len();
-        let total = self.total_bytes;
-        let order = SORTS
-            .iter()
-            .find(|s| s.0 == self.cfg.general.sort_by)
-            .map_or("", |s| s.1);
-        let mut card = v_flex()
-            .id(("info-details", self.index))
-            .min_h_0()
-            .overflow_y_scroll()
-            .gap_1()
-            .px_4()
-            .pb_4()
-            .text_sm()
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .line_clamp(2)
-                    .child(e.name.clone()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(p.on_surface_variant)
-                    .child(self.source.source_label()),
-            )
-            .child(section("Folder"))
-            .child(row(
-                "Position",
-                format!(
-                    "{} of {n} ({}%)",
-                    self.index + 1,
-                    (self.index + 1) * 100 / n.max(1)
-                ),
-            ))
-            .child(row("Images", n.to_string()))
-            .child(row("Total size", human_size(total)))
-            .child(row(
-                "Sorted by",
-                format!(
-                    "{order} {}",
-                    if self.cfg.general.sort_descending {
-                        "↓"
-                    } else {
-                        "↑"
-                    }
-                ),
-            ));
-        if let Some(t) = e.modified {
-            card = card.child(row("Modified", utc_minutes(t)));
-        }
-        let shown = self
-            .shown
-            .as_ref()
-            .filter(|s| !self.gallery && s.key.0 == self.key(self.index));
-        if let Some(s) = shown {
-            let i = &s.base.info;
-            card = card
-                .child(section("Image"))
-                .child(row("Resolution", format!("{} × {}", i.width, i.height)))
-                .child(row("Format", i.format.to_string()))
-                .child(row("File size", human_size(i.file_size)))
-                .child(row("Color space", i.color_space.clone()));
-            if !i.exif.is_empty() {
-                card = card.child(section("EXIF"));
-            }
-            for (k, v) in &i.exif {
-                card = card.child(row(k, v.clone()));
-            }
-        }
-        let outer = v_flex()
-            .id("info-panel")
-            .role(gpui_kit::accesskit::Role::Complementary)
-            .aria_label("Information")
-            .absolute()
-            .occlude()
-            .overflow_hidden()
-            .text_color(p.on_surface)
-            .on_scroll(cx.listener(|v, _, _, cx| {
-                if v.cfg.overlay.trigger == OverlayTrigger::Mouse {
-                    v.poke_info(cx);
-                }
-                cx.stop_propagation();
-            }));
-        let header = h_flex()
-            .flex_none()
-            .justify_between()
-            .gap_2()
-            .pl_4()
-            .pr_2()
-            .py_1()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_base()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Information"),
-            )
-            .child({
-                let (label, icon) = match self.cfg.overlay.style {
-                    InfoStyle::Panel => ("Float as card", IconName::PictureInPicture2),
-                    InfoStyle::Floating => ("Dock as panel", IconName::PanelRight),
-                };
-                h_flex()
-                    .gap_1()
-                    .child(
-                        material::icon_button("info-style", label, icon, p, false, cx)
-                            .on_click(cx.listener(|v, _, _, cx| v.toggle_info_style(cx))),
-                    )
-                    .child(
-                        material::icon_button(
-                            "close-info",
-                            "Close information",
-                            IconName::Close,
-                            p,
-                            false,
-                            cx,
-                        )
-                        .on_click(cx.listener(|v, _, window, cx| {
-                            v.show_info = false;
-                            v.info_held = false;
-                            v.info_mouse = None;
-                            window.focus(&v.focus, cx);
-                            cx.notify();
-                        })),
-                    )
-            });
-        Some(if let Some(dock) = workspace.dock {
-            // M3 side/bottom sheet: one divider on the edge that faces the image.
-            let divided = if dock.left() > px(0.) {
-                outer.border_l_1()
-            } else if dock.top() > px(0.) {
-                outer.border_t_1()
-            } else if workspace.origin.x > px(0.) {
-                outer.border_r_1()
-            } else {
-                outer.border_b_1()
-            };
-            divided
-                .left(dock.left())
-                .top(dock.top())
-                .w(dock.size.width)
-                .h(dock.size.height)
-                .bg(p.surface_container)
-                .border_color(p.outline_variant)
-                .child(header)
-                .child(card.flex_1())
-        } else if self.cfg.overlay.style == InfoStyle::Floating {
-            // Never docked in this style, so the image region is the whole window.
-            let vp = workspace.content;
-            let w = px(300.).min(vp.width - px(24.)).max(px(160.));
-            let pos = self
-                .info_pos
-                .unwrap_or(point(vp.width - w - px(12.), px(12.)));
-            // Keep the header reachable after a window resize.
-            let pos = point(
-                pos.x.min(vp.width - w).max(px(0.)),
-                pos.y.min(vp.height - px(56.)).max(px(0.)),
-            );
-            outer
-                .left(pos.x)
-                .top(pos.y)
-                .w(w)
-                .max_h((vp.height - pos.y - px(12.)).max(px(56.)))
-                .rounded_2xl()
-                .bg(p
-                    .surface_container_high
-                    .opacity(config::alpha(self.cfg.overlay.floating_opacity)))
-                .shadow_md()
-                .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
-                    v.drag_info(e, cx);
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|v, _: &MouseUpEvent, _, _| v.info_drag = None),
-                )
-                .child(header.cursor(CursorStyle::OpenHand).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |v, e: &MouseDownEvent, _, cx| {
-                        v.info_drag = Some((e.position, pos));
-                        cx.stop_propagation();
-                    }),
-                ))
-                .child(card)
-        } else {
-            outer
-                .top_3()
-                .right_3()
-                .w((workspace.content.width * 0.64).min(px(256.)))
-                .max_h(workspace.content.height * 0.56)
-                .pt_3()
-                .rounded_2xl()
-                .bg(p.surface_container_high)
-                .shadow_md()
-                .child(card)
-        })
-    }
-
-    /// Move the floating Information card while its header is dragged; true while dragging.
-    fn drag_info(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
-        let Some((start, pos0)) = self.info_drag else {
-            return false;
-        };
-        if e.pressed_button != Some(MouseButton::Left) {
-            // The release happened outside any listener (e.g. off the window).
-            self.info_drag = None;
-            return false;
-        }
-        self.info_pos = Some(pos0 + (e.position - start));
-        cx.notify();
-        true
-    }
-
-    fn render_palette(&self, p: &Palette, cx: &Context<Self>) -> Option<Stateful<Div>> {
-        let st = self.palette.as_ref()?;
-        let matches = &st.matches;
-        let sel = st.sel.min(matches.len().saturating_sub(1));
-        let list = matches.iter().take(12).enumerate().filter_map(|(n, &i)| {
-            let name = self.entries.get(i)?.name.clone();
-            Some(
-                div()
-                    .id(("jump-result", n))
-                    .role(gpui_kit::accesskit::Role::ListBoxOption)
-                    .aria_label(name.clone())
-                    .aria_selected(n == sel)
-                    .cursor_pointer()
-                    .px_4()
-                    .py_2()
-                    .rounded_xl()
-                    .when(n == sel, |d| {
-                        d.bg(p.secondary_container)
-                            .text_color(p.on_secondary_container)
-                    })
-                    .when(n != sel, |d| {
-                        d.hover(|s| s.bg(p.hover).text_color(p.on_hover))
-                    })
-                    .child(div().truncate().child(name))
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        if let Some(state) = &mut v.palette {
-                            state.sel = n;
-                        }
-                        v.on_confirm(&Confirm, window, cx);
-                    })),
-            )
-        });
-        Some(
-            material::dialog(p)
-                .id("jump-palette")
-                .role(gpui_kit::accesskit::Role::Dialog)
-                .aria_label("Jump to file")
-                .flex()
-                .flex_col()
-                .w(px(560.))
-                .max_w_full()
-                .max_h_full()
-                .gap_2()
-                .p_3()
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(
-                    h_flex()
-                        .id("jump-query")
-                        .role(gpui_kit::accesskit::Role::SearchInput)
-                        .aria_label("Jump to file")
-                        .aria_placeholder("Jump to file…")
-                        .aria_value(st.query.clone())
-                        .flex_none()
-                        .gap_3()
-                        .min_w_0()
-                        .pl_4()
-                        .pr_1()
-                        .py_1()
-                        .rounded_full()
-                        .border_2()
-                        .border_color(p.primary)
-                        .bg(p.surface_container_highest)
-                        .child(
-                            gpui_kit::component::Icon::new(IconName::Search)
-                                .text_color(p.on_surface_variant),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .when(st.query.is_empty(), |d| d.text_color(p.on_surface_variant))
-                                .child(if st.query.is_empty() {
-                                    "Jump to file…".to_string()
-                                } else {
-                                    st.query.clone()
-                                }),
-                        )
-                        .child(
-                            material::icon_button(
-                                "close-search",
-                                "Close search",
-                                IconName::Close,
-                                p,
-                                false,
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                |v, _, window, cx| {
-                                    v.palette = None;
-                                    window.focus(&v.focus, cx);
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .id("search-results")
-                        .role(gpui_kit::accesskit::Role::ListBox)
-                        .aria_label("Matching files")
-                        .track_scroll(&st.scroll)
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .gap_1()
-                        .when(matches.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .px_4()
-                                    .py_3()
-                                    .text_sm()
-                                    .text_color(p.on_surface_variant)
-                                    .child("No matching files"),
-                            )
-                        })
-                        .children(list),
-                ),
-        )
-    }
-}
-
-impl Render for Viewer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        for img in self.pending_drop.drain(..) {
-            let _ = window.drop_image(img);
-        }
-        if self.title.is_empty() {
-            log::debug!("startup: first frame at {} ms", crate::since_start());
-        }
-        if self.shown.is_some() {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                log::debug!("startup: image rendered at {} ms", crate::since_start())
-            });
-        }
-        if !self.prefetch_armed && (self.shown.is_some() || self.error.is_some()) {
-            self.prefetch_armed = true;
-            // Runs at the frame after this one, i.e. once this frame has been presented.
-            let view = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = view.update(cx, |v, _| {
-                    log::debug!("startup: prefetch opened at {} ms", crate::since_start());
-                    v.prefetch_open = true;
-                    v.prefetch();
-                });
-            });
-        }
-        self.screen = screen_px(window, cx).or(self.screen);
-        self.ensure_resolution(window, cx);
-        let p = *cx.global::<Palette>();
-        let font = cx.global::<crate::font::UiFont>();
-        window.set_rem_size(font.rem.unwrap_or(px(16.)));
-        // SharedString: an Arc clone per frame.
-        let family = font.family.clone();
-        let workspace = self.workspace(window.viewport_size());
-        let pure_black =
-            window.is_fullscreen() || self.cfg.theme.canvas_background == CanvasBg::PureBlack;
-        let bg = if pure_black && !self.gallery {
-            gpui_kit::black()
-        } else {
-            p.surface
-        };
-        let title = self.entries.get(self.index).map_or_else(
-            || format!("{}rapidimg", crate::title_prefix()),
-            |e| format!("{}{} — rapidimg", crate::title_prefix(), e.name),
-        );
-        if title != self.title {
-            window.set_window_title(&title);
-            self.title = title;
-        }
-
-        let body = if self.gallery {
-            self.render_gallery(&p, workspace.content.width, window, cx)
-        } else {
-            self.render_canvas(&p, window)
-        };
-        let waiting = (!self.gallery && self.error.is_none() && !self.entries.is_empty())
-            .then(|| self.key(self.index))
-            .filter(|k| self.shown.as_ref().is_none_or(|s| &s.key.0 != k));
-        match waiting {
-            Some(k) if self.wait.as_ref().is_none_or(|w| w.0 != k) => {
-                let delay = cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(LOADING_DELAY_MS))
-                        .await;
-                    let _ = this.update(cx, |v, cx| {
-                        if let Some(w) = &mut v.wait {
-                            w.1 = None;
-                        }
-                        cx.notify();
-                    });
-                });
-                self.wait = Some((k, Some(delay)));
-            }
-            Some(_) => {}
-            None => self.wait = None,
-        }
-        let spinner = self.wait.as_ref().is_some_and(|w| w.1.is_none());
-        let message = self.error.clone().or_else(|| {
-            (self.loading_source && self.entries.is_empty()).then(|| "Loading…".into())
-        });
-
-        div()
-            .id("rapidimg")
-            .key_context(match &self.settings {
-                Some(SettingsState {
-                    capture: Some(_), ..
-                }) => CAPTURE_CONTEXT,
-                Some(_) => SETTINGS_CONTEXT,
-                None if self.palette.is_some() => PALETTE_CONTEXT,
-                None => CONTEXT,
-            })
-            .track_focus(&self.focus)
-            .size_full()
-            .relative()
-            .bg(bg)
-            .text_color(p.on_surface)
-            .when_some(family, |d, f| d.font_family(f))
-            .on_action(cx.listener(Self::on_next))
-            .on_action(cx.listener(Self::on_prev))
-            .on_action(cx.listener(Self::on_first))
-            .on_action(cx.listener(Self::on_last))
-            .on_action(cx.listener(Self::on_next_folder))
-            .on_action(cx.listener(Self::on_prev_folder))
-            .on_action(cx.listener(Self::on_zoom_in))
-            .on_action(cx.listener(Self::on_zoom_out))
-            .on_action(cx.listener(Self::on_fit))
-            .on_action(cx.listener(Self::on_actual))
-            .on_action(cx.listener(Self::on_pan_left))
-            .on_action(cx.listener(Self::on_pan_right))
-            .on_action(cx.listener(Self::on_pan_up))
-            .on_action(cx.listener(Self::on_pan_down))
-            .on_action(cx.listener(Self::on_rotate_cw))
-            .on_action(cx.listener(Self::on_rotate_ccw))
-            .on_action(cx.listener(Self::on_flip_h))
-            .on_action(cx.listener(Self::on_flip_v))
-            .on_action(cx.listener(Self::on_toggle_raw))
-            .on_action(cx.listener(Self::on_toggle_gallery))
-            .on_action(cx.listener(Self::on_toggle_info))
-            .on_action(cx.listener(Self::on_toggle_pill))
-            .on_action(cx.listener(Self::on_fullscreen))
-            .on_action(cx.listener(Self::on_trash))
-            .on_action(cx.listener(Self::on_undo))
-            .on_action(cx.listener(Self::on_quit))
-            .on_action(cx.listener(Self::on_escape))
-            .on_action(cx.listener(Self::on_open_palette))
-            .on_action(cx.listener(Self::on_move_up))
-            .on_action(cx.listener(Self::on_move_down))
-            .on_action(cx.listener(Self::on_confirm))
-            .on_action(cx.listener(Self::on_palette_backspace))
-            .on_action(cx.listener(Self::on_open_settings))
-            .on_action(cx.listener(Self::on_focus_tree))
-            .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
-                if v.settings_key_down(e, window, cx) {
-                    return;
-                }
-                let Some(p) = &mut v.palette else { return };
-                let ks = &e.keystroke;
-                if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
-                    return;
-                }
-                if let Some(ch) = ks
-                    .key_char
-                    .as_ref()
-                    .filter(|c| !c.chars().any(char::is_control))
-                {
-                    p.query.push_str(ch);
-                    p.sel = 0;
-                    p.scroll.set_offset(Point::default());
-                    v.refresh_palette();
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
-            .on_key_up(cx.listener(|v, e: &KeyUpEvent, _, cx| {
-                if v.info_held && rapidimg_core::keymap::is_bound(&keys::keys_for(&v.cfg, "toggle_info"), &e.keystroke.key)
-                {
-                    v.info_held = false;
-                    cx.notify();
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|v, e: &MouseDownEvent, _, cx| {
-                    if v.gallery || v.palette.is_some() || v.settings.is_some() {
-                        return;
-                    }
-                    if e.click_count == 2 {
-                        let actual = 1. / v.shown_scale();
-                        v.mode = if matches!(v.mode, ViewMode::Zoom(z) if (z - actual).abs() < 1e-3 * actual) {
-                            ViewMode::Preset(v.cfg.view.default_size)
-                        } else {
-                            ViewMode::Zoom(actual)
-                        };
-                        v.pan = Point::default();
-                        v.maybe_full_on_zoom(1.01);
-                        cx.notify();
-                    } else {
-                        v.drag = Some((e.position, v.pan));
-                    }
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|v, _: &MouseUpEvent, _, _| {
-                    v.drag = None;
-                    v.info_drag = None;
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                    let g = !v.gallery;
-                    v.set_gallery(g, cx);
-                }),
-            )
-            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, window, cx| {
-                if v.drag_info(e, cx) {
-                    return;
-                }
-                let workspace = v.workspace(window.viewport_size());
-                let inside = workspace.contains_canvas_point(e.position);
-                if inside && v.settings.is_none() && v.palette.is_none() {
-                    if v.cfg.overlay.trigger == OverlayTrigger::Mouse {
-                        v.poke_info(cx);
-                    }
-                    // A shown toolbar stays up on any movement; a hidden one needs the dead zone.
-                    if v.cfg.toolbar.show == ToolbarShow::Mouse
-                        && !v.gallery
-                        && (v.toolbar_mouse.is_some()
-                            || past_dead_zone(&mut v.toolbar_anchor, e.position))
-                    {
-                        v.poke_toolbar(cx);
-                    }
-                }
-                if let Some((start, pan0)) = v.drag {
-                    if e.pressed_button == Some(MouseButton::Left) {
-                        v.pan = pan0 + (e.position - start);
-                        cx.notify();
-                    } else {
-                        // The release happened outside the window.
-                        v.drag = None;
-                    }
-                }
-            }))
-            .on_scroll(cx.listener(|v, e: &ScrollEvent, window, cx| {
-                if v.gallery || v.palette.is_some() || v.settings.is_some() {
-                    return;
-                }
-                let dy = f32::from(e.delta.pixel_delta(px(20.)).y);
-                if e.modifiers.control || v.cfg.navigation.scroll_action == ScrollAction::Zoom {
-                    let at = v.workspace(window.viewport_size()).local(e.position);
-                    v.zoom_at(1.0015f32.powf(dy), Some(at), window, cx);
-                } else {
-                    v.scroll_accum += dy;
-                    if v.scroll_accum.abs() >= 40. {
-                        let d = if v.scroll_accum > 0. { -1 } else { 1 };
-                        v.scroll_accum = 0.;
-                        v.step(d, cx);
-                    }
-                }
-            }))
-            .child(
-                div()
-                    .absolute()
-                    .left(workspace.origin.x)
-                    .top(workspace.origin.y)
-                    .w(workspace.content.width)
-                    .h(workspace.content.height)
-                    .overflow_hidden()
-                    .child(body)
-                    .when_some(message, |d, m| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(if self.error.is_some() {
-                                    pill(&p)
-                                        .id("canvas-status")
-                                        .role(gpui_kit::accesskit::Role::Alert)
-                                        .bg(p.error_container)
-                                        .text_color(p.on_error_container)
-                                        .child(m)
-                                } else {
-                                    pill(&p)
-                                        .id("canvas-status")
-                                        .role(gpui_kit::accesskit::Role::Status)
-                                        .child(m)
-                                }),
-                        )
-                    })
-                    .when(spinner, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(if self.reduced_motion {
-                                    pill(&p)
-                                        .id("canvas-loading")
-                                        .role(gpui_kit::accesskit::Role::Status)
-                                        .child("Loading…")
-                                        .into_any_element()
-                                } else {
-                                    // M3 contained loading indicator: readable over any photo.
-                                    div()
-                                        .size(px(56.))
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(p.surface_container_high)
-                                        .shadow_md()
-                                        .child(
-                                            ProgressCircle::new("canvas-loading")
-                                                .loading(true)
-                                                .color(p.primary)
-                                                .with_size(gpui_kit::component::Size::Size(px(
-                                                    36.,
-                                                )))
-                                                .accessibility_label("Loading image"),
-                                        )
-                                        .into_any_element()
-                                }),
-                        )
-                    })
-                    .when_some(self.render_toolbar(&p, window, cx), |d, toolbar| {
-                        d.child(
-                            h_flex()
-                                .absolute()
-                                .bottom_4()
-                                .left_2()
-                                .right_2()
-                                .justify_center()
-                                .child(toolbar),
-                        )
-                    })
-                    .when_some(self.edge.as_ref().map(|e| e.0.clone()), |d, text| {
-                        d.child(
-                            h_flex()
-                                .absolute()
-                                .top_4()
-                                .left_0()
-                                .right_0()
-                                .justify_center()
-                                .child(
-                                    pill(&p)
-                                        .id("edge-feedback")
-                                        .role(gpui_kit::accesskit::Role::Status)
-                                        .child(text),
-                                ),
-                        )
-                    })
-                    .when_some(
-                        self.toast
-                            .as_ref()
-                            .map(|t| (t.text.clone(), t.undo.is_some())),
-                        |d, (text, undo)| {
-                            let bottom = if !self.gallery && self.toolbar_visible() {
-                                px(136.)
-                            } else {
-                                px(24.)
-                            };
-                            d.child(
-                                h_flex()
-                                    .absolute()
-                                    .bottom(bottom)
-                                    .left_0()
-                                    .right_0()
-                                    .justify_center()
-                                    .child(
-                                        pill(&p)
-                                            .id("viewer-toast")
-                                            .role(gpui_kit::accesskit::Role::Alert)
-                                            .bg(p.on_surface)
-                                            .text_color(p.surface)
-                                            .child(text)
-                                            .when(undo, |d| {
-                                                d.child(
-                                                    material::inverse_text_button("undo", &p, cx)
-                                                        .label("Undo")
-                                                        .on_click(cx.listener(|v, _, _, _| {
-                                                            v.undo_trash()
-                                                        })),
-                                                )
-                                            }),
-                                    ),
-                            )
-                        },
-                    ),
-            )
-            .when_some(
-                self.info_visible()
-                    .then(|| self.render_info(&p, &workspace, cx))
-                    .flatten(),
-                |d, info| d.child(info),
-            )
-            .children(self.render_settings(&p, window, cx))
-            .when_some(self.render_palette(&p, cx), |d, pal| {
-                d.child(
-                    div()
-                        .id("jump-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .bg(p.shadow.opacity(0.35))
-                        // The palette stops its own clicks, so this fires only outside it.
-                        .on_click(cx.listener(|v, _, window, cx| {
-                            v.palette = None;
-                            window.focus(&v.focus, cx);
-                            cx.notify();
-                        }))
-                        .flex()
-                        .justify_center()
-                        .items_start()
-                        .pt(px(40.))
-                        .pb_4()
-                        .px_3()
-                        .child(pal),
-                )
-            })
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DockSide, Workspace, past_dead_zone};
-    use gpui_kit::{Bounds, Pixels, Size, point, px, size};
+    use super::*;
 
     #[test]
     fn info_pane_stays_outside_the_media_region() {
-        let vp = size(px(1280.), px(840.));
+        let vp = vec2(1280., 840.);
         for side in [
             DockSide::Left,
             DockSide::Right,
@@ -3914,37 +2523,66 @@ mod tests {
         ] {
             let ws = Workspace::new(vp, Some(side));
             let pane = ws.dock.unwrap();
-            let media = Bounds::new(ws.origin, ws.content);
-            assert!(!media.intersects(&pane), "{side:?}");
+            let media = ws.rect();
+            assert!(!media.intersects(pane.shrink(0.5)), "{side:?}");
             // Together they tile the viewport.
-            let area = |s: Size<Pixels>| f32::from(s.width) * f32::from(s.height);
-            assert_eq!(area(ws.content) + area(pane.size), area(vp), "{side:?}");
+            assert_eq!(media.area() + pane.area(), vp.x * vp.y, "{side:?}");
             assert!(ws.contains_canvas_point(ws.origin));
             assert!(!ws.contains_canvas_point(pane.center()));
         }
         let top = Workspace::new(vp, Some(DockSide::Top));
-        assert_eq!(
-            top.local(point(px(10.), top.origin.y)),
-            point(px(10.), px(0.))
-        );
-
+        assert_eq!(top.local(pos2(10., top.origin.y)), pos2(10., 0.));
         let hidden = Workspace::new(vp, None);
         assert_eq!(hidden.content, vp);
         assert!(hidden.dock.is_none());
-
         // Narrow windows fall back from side docks to a bottom dock so the header never clips.
-        let narrow = Workspace::new(size(px(360.), px(280.)), Some(DockSide::Right));
+        let narrow = Workspace::new(vec2(360., 280.), Some(DockSide::Right));
         let pane = narrow.dock.unwrap();
-        assert_eq!(pane.size.width, px(360.));
-        assert_eq!(pane.origin.y, narrow.content.height);
+        assert_eq!(pane.width(), 360.);
+        assert_eq!(pane.min.y, narrow.content.y);
     }
 
     #[test]
     fn dead_zone_ignores_jitter() {
         let mut a = None;
-        assert!(!past_dead_zone(&mut a, point(px(100.), px(100.))));
-        assert!(!past_dead_zone(&mut a, point(px(105.), px(104.))));
-        assert!(past_dead_zone(&mut a, point(px(109.), px(100.))));
+        assert!(!past_dead_zone(&mut a, pos2(100., 100.)));
+        assert!(!past_dead_zone(&mut a, pos2(105., 104.)));
+        assert!(past_dead_zone(&mut a, pos2(109., 100.)));
         assert_eq!(a, None);
+    }
+
+    /// The mesh UVs show the same pixels `decode::orient` produces (the GPUI path).
+    #[test]
+    fn corner_uvs_match_orient() {
+        // 2x1 image: red, green.
+        let px = [255u8, 0, 0, 255, 0, 255, 0, 255];
+        let sample = |uv: Pos2| if uv.x < 0.5 { 0 } else { 1 };
+        for rot in 0..4u8 {
+            for (fh, fv) in [(false, false), (true, false), (false, true), (true, true)] {
+                let ops: Vec<u32> = [(fh, 2), (fv, 4)]
+                    .into_iter()
+                    .filter(|o| o.0)
+                    .map(|o| o.1)
+                    .chain(match rot {
+                        1 => Some(6),
+                        2 => Some(3),
+                        3 => Some(8),
+                        _ => None,
+                    })
+                    .collect();
+                let (mut p, mut w, mut h) = (px.to_vec(), 2u32, 1u32);
+                for &o in &ops {
+                    (p, w, h) = decode::orient(&p, w, h, o);
+                }
+                let uvs = corner_uvs(rot, fh, fv);
+                // Top-left output pixel.
+                let red_first = p[0] == 255;
+                let tl = sample(pos2(
+                    uvs[0].x * 0.75 + uvs[2].x * 0.25,
+                    uvs[0].y * 0.75 + uvs[2].y * 0.25,
+                ));
+                assert_eq!(tl == 0, red_first, "rot {rot} fh {fh} fv {fv} ({w}x{h})");
+            }
+        }
     }
 }

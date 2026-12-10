@@ -1,0 +1,13 @@
+# Toolbar buttons (window 1280 wide at x 320..1600; toolbar centred at the bottom).
+launch: move 960 540; move 980 560
+zoom-out-btn: move 820 1026; click left 820 1026
+fit-btn: click left 860 1026
+zoom-in-btn: click left 900 1026
+info-btn: move 1020 1026; click left 1020 1026
+info-float: click left 1532 33
+info-dock: click left 1532 33
+settings-btn: move 1060 1026; click left 1060 1026
+settings-done: key escape
+search-btn: move 980 1026; click left 980 1026
+search-close: key escape
+gallery-btn: move 940 1026; click left 940 1026

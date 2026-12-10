@@ -1,0 +1,6 @@
+launch: sleep 0.3
+ctrl-wheel: move 960 540; hold ctrl; scroll -3; hold none
+drag-pan: press 960 540; sleep 0.1; move 1000 560; sleep 0.1; move 1060 600; sleep 0.1; release
+wheel-next: hold none; scroll 1; sleep 0.5
+middle-gallery: click middle 960 540
+middle-back: click middle 960 540

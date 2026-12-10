@@ -1,17 +1,17 @@
 //! Gallery folder tree: a side panel listing folders and archives under
 //! [`source::tree_root`], with the open location's ancestors expanded. Each folder is listed
 //! on the decode pool when first expanded (`Msg::Tree`); collapsing drops the listing so the
-//! next expand is fresh.
+//! next expand is fresh. Same behavior as the GPUI frontend's `viewer/tree.rs`.
 
 use super::{Msg, Viewer};
-use crate::material;
-use crate::palette::Palette;
-use crate::source::{self, Node};
-use gpui_kit::assets::IconName;
-use gpui_kit::base::h_flex;
-use gpui_kit::component::Icon;
-use gpui_kit::prelude::*;
-use gpui_kit::*;
+use crate::keys::Keystroke;
+use crate::material::{self, Icon};
+use crate::theme::GpuiText;
+use crate::theme::{Palette, Type, Weight};
+use eframe::egui::{
+    self, Align, Color32, Id, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2,
+};
+use rapidimg_core::source::{self, Node};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -30,7 +30,8 @@ struct Row {
 pub(super) struct FolderTree {
     /// Panel shown in the gallery (this session only).
     pub(super) open: bool,
-    focus: FocusHandle,
+    /// Keyboard focus is in the tree (GPUI's tree focus handle).
+    pub(super) focused: bool,
     cursor: Option<usize>,
     root: Option<PathBuf>,
     children: HashMap<PathBuf, Vec<Node>>,
@@ -39,15 +40,16 @@ pub(super) struct FolderTree {
     /// The location last revealed; opening another one re-expands its ancestors.
     revealed: Option<PathBuf>,
     rows: Vec<Row>,
-    scroll: UniformListScrollHandle,
+    /// Row to scroll to and how (`true`: center, as for the active location).
+    scroll_to: Option<(usize, bool)>,
     scroll_to_active: bool,
 }
 
-impl FolderTree {
-    pub(super) fn new(cx: &mut Context<Viewer>) -> Self {
+impl Default for FolderTree {
+    fn default() -> Self {
         Self {
             open: true,
-            focus: cx.focus_handle(),
+            focused: false,
             cursor: None,
             root: None,
             children: HashMap::new(),
@@ -55,11 +57,13 @@ impl FolderTree {
             expanded: HashSet::new(),
             revealed: None,
             rows: Vec::new(),
-            scroll: UniformListScrollHandle::new(),
+            scroll_to: None,
             scroll_to_active: false,
         }
     }
+}
 
+impl FolderTree {
     fn rebuild(&mut self, active: &Path) {
         let mut rows = Vec::new();
         if let Some(root) = &self.root {
@@ -77,7 +81,7 @@ impl FolderTree {
             && let Some(i) = self.rows.iter().position(|r| r.path == active)
         {
             self.scroll_to_active = false;
-            self.scroll.scroll_to_item(i, ScrollStrategy::Center);
+            self.scroll_to = Some((i, true));
         }
     }
 
@@ -150,26 +154,20 @@ impl Viewer {
                 log::warn!("listing folder {} for the tree: {e}", dir.display());
                 Vec::new()
             });
-            let _ = tx.unbounded_send(Msg::Tree { dir, children });
+            tx.send(Msg::Tree { dir, children });
         });
     }
 
-    pub(super) fn tree_listed(
-        &mut self,
-        dir: PathBuf,
-        children: Vec<Node>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn tree_listed(&mut self, dir: PathBuf, children: Vec<Node>) {
         // A collapse while listing dropped the request; keep the tree as the user left it.
         if !self.tree.pending.remove(&dir) {
             return;
         }
         self.tree.children.insert(dir, children);
         self.tree.rebuild(self.source.location());
-        cx.notify();
     }
 
-    fn toggle_tree(&mut self, path: &Path, cx: &mut Context<Self>) {
+    fn toggle_tree(&mut self, path: &Path) {
         if self.tree.expanded.remove(path) {
             self.tree.children.remove(path);
             self.tree.pending.remove(path);
@@ -178,16 +176,20 @@ impl Viewer {
             self.list_tree(path);
         }
         self.tree.rebuild(self.source.location());
-        cx.notify();
     }
 
-    fn tree_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if e.keystroke.modifiers.control
-            || e.keystroke.modifiers.alt
-            || e.keystroke.modifiers.platform
+    /// Keys while the tree has focus; true when handled (GPUI's `stop_propagation`).
+    pub(super) fn tree_key_down(&mut self, ks: &Keystroke) -> bool {
+        if !self.tree.focused
+            || !self.gallery
+            || self.settings.is_some()
+            || self.palette.is_some()
+            || ks.ctrl
+            || ks.alt
+            || ks.platform
             || self.tree.rows.is_empty()
         {
-            return;
+            return false;
         }
         let cur = self
             .tree
@@ -198,25 +200,23 @@ impl Viewer {
             })
             .unwrap_or(0)
             .min(self.tree.rows.len() - 1);
-        match e.keystroke.key.as_str() {
+        match ks.key.as_str() {
             "up" | "k" => {
                 let next = cur.saturating_sub(1);
                 self.tree.cursor = Some(next);
-                self.tree.scroll.scroll_to_item(next, ScrollStrategy::Top);
+                self.tree.scroll_to = Some((next, false));
             }
             "down" | "j" => {
                 let next = (cur + 1).min(self.tree.rows.len() - 1);
                 self.tree.cursor = Some(next);
-                self.tree
-                    .scroll
-                    .scroll_to_item(next, ScrollStrategy::Bottom);
+                self.tree.scroll_to = Some((next, false));
             }
             "right" | "l" => {
                 let r = &self.tree.rows[cur];
                 if r.expandable && !r.expanded {
                     let path = r.path.clone();
                     self.tree.cursor = Some(cur);
-                    self.toggle_tree(&path, cx);
+                    self.toggle_tree(&path);
                 } else if r.expanded
                     && self
                         .tree
@@ -225,9 +225,7 @@ impl Viewer {
                         .is_some_and(|next| next.depth > r.depth)
                 {
                     self.tree.cursor = Some(cur + 1);
-                    self.tree
-                        .scroll
-                        .scroll_to_item(cur + 1, ScrollStrategy::Bottom);
+                    self.tree.scroll_to = Some((cur + 1, false));
                 }
             }
             "left" | "h" => {
@@ -235,49 +233,42 @@ impl Viewer {
                 if r.expanded {
                     let path = r.path.clone();
                     self.tree.cursor = Some(cur);
-                    self.toggle_tree(&path, cx);
+                    self.toggle_tree(&path);
                 } else if r.depth > 0
                     && let Some(parent) = self.tree.rows[..cur]
                         .iter()
                         .rposition(|row| row.depth < r.depth)
                 {
                     self.tree.cursor = Some(parent);
-                    self.tree.scroll.scroll_to_item(parent, ScrollStrategy::Top);
+                    self.tree.scroll_to = Some((parent, false));
                 }
             }
             "enter" | "space" => {
                 let path = self.tree.rows[cur].path.clone();
                 self.tree.cursor = Some(cur);
                 if self.source.location() != path {
-                    self.open(path, None, cx);
+                    self.open(path, None);
                 }
             }
-            "escape" => {
-                window.focus(&self.focus, cx);
-            }
-            _ => return,
+            "escape" => self.tree.focused = false,
+            _ => return false,
         }
-        cx.stop_propagation();
-        cx.notify();
+        true
     }
 
     /// Toggle keyboard focus between the gallery folder tree and the main viewer.
-    pub(super) fn focus_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_tree(&mut self) {
         if !self.gallery {
             return;
         }
-        if self.tree.focus.is_focused(window) {
-            window.focus(&self.focus, cx);
-            cx.notify();
+        if self.tree.focused {
+            self.tree.focused = false;
             return;
         }
-        let width = self.workspace(window.viewport_size()).content.width;
-        if width < px(480.) {
+        if self.workspace().content.x < 480. {
             return;
         }
-        if !self.tree.open {
-            self.tree.open = true;
-        }
+        self.tree.open = true;
         if self.tree.cursor.is_none() && !self.tree.rows.is_empty() {
             let active = self.source.location();
             self.tree.cursor = Some(
@@ -288,131 +279,159 @@ impl Viewer {
                     .unwrap_or(0),
             );
         }
-        window.focus(&self.tree.focus, cx);
-        cx.notify();
+        self.tree.focused = true;
     }
 
     /// Panel width for a gallery `width`; zero when closed or the window is too narrow.
-    pub(super) fn tree_width(&self, width: Pixels) -> Pixels {
-        if !self.tree.open || width < px(480.) {
-            return px(0.);
+    pub(super) fn tree_width(&self, width: f32) -> f32 {
+        if !self.tree.open || width < 480. {
+            return 0.;
         }
-        (width * 0.3).clamp(px(180.), px(280.))
+        (width * 0.3).clamp(180., 280.)
     }
 
-    pub(super) fn render_tree(
-        &self,
-        p: &Palette,
-        width: Pixels,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    pub(super) fn render_tree(&mut self, ui: &mut Ui, p: &Palette, t: Type, rect: Rect) {
+        ui.painter().rect_filled(rect, 0., p.surface_container_low);
+        // GPUI's `border_r_1`: inside the panel, so the grid never paints over it.
+        let x = rect.right() - 0.5;
+        ui.painter().line_segment(
+            [pos2(x, rect.top()), pos2(x, rect.bottom())],
+            Stroke::new(1., p.outline_variant),
+        );
+        let inner = rect.shrink(8.);
+        let mut lui = ui.new_child(UiBuilder::new().max_rect(inner));
+        lui.set_clip_rect(inner);
+        // A click in the panel focuses the tree.
+        if ui.ctx().input(|i| i.pointer.primary_pressed())
+            && ui
+                .ctx()
+                .pointer_latest_pos()
+                .is_some_and(|pos| rect.contains(pos))
+            && !super::render::pointer_over_area(ui.ctx())
+        {
+            self.tree.focused = true;
+        }
+        let row_h = 32.;
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt("folder-tree")
+            .auto_shrink([false, false]);
+        if let Some((i, center)) = self.tree.scroll_to.take() {
+            let top = i as f32 * row_h;
+            let cur = lui
+                .ctx()
+                .data(|d| d.get_temp::<f32>(Id::unique("folder-tree-offset")))
+                .unwrap_or(0.);
+            let h = inner.height();
+            let off = if center {
+                top - (h - row_h) / 2.
+            } else if top < cur {
+                top
+            } else if top + row_h > cur + h {
+                top + row_h - h
+            } else {
+                cur
+            };
+            area = area.vertical_scroll_offset(off.max(0.));
+        }
         let p = *p;
-        let list = uniform_list(
-            "folder-tree",
-            self.tree.rows.len(),
-            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
-                let active = this.source.location();
-                let tree_focused = this.tree.focus.is_focused(window);
-                range
-                    .map(|i| {
-                        let r = &this.tree.rows[i];
-                        let current = r.path == active;
-                        let focused_row = tree_focused && this.tree.cursor == Some(i);
-                        let icon = if r.archive {
-                            IconName::Archive
-                        } else if r.expanded {
-                            IconName::FolderOpen
-                        } else {
-                            IconName::FolderClosed
-                        };
-                        let toggle = if r.expandable {
-                            // Each handler owns its row's path.
-                            let path = r.path.clone();
-                            let (label, chevron) = if r.expanded {
-                                ("Collapse folder", IconName::ChevronDown)
-                            } else {
-                                ("Expand folder", IconName::ChevronRight)
-                            };
-                            material::icon_button(("tree-toggle", i), label, chevron, &p, false, cx)
-                                .aria_expanded(r.expanded)
-                                .w(px(28.))
-                                .h(px(28.))
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    cx.stop_propagation();
-                                    v.toggle_tree(&path, cx);
-                                }))
-                                .into_any_element()
-                        } else {
-                            div().w(px(28.)).flex_none().into_any_element()
-                        };
-                        // Moved into the click handler.
-                        let path = r.path.clone();
-                        h_flex()
-                            .id(("tree-row", i))
-                            .role(gpui_kit::accesskit::Role::TreeItem)
-                            .aria_label(r.name.clone())
-                            .aria_selected(current)
-                            .aria_level(r.depth + 1)
-                            .when(r.expandable, |d| d.aria_expanded(r.expanded))
-                            .h(px(32.))
-                            .w_full()
-                            .pl(px(4. + 16. * r.depth as f32))
-                            .pr_2()
-                            .gap_1()
-                            .rounded_full()
-                            .border_2()
-                            .border_color(if focused_row {
-                                p.primary
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .cursor_pointer()
-                            .text_sm()
-                            .when(current, |d| {
-                                d.bg(p.secondary_container)
-                                    .text_color(p.on_secondary_container)
-                            })
-                            .when(!current, |d| {
-                                d.text_color(p.on_surface_variant)
-                                    .hover(|s| s.bg(p.hover).text_color(p.on_hover))
-                            })
-                            .child(toggle)
-                            .child(Icon::new(icon).size(px(18.)).flex_none())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_ellipsis_middle()
-                                    .when(current, |d| d.font_weight(FontWeight::MEDIUM))
-                                    .child(r.name.clone()),
-                            )
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                v.tree.cursor = Some(i);
-                                window.focus(&v.tree.focus, cx);
-                                if v.source.location() != path {
-                                    v.open(path.clone(), None, cx);
-                                }
-                            }))
-                    })
-                    .collect()
-            }),
-        )
-        .track_scroll(&self.tree.scroll)
-        .size_full();
-        div()
-            .id("folder-tree-panel")
-            .role(gpui_kit::accesskit::Role::Tree)
-            .aria_label("Folders")
-            .track_focus(&self.tree.focus)
-            .on_key_down(cx.listener(Self::tree_key_down))
-            .flex_none()
-            .w(width)
-            .h_full()
-            .p_2()
-            .bg(p.surface_container_low)
-            .border_r_1()
-            .border_color(p.outline_variant)
-            .child(list)
+        let out = area.show_rows(&mut lui, row_h, self.tree.rows.len(), |ui, range| {
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            for i in range {
+                self.tree_row(ui, &p, t, i, inner.width(), row_h);
+            }
+        });
+        lui.ctx().data_mut(|d| {
+            d.insert_temp(
+                Id::unique("folder-tree-offset"),
+                out.state.clamped_offset().y,
+            )
+        });
+    }
+
+    fn tree_row(&mut self, ui: &mut Ui, p: &Palette, t: Type, i: usize, width: f32, h: f32) {
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
+        let active = self.source.location();
+        let r = &self.tree.rows[i];
+        let current = r.path == active;
+        let focused_row = self.tree.focused && self.tree.cursor == Some(i);
+        let (bg, fg) = if current {
+            (p.secondary_container, p.on_secondary_container)
+        } else if resp.hovered() {
+            (p.hover, p.on_hover)
+        } else {
+            (Color32::TRANSPARENT, p.on_surface_variant)
+        };
+        ui.painter().rect_filled(rect, 16., bg);
+        if focused_row {
+            ui.painter().rect_stroke(
+                rect,
+                16.,
+                Stroke::new(2., p.primary),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let icon = if r.archive {
+            Icon::Archive
+        } else if r.expanded {
+            Icon::FolderOpen
+        } else {
+            Icon::FolderClosed
+        };
+        let (expandable, expanded, name, path) =
+            (r.expandable, r.expanded, r.name.clone(), r.path.clone());
+        let depth = r.depth;
+        let mut row = ui.new_child(
+            UiBuilder::new()
+                .max_rect(Rect::from_min_max(
+                    pos2(rect.left() + 4. + 16. * depth as f32, rect.top()),
+                    pos2(rect.right() - 8., rect.bottom()),
+                ))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        row.spacing_mut().item_spacing.x = 4.;
+        let mut toggled = false;
+        if expandable {
+            let (label, chevron) = if expanded {
+                ("Collapse folder", Icon::ChevronDown)
+            } else {
+                ("Expand folder", Icon::ChevronRight)
+            };
+            if material::icon_button_sized(
+                &mut row,
+                &mut self.icons,
+                chevron,
+                label,
+                &p.clone(),
+                false,
+                vec2(28., 28.),
+                true,
+            )
+            .clicked()
+            {
+                toggled = true;
+            }
+        } else {
+            row.add_space(28.);
+        }
+        let (ir, _) = row.allocate_exact_size(vec2(18., 18.), Sense::hover());
+        self.icons.paint(&row, icon, ir, 18., fg);
+        let weight = if current {
+            Weight::Medium
+        } else {
+            Weight::Regular
+        };
+        let font = t.font(0.875, weight);
+        let cut = super::render::middle_cut(&row, &name, &font, row.available_width());
+        row.label(RichText::new(cut).gpui(font).color(fg));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, current, &name));
+        if toggled {
+            self.toggle_tree(&path);
+        } else if resp.clicked() {
+            self.tree.cursor = Some(i);
+            self.tree.focused = true;
+            if self.source.location() != path {
+                self.open(path, None);
+            }
+        }
     }
 }

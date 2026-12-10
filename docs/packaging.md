@@ -38,15 +38,15 @@ packaging/appimage.sh                 # target/rapidimg-<ver>-<arch>.AppImage
 ## Runtime dependencies
 
 The binary links `libxkbcommon`, `liblzma`, `libjxl`/`libjxl_threads`, `libavif` and `libheif`
-(≥ 1.21) directly (cargo-deb's `$auto` picks up libjxl, libavif and libheif); Wayland, Vulkan
-and fontconfig are loaded at runtime, and libheif loads its HEVC decoder as a plugin, so
+(≥ 1.21) directly (cargo-deb's `$auto` picks up libjxl, libavif and libheif); Wayland, EGL,
+xkbcommon and fontconfig (fallback glyphs) are loaded at runtime with `dlopen`, and libheif loads its HEVC decoder as a plugin, so
 automatic dependency detection misses them. They are listed explicitly:
 
-- Arch: `wayland vulkan-icd-loader libxkbcommon fontconfig freetype2 xz libjxl libavif libheif`
+- Arch: `wayland libglvnd libxkbcommon fontconfig xz libjxl libavif libheif`
   (Arch's libheif pulls in libde265)
-- Debian: `$auto, libwayland-client0, libvulkan1, libxkbcommon0, libfontconfig1,
+- Debian: `$auto, libwayland-client0, libwayland-egl1, libegl1, libxkbcommon0, libfontconfig1,
   libheif-plugin-libde265`
-- AppImage: bundles non-core libs, never `libvulkan`, `libwayland-*` or `libc`, so the host GPU
+- AppImage: bundles non-core libs, never `libEGL`, `libwayland-*` or `libc`, so the host GPU
   and compositor stack is used. It runs on hosts whose glibc is at least as new as the build
   runner's (Ubuntu 26.04). libheif's codec plugins are not bundled: on a host without the
   libde265 plugin, libheif fails and HEIF decodes through the built-in heic-rs (slower only on

@@ -228,7 +228,7 @@ When a source provides Material roles, keep them. Derive missing roles from the 
 
 ## Typography
 
-Use GPUI's inherited system UI face; `system-ui, sans-serif` approximates it in the sidecar. There is no separate display face. The default line-height multiplier is about 1.618.
+Use the desktop's UI face (resolved by `core::font`, loaded from the system fonts); `system-ui, sans-serif` approximates it in the sidecar. There is no separate display face. The default line-height multiplier is about 1.618.
 
 - **Titles:** Settings is 20 px, the gallery header (folder or archive name) 18 px, and Information 16 px, all medium weight.
 - **Query and results:** 16 px regular; the prompt and result names truncate to one line.
@@ -251,8 +251,8 @@ Measurements are logical pixels. With no dock, canvas content uses the entire vi
 
 **The Flat-Until-Needed Rule.** Separate adjacent areas with tone and outlines; reserve shadows for surfaces that actually float above content.
 
-- **Medium GPUI shadow:** floating toolbar, mouse peek, floating Information card and viewer feedback. Two black 10% shadows: `0 4px 6px -1px` and `0 2px 4px -2px`.
-- **Large GPUI shadow:** Settings and jump palette. Two black 10% shadows: `0 10px 15px -3px` and `0 4px 6px -4px`.
+- **Medium shadow:** floating toolbar, mouse peek, floating Information card and viewer feedback. Two black 10% shadows: `0 4px 6px -1px` and `0 2px 4px -2px`.
+- **Large shadow:** Settings and jump palette. Two black 10% shadows: `0 10px 15px -3px` and `0 4px 6px -4px`.
 - **Scrims:** Settings dims the viewport at 45% shadow opacity; jump palette at 35%. Clicking either scrim closes its surface. Neither blurs the image. The dock is flat with a one-pixel `outline-variant` divider on the edge facing the image and no scrim; the peek also has no scrim.
 
 ## Shapes
@@ -270,7 +270,7 @@ Raised toolbar and dialog surfaces have 28 px corners. The peek uses 16 px, whil
   - Viewing, Performance, Appearance, Interface, and Shortcuts each have an icon destination. The active destination uses a 56 × 32 px secondary-container indicator. Interface groups Toolbar and Information and uses a layout icon.
   - A fixed rail button toggles icon-only mode. Tooltips name destinations when labels are hidden; the selection pill and page title stay visible. Shortcuts uses a keyboard icon.
   - Rows are at least 48 px tall at regular width, with the label on the left and control on the right. Below 600 px viewport width the rail stays left and each row puts the label above its control.
-  - A setting with options is an outlined menu button showing its current value and a dropdown caret. It opens gpui-kit's menu on `surface-container`: at least 200 px wide, the current option checked, and the hover state layer as the highlight.
+  - A setting with options is an outlined menu button showing its current value and a dropdown caret. It opens a menu on `surface-container`: at least 200 px wide, the current option checked, and the hover state layer as the highlight.
   - Key-binding rows put an optional Reset text button before the binding button.
   - Changes apply immediately; there is no Save bar.
 - **Canvas loading indicator:** when the current image has not reached the screen after 150 ms, an indeterminate primary circular indicator (36 px) sits centered on the canvas in a 56 px `surface-container-high` circle with the medium shadow, so it reads over any photo. It disappears as soon as the image (or an error) arrives.

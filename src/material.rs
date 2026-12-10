@@ -1,195 +1,392 @@
-//! Native Material 3 surfaces and controls for the viewer.
+//! Material 3 surfaces and controls drawn with egui, matching the GPUI frontend's
+//! `material.rs`: icon buttons with state layers, text/outlined/tonal/filled buttons, rail
+//! destinations, section headers, and the dialog / toolbar / pill containers. Icons are the
+//! Lucide SVGs gpui-kit ships (`assets/icons`, ISC), rasterized once per size.
 
-use crate::palette::Palette;
-use gpui_kit::assets::IconName;
-use gpui_kit::base::v_flex;
-use gpui_kit::component::Icon;
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
-use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{
-    App, AssetSource, Div, ElementId, FontWeight, Hsla, ParentElement, Result, SharedString,
-    Styled, div, px,
+use crate::theme::GpuiText;
+use crate::theme::{Palette, Type, Weight, blend, fade};
+use eframe::egui::{
+    self, Color32, CornerRadius, Frame, Margin, Rect, Response, Sense, Shadow, Stroke,
+    TextureHandle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
-use std::borrow::Cow;
+use std::collections::HashMap;
 
-gpui_kit::assets::icon_assets!(
-    ExtraIcons,
-    [
-        Archive,
-        Keyboard,
-        LayoutGrid,
-        MousePointer,
-        Pin,
-        PictureInPicture2
-    ]
-);
-
-/// Component defaults plus the keyboard symbol used in Settings.
-pub(crate) struct Assets;
-
-impl AssetSource for Assets {
-    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some(icon) = ExtraIcons.load(path)? {
-            return Ok(Some(icon));
+macro_rules! icons {
+    ($($name:ident => $file:literal),* $(,)?) => {
+        /// Icons the viewer draws.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Icon { $($name),* }
+        impl Icon {
+            fn svg(self) -> &'static [u8] {
+                match self { $(Icon::$name => include_bytes!(concat!("../assets/icons/", $file, ".svg"))),* }
+            }
         }
-        gpui_kit::assets::Assets.load(path)
+    };
+}
+
+icons! {
+    Archive => "archive",
+    Check => "check",
+    ChevronDown => "chevron-down",
+    ChevronRight => "chevron-right",
+    Close => "close",
+    Cpu => "cpu",
+    EyeOff => "eye-off",
+    FolderClosed => "folder-closed",
+    FolderOpen => "folder-open",
+    Frame => "frame",
+    GalleryVerticalEnd => "gallery-vertical-end",
+    Info => "info",
+    Keyboard => "keyboard",
+    LayoutDashboard => "layout-dashboard",
+    LayoutGrid => "layout-grid",
+    Maximize => "maximize",
+    Minus => "minus",
+    MousePointer => "mouse-pointer",
+    Palette => "palette",
+    PanelLeftClose => "panel-left-close",
+    PanelLeftOpen => "panel-left-open",
+    PanelRight => "panel-right",
+    PictureInPicture2 => "picture-in-picture-2",
+    Pin => "pin",
+    Plus => "plus",
+    Search => "search",
+    Settings => "settings",
+}
+
+/// Rasterized icons, white on transparent, tinted when painted.
+#[derive(Default)]
+pub struct Icons {
+    tex: HashMap<(Icon, u32), Option<TextureHandle>>,
+}
+
+impl Icons {
+    /// Paint `icon` centered in `rect` at `size` logical px.
+    pub fn paint(&mut self, ui: &Ui, icon: Icon, rect: Rect, size: f32, tint: Color32) {
+        let ppp = ui.ctx().pixels_per_point();
+        let px = (size * ppp).round().max(1.) as u32;
+        let tex = self
+            .tex
+            .entry((icon, px))
+            .or_insert_with(|| rasterize(ui.ctx(), icon, px));
+        if let Some(t) = tex {
+            let r = Rect::from_center_size(rect.center(), Vec2::splat(size));
+            ui.painter().image(
+                t.id(),
+                r,
+                Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+                tint,
+            );
+        }
     }
 
-    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut paths = gpui_kit::assets::Assets.list(path)?;
-        paths.extend(ExtraIcons.list(path)?);
-        Ok(paths)
+    /// Drop all rasterizations (after a scale-factor change they are the wrong size).
+    pub fn clear(&mut self) {
+        self.tex.clear();
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Emphasis {
+fn rasterize(ctx: &egui::Context, icon: Icon, px: u32) -> Option<TextureHandle> {
+    let text = String::from_utf8_lossy(icon.svg()).replace("currentColor", "#ffffff");
+    let tree = resvg::usvg::Tree::from_str(&text, &resvg::usvg::Options::default())
+        .inspect_err(|e| log::warn!("icon {icon:?}: {e}"))
+        .ok()?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px)?;
+    let s = px as f32 / tree.size().width();
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(s, s),
+        &mut pixmap.as_mut(),
+    );
+    // tiny-skia is premultiplied RGBA, as egui stores colors.
+    let pixels = pixmap
+        .pixels()
+        .iter()
+        .map(|p| Color32::from_rgba_premultiplied(p.red(), p.green(), p.blue(), p.alpha()))
+        .collect();
+    let img = egui::ColorImage::new([px as usize, px as usize], pixels);
+    Some(ctx.load_texture(
+        format!("icon-{icon:?}-{px}"),
+        img,
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
+/// Button emphasis levels (Material 3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Emphasis {
     Text,
     Outlined,
     Tonal,
     Filled,
 }
 
-pub(crate) fn button(
-    id: impl Into<ElementId>,
+/// Fill and state layers of a button: resting fill, plus 8% (hover) / 12% (pressed) of the
+/// foreground on top.
+fn state_fill(resp: &Response, fill: Option<Color32>, fg: Color32) -> Color32 {
+    let base = fill.unwrap_or(Color32::TRANSPARENT);
+    let layer = if resp.is_pointer_button_down_on() {
+        0.12
+    } else if resp.hovered() {
+        0.08
+    } else {
+        return base;
+    };
+    let l = fade(fg, layer);
+    if fill.is_some() { blend(base, l) } else { l }
+}
+
+fn focus_ring(ui: &Ui, resp: &Response, radius: f32, p: &Palette) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect.expand(1.),
+            radius + 1.,
+            Stroke::new(2., p.primary),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+/// A 36 × 40 icon button with a tooltip; `selected` uses the tonal container.
+pub fn icon_button(
+    ui: &mut Ui,
+    icons: &mut Icons,
+    icon: Icon,
+    label: &str,
+    p: &Palette,
+    selected: bool,
+) -> Response {
+    icon_button_sized(ui, icons, icon, label, p, selected, vec2(36., 40.), true)
+}
+
+/// [`icon_button`] at another size; `enabled = false` greys it out and ignores clicks.
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button_sized(
+    ui: &mut Ui,
+    icons: &mut Icons,
+    icon: Icon,
+    label: &str,
+    p: &Palette,
+    selected: bool,
+    size: Vec2,
+    enabled: bool,
+) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let (fill, fg) = if selected {
+        (Some(p.secondary_container), p.on_secondary_container)
+    } else {
+        (None, p.on_surface_variant)
+    };
+    let fg = if enabled { fg } else { fade(fg, 0.38) };
+    let r = size.y.min(size.x) / 2.;
+    if ui.is_rect_visible(rect) {
+        let f = if enabled {
+            state_fill(&resp, fill, fg)
+        } else {
+            fill.unwrap_or_default()
+        };
+        ui.painter().rect_filled(rect, r, f);
+        icons.paint(ui, icon, rect, 16., fg);
+        focus_ring(ui, &resp, r, p);
+    }
+    let label_s = label.to_string();
+    resp.widget_info(|| WidgetInfo::selected(egui::Role::Button, enabled, selected, &label_s));
+    resp.on_hover_text(label)
+}
+
+/// A labelled pill button (height 40, 16 px side padding).
+pub fn button(ui: &mut Ui, text: &str, t: Type, p: &Palette, emphasis: Emphasis) -> Response {
+    button_sized(ui, text, t, p, emphasis, 40., 16., None)
+}
+
+/// [`button`] with explicit height, padding and an optional maximum width (text is cut with
+/// an ellipsis).
+#[allow(clippy::too_many_arguments)]
+pub fn button_sized(
+    ui: &mut Ui,
+    text: &str,
+    t: Type,
     p: &Palette,
     emphasis: Emphasis,
-    cx: &App,
-) -> Button {
-    let (fill, foreground) = match emphasis {
+    height: f32,
+    pad: f32,
+    max_w: Option<f32>,
+) -> Response {
+    let (fill, fg) = match emphasis {
         Emphasis::Text => (None, p.primary),
         Emphasis::Outlined => (None, p.on_surface_variant),
         Emphasis::Tonal => (Some(p.secondary_container), p.on_secondary_container),
         Emphasis::Filled => (Some(p.primary), p.on_primary),
     };
-    let button = action(id, fill, foreground, cx).px(px(16.0));
-    match emphasis {
-        Emphasis::Outlined => button.border_1().border_color(p.outline),
-        _ => button,
+    let font = t.font(0.875, Weight::Medium);
+    let wrap = max_w.map_or(f32::INFINITY, |w| (w - 2. * pad).max(8.));
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, fg);
+    job.wrap.max_width = wrap;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let size = vec2(galley.size().x + 2. * pad, height);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let r = height / 2.;
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, r, state_fill(&resp, fill, fg));
+        if emphasis == Emphasis::Outlined {
+            ui.painter().rect_stroke(
+                rect,
+                r,
+                Stroke::new(1., p.outline),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let pos = rect.center() - galley.size() / 2.;
+        ui.painter().galley(pos, galley, fg);
+        focus_ring(ui, &resp, r, p);
     }
+    let label = text.to_string();
+    resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, &label));
+    resp
 }
 
-pub(crate) fn icon_button(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    icon: IconName,
-    p: &Palette,
-    selected: bool,
-    cx: &App,
-) -> Button {
-    let (fill, foreground) = if selected {
-        (Some(p.secondary_container), p.on_secondary_container)
-    } else {
-        (None, p.on_surface_variant)
-    };
-    action(id, fill, foreground, cx)
-        .w(px(36.0))
-        .icon(icon)
-        .toggled(selected)
-        .tooltip(label)
-        .accessibility_label(label)
-}
-
-/// A rail destination with a separate tonal indicator and a label in expanded mode.
-pub(crate) fn rail_button(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    icon: IconName,
+/// A navigation-rail destination: a tonal indicator around the icon and, expanded, the label.
+#[allow(clippy::too_many_arguments)]
+pub fn rail_button(
+    ui: &mut Ui,
+    id: egui::Id,
+    icons: &mut Icons,
+    icon: Icon,
+    label: &str,
+    t: Type,
     p: &Palette,
     selected: bool,
     collapsed: bool,
-    cx: &App,
-) -> Button {
+) -> Response {
+    let size = if collapsed {
+        vec2(56., 48.)
+    } else {
+        vec2(80., 64.)
+    };
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let resp = ui.interact(rect, id, Sense::click());
     let ink = if selected {
         p.on_surface
     } else {
         p.on_surface_variant
     };
-    action(id, None, ink, cx)
-        .w(if collapsed { px(56.) } else { px(80.) })
-        .h(if collapsed { px(48.) } else { px(64.) })
-        .px_0()
-        .rounded(px(14.))
-        .accessibility_label(label)
-        .toggled(selected)
-        .when(collapsed, |b| b.tooltip(label))
-        .child(
-            v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(56.))
-                        .h(px(32.))
-                        .rounded_full()
-                        .when(selected, |d| d.bg(p.secondary_container))
-                        .child(Icon::new(icon).size(px(20.)).text_color(if selected {
-                            p.on_secondary_container
-                        } else {
-                            ink
-                        })),
-                )
-                .when(!collapsed, |d| {
-                    d.child(div().text_xs().font_weight(FontWeight::MEDIUM).child(label))
-                }),
-        )
-}
-
-fn action(id: impl Into<ElementId>, fill: Option<Hsla>, foreground: Hsla, cx: &App) -> Button {
-    let state_layer = |opacity| {
-        let layer = foreground.opacity(opacity);
-        fill.map_or(layer, |base| base.blend(layer))
-    };
-    let variant = ButtonCustomVariant::new(cx)
-        .foreground(foreground)
-        .hover(state_layer(0.08))
-        .active(state_layer(0.12));
-    let button = Button::new(id)
-        .custom(variant)
-        .h(px(40.0))
-        .rounded(px(20.0))
-        .font_weight(FontWeight::MEDIUM);
-    // Kit's custom variant tints its resting color. Apply the actual opaque
-    // role to the resting style while Kit handles the pointer state layers.
-    match fill {
-        Some(fill) => button.bg(fill),
-        None => button,
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, 14., state_fill(&resp, None, ink));
+        let font = t.font(0.75, Weight::Medium);
+        let label_h = if collapsed { 0. } else { font.size + 4. };
+        let ind = Rect::from_center_size(
+            pos2(rect.center().x, rect.center().y - label_h / 2.),
+            vec2(56., 32.),
+        );
+        if selected {
+            ui.painter().rect_filled(ind, 16., p.secondary_container);
+        }
+        let tint = if selected {
+            p.on_secondary_container
+        } else {
+            ink
+        };
+        icons.paint(ui, icon, ind, 20., tint);
+        if !collapsed {
+            ui.painter().text(
+                pos2(rect.center().x, ind.bottom() + 4.),
+                egui::Align2::CENTER_TOP,
+                label,
+                font,
+                ink,
+            );
+        }
+        focus_ring(ui, &resp, 14., p);
+    }
+    let label_s = label.to_string();
+    resp.widget_info(|| WidgetInfo::selected(egui::Role::Button, true, selected, &label_s));
+    if collapsed {
+        resp.on_hover_text(label)
+    } else {
+        resp
     }
 }
 
-/// A text action on an inverse-surface snackbar. The palette has no inverse primary,
-/// so it uses the snackbar's own ink to stay legible in every scheme.
-pub(crate) fn inverse_text_button(id: impl Into<ElementId>, p: &Palette, cx: &App) -> Button {
-    action(id, None, p.surface, cx).h(px(32.0)).px(px(12.0))
-}
-
 /// M3 list subheader (title small, primary): Information sections and Settings groups.
-pub(crate) fn section(title: impl Into<SharedString>, p: &Palette) -> Div {
-    div()
-        .flex_none()
-        .pt_2()
-        .text_sm()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(p.primary)
-        .child(title.into())
+pub fn section(ui: &mut Ui, title: &str, t: Type, p: &Palette) {
+    ui.add_space(8.);
+    ui.label(
+        egui::RichText::new(title)
+            .gpui(t.font(0.875, Weight::Medium))
+            .color(p.primary),
+    );
 }
 
-pub(crate) fn dialog(p: &Palette) -> Div {
-    container(p).p_6().shadow_lg()
+/// Tailwind `shadow-md`.
+pub fn shadow_md() -> Shadow {
+    Shadow {
+        offset: [0, 4],
+        blur: 8,
+        spread: 0,
+        color: Color32::from_black_alpha(40),
+    }
 }
 
-pub(crate) fn toolbar(p: &Palette) -> Div {
-    container(p).p_2().shadow_md()
+/// Tailwind `shadow-lg`.
+pub fn shadow_lg() -> Shadow {
+    Shadow {
+        offset: [0, 10],
+        blur: 20,
+        spread: 0,
+        color: Color32::from_black_alpha(50),
+    }
 }
 
-fn container(p: &Palette) -> Div {
-    div()
-        .rounded(px(28.0))
-        .bg(p.surface_container_high)
-        .text_color(p.on_surface)
+fn container(p: &Palette) -> Frame {
+    Frame::new()
+        .corner_radius(CornerRadius::same(28))
+        .fill(p.surface_container_high)
+}
+
+/// Dialog surface (jump palette, settings).
+pub fn dialog(p: &Palette) -> Frame {
+    container(p)
+        .inner_margin(Margin::same(24))
+        .shadow(shadow_lg())
+}
+
+/// Floating toolbar surface.
+pub fn toolbar(p: &Palette) -> Frame {
+    container(p)
+        .inner_margin(Margin::same(8))
+        .shadow(shadow_md())
+}
+
+/// Status pill (edge feedback, errors, toasts).
+pub fn pill(p: &Palette) -> Frame {
+    Frame::new()
+        .corner_radius(CornerRadius::same(255))
+        .fill(p.surface_container_high)
+        .shadow(shadow_md())
+        .inner_margin(Margin::symmetric(16, 8))
+}
+
+/// A small rounded label; `strong` uses the tonal container.
+pub fn badge(ui: &mut Ui, text: &str, t: Type, p: &Palette, strong: bool) {
+    let (bg, fg) = if strong {
+        (p.secondary_container, p.on_secondary_container)
+    } else {
+        (p.surface_container_highest, p.on_surface_variant)
+    };
+    Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(255))
+        .inner_margin(Margin::symmetric(8, 0))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).gpui(t.xs()).color(fg));
+        });
 }

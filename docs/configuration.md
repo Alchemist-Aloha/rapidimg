@@ -42,7 +42,7 @@ Every key is optional.
 | `performance.memory_aggressiveness` | `"balanced"` | `low`, `balanced`, or `high`. Changes cache and preload behavior live; see [Memory presets](#memory-presets) |
 | `performance.cache_limit_mb` | from preset | Override the decoded image cache budget in MiB. `0` retains only the displayed image and disables image preloading |
 | `performance.decode_threads` | `0` | Decode pool size; `0` = cores − 1 |
-| `performance.upscale_filter` | `"linear"` | `linear`, `nearest` (accepted; GPUI currently always samples linearly) |
+| `performance.upscale_filter` | `"linear"` | `linear`, `nearest` (accepted; currently always samples linearly) |
 | `raw.mode` | `"preview_then_full"` | `preview_then_full`, `full_only`, `preview_only` |
 | `raw.decode_delay_ms` | `150` | Pause on an image before the full RAW development starts |
 | `raw.white_balance` | `"camera"` | `camera`, `auto`, `daylight` |
@@ -106,7 +106,7 @@ trash = []            # unbind
 | `escape` | `escape` | Close settings/palette → leave gallery → quit |
 | `quit` | `q` | |
 
-`g` is both a binding and the start of `g g`: GPUI waits briefly for the second key.
+`g` is both a binding and the start of `g g`: rapidimg waits up to a second for the second key.
 
 By default, moving the pointer over the image reveals the toolbar, and it hides again after
 `overlay.hide_delay_ms` of stillness. It stays up while the pointer is on it. The toolbar's
@@ -137,12 +137,13 @@ several keys, edit the file.
 | `noctalia` | Noctalia's `[shell] font_family` and `[accessibility] font_scale` (its config dir, then the state-dir `settings.toml` its settings page writes); the default. Follows changes live |
 | `kde` | `[General] font=` in `$XDG_CONFIG_HOME/kdeglobals`. Follows changes live |
 | `gnome` | `org.gnome.desktop.interface font-name`, read through the settings portal at start |
-| `system` | GPUI's default (IBM Plex Sans, else a fallback such as Noto Sans) |
+| `system` | IBM Plex Sans, else Noto Sans, else egui's built-in font |
 | any other value | That family, e.g. `"Inter"` |
 
-When the source sets no font, GPUI's default is used. Trailing style words in desktop font names
-are dropped (`FiraCode Nerd Font Med` → `FiraCode Nerd Font`) because GPUI matches only base
-family names. A family that isn't installed falls back to GPUI's default, with one warning in the log.
+When the source sets no font, the `system` default is used. Trailing style words in desktop font
+names are dropped (`FiraCode Nerd Font Med` → `FiraCode Nerd Font`) because only base family
+names are matched. A family that isn't installed falls back to the `system` default, with one
+warning in the log. Glyphs the font lacks come from other system fonts (through fontconfig).
 Desktop sizes are points: body text is drawn at that size and the rest of the UI scales with it.
 Noctalia's `font_scale` scales the default size.
 

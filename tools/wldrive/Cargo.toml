@@ -1,0 +1,13 @@
+[package]
+name = "wldrive"
+version = "0.1.0"
+edition = "2024"
+description = "GUI-test input for a private headless compositor: virtual keyboard and pointer"
+license = "MIT"
+publish = false
+
+[dependencies]
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+png = "0.18"
