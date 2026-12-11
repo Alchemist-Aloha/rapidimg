@@ -242,6 +242,12 @@ fn decode_unguarded(
         let full = svg_width_at(&d, SVG_FULL);
         d.full_width = (full > d.width).then_some(full);
         d
+    } else if let Some(d) = screen_scaled(bytes, fmt, want, cover)
+        .inspect_err(|e| log::debug!("{name}: scaled decode failed, decoding in full: {e:#}"))
+        .ok()
+        .flatten()
+    {
+        finish_exif(d, bytes, true)?
     } else {
         decode_plain(bytes, fmt, false)?
     };
@@ -305,19 +311,10 @@ fn reduced(b: &[u8], fmt: Fmt, max_side: u32) -> Result<Option<Decoded>> {
             Ok(Some(rgba(w.into(), h.into(), px, "JPEG")))
         }
         #[cfg(feature = "libwebp")]
-        Fmt::Webp => {
-            let dec = image_webp::WebPDecoder::new(Cursor::new(b))?;
-            let (w, h) = dec.dimensions();
-            if dec.is_animated() || w.max(h) <= max_side {
-                return Ok(None);
-            }
+        Fmt::Webp => webp_scaled(b, |w, h| {
             let s = f64::from(max_side) / f64::from(w.max(h));
-            let fit = |v: u32| ((f64::from(v) * s).round() as u32).max(1);
-            let (w, h) = (fit(w), fit(h));
-            let px =
-                libwebp_rgba(b, w, h, true).ok_or_else(|| anyhow!("libwebp: decode failed"))?;
-            Ok(Some(rgba(w, h, px, "WebP")))
-        }
+            (s < 1.).then(|| scaled_size(w, h, s, f64::round))
+        }),
         #[cfg(feature = "system-libheif")]
         Fmt::Heif => {
             // Phones and cameras store a small rendition; use it when it fills a card.
@@ -335,6 +332,66 @@ fn reduced(b: &[u8], fmt: Fmt, max_side: u32) -> Result<Option<Decoded>> {
         }
         _ => Ok(None),
     }
+}
+
+/// The screen copy (`Want::Fast` with a screen size) decoded straight at the size that covers
+/// the screen, where the decoder can scale: WebP through libwebp (no full-size buffer or
+/// resize pass). `None` when it doesn't apply.
+#[cfg_attr(not(feature = "libwebp"), allow(unused_variables))]
+fn screen_scaled(
+    b: &[u8],
+    fmt: Fmt,
+    want: Want,
+    cover: Option<(u32, u32)>,
+) -> Result<Option<Decoded>> {
+    #[cfg(feature = "libwebp")]
+    if let (Fmt::Webp, Want::Fast, Some((sw, sh))) = (fmt, want, cover) {
+        // The oriented picture covers the screen: a quarter turn swaps the sides to cover.
+        let turned = exif::Reader::new()
+            .read_from_container(&mut Cursor::new(b))
+            .ok()
+            .and_then(|ex| {
+                ex.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?
+                    .value
+                    .get_uint(0)
+            })
+            .is_some_and(|o| o >= 5);
+        let (sw, sh) = if turned { (sh, sw) } else { (sw, sh) };
+        let d = webp_scaled(b, |w, h| {
+            let s = (f64::from(sw) / f64::from(w)).max(f64::from(sh) / f64::from(h));
+            (s < 1.).then(|| scaled_size(w, h, s, f64::ceil))
+        })?;
+        return Ok(d.map(|mut d| {
+            d.full_width = Some(if turned { d.info.height } else { d.info.width });
+            d
+        }));
+    }
+    Ok(None)
+}
+
+/// `w`×`h` times `s`, rounded by `round`, at least 1×1.
+#[cfg(feature = "libwebp")]
+fn scaled_size(w: u32, h: u32, s: f64, round: fn(f64) -> f64) -> (u32, u32) {
+    let side = |v: u32| (round(f64::from(v) * s) as u32).max(1);
+    (side(w), side(h))
+}
+
+/// A still WebP decoded by libwebp's scaler straight to the size `fit` picks from the source
+/// size (`None`: no scaling wanted). Orientation is not applied; the info keeps the source size.
+#[cfg(feature = "libwebp")]
+fn webp_scaled(
+    b: &[u8],
+    fit: impl FnOnce(u32, u32) -> Option<(u32, u32)>,
+) -> Result<Option<Decoded>> {
+    let dec = image_webp::WebPDecoder::new(Cursor::new(b))?;
+    let (w, h) = dec.dimensions();
+    let Some((tw, th)) = (!dec.is_animated()).then(|| fit(w, h)).flatten() else {
+        return Ok(None);
+    };
+    let px = libwebp_rgba(b, tw, th, true).ok_or_else(|| anyhow!("libwebp: decode failed"))?;
+    let mut d = rgba(tw, th, px, "WebP");
+    (d.info.width, d.info.height) = (w, h);
+    Ok(Some(d))
 }
 
 fn rgba(width: u32, height: u32, rgba: Vec<u8>, format: &'static str) -> Decoded {
@@ -435,7 +492,7 @@ fn decode_plain(b: &[u8], fmt: Fmt, first_frame_only: bool) -> Result<Decoded> {
             }
             #[cfg(feature = "libwebp")]
             if let Some(px) = libwebp_rgba(b, w, h, false) {
-                return Ok(rgba(w, h, px, "WebP"));
+                return finish_exif(rgba(w, h, px, "WebP"), b, true);
             }
             let mut buf = vec![
                 0;
@@ -841,16 +898,38 @@ fn raw_info(raw: &flashraw::FlashRaw, info: &mut ImageInfo) {
 
 /// Fill HUD fields; returns the EXIF orientation (1 when absent).
 fn fill_exif(info: &mut ImageInfo, ex: &exif::Exif) -> u32 {
-    use exif::{In, Tag};
+    use exif::{In, Tag, Value};
     let get = |t: Tag| {
-        ex.get_field(t, In::PRIMARY).map(|f| {
+        let f = ex.get_field(t, In::PRIMARY)?;
+        let text;
+        let f = match &f.value {
+            // Cameras pad text with NULs, which the reader splits into empty strings
+            // (a manual lens: nothing but padding). Keep the first real string.
+            Value::Ascii(parts) if parts.len() > 1 => {
+                let part = parts
+                    .iter()
+                    .find(|p| p.iter().any(|c| !c.is_ascii_whitespace()))?;
+                text = exif::Field {
+                    tag: f.tag,
+                    ifd_num: f.ifd_num,
+                    value: Value::Ascii(vec![part.clone()]), // one short string
+                };
+                &text
+            }
+            // 0/0 or 0 means unknown (aperture and focal length of a manual lens).
+            Value::Rational(r) if r.first().is_none_or(|r| r.num == 0 || r.denom == 0) => {
+                return None;
+            }
+            _ => f,
+        };
+        Some(
             f.display_value()
                 .with_unit(ex)
                 .to_string()
                 .trim_matches('"')
                 .trim()
-                .to_string()
-        })
+                .to_string(),
+        )
     };
     let make = get(Tag::Make).unwrap_or_default();
     let model = get(Tag::Model).unwrap_or_default();
@@ -860,7 +939,8 @@ fn fill_exif(info: &mut ImageInfo, ex: &exif::Exif) -> u32 {
         format!("{make} {model}")
     };
     let mut push = |k: &'static str, v: Option<String>| {
-        if let Some(v) = v.filter(|v| !v.is_empty()) {
+        // Sony writes "----" for an unknown lens.
+        if let Some(v) = v.filter(|v| !v.is_empty() && v.chars().any(|c| c != '-')) {
             info.exif.push((k, v));
         }
     };
@@ -1695,6 +1775,7 @@ mod tests {
     fn reduced_thumbnails_match_full_decodes() {
         use crate::ui::THUMB;
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        #[allow(unused_mut)] // without the optional decoders
         let mut cases = vec![("synthetic-plasma-24mp.jpg", Fmt::Jpeg, 750)];
         #[cfg(feature = "libwebp")]
         cases.push(("synthetic-plasma-24mp.webp", Fmt::Webp, 256));
@@ -1717,6 +1798,105 @@ mod tests {
         {
             let b = std::fs::read(dir.join("beatles-thumbnail.heic")).unwrap();
             assert!(reduced(&b, Fmt::Heif, 512).unwrap().is_none());
+        }
+    }
+
+    #[cfg(feature = "libwebp")]
+    #[test]
+    fn webp_screen_copy_decodes_at_cover_size() {
+        let b = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/synthetic-plasma-24mp.webp"
+        ))
+        .unwrap();
+        let cfg = config::Config::default();
+        let cover = Some((1920, 1080));
+        assert!(
+            screen_scaled(&b, Fmt::Webp, Want::Fast, cover)
+                .unwrap()
+                .is_some()
+        );
+        let d = decode(&b, "x.webp", Want::Fast, &cfg, None, cover).unwrap();
+        assert_eq!((d.width, d.height), (1920, 1280));
+        assert_eq!(
+            (d.info.width, d.info.height, d.full_width),
+            (6000, 4000, Some(6000))
+        );
+        // Same picture as the full decode resized to that size.
+        let mut full = decode_plain(&b, Fmt::Webp, false).unwrap();
+        shrink_to_cover(&mut full, 1920, 1080);
+        assert_eq!((full.width, full.height), (d.width, d.height));
+        let diff = d.pixels.iter().zip(&full.pixels);
+        let mean = diff.map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>() / d.pixels.len() as u64;
+        assert!(mean <= 4, "mean difference {mean}");
+        // Zooming in still gets the full decode.
+        let f = decode(&b, "x.webp", Want::Full, &cfg, None, cover).unwrap();
+        assert_eq!(f.width, 6000);
+        // EXIF orientation 6 (a quarter turn): the turned 800×1200 picture covers 200×150.
+        let (w, h) = (1200u32, 800u32);
+        let px: Vec<u8> = (0..w * h * 4).map(|i| (i % 251) as u8 | 1).collect();
+        // Little-endian TIFF, one IFD: Model "TestCam" (stored at offset 38), Orientation 6.
+        let exif = [
+            b"II*\0\x08\0\0\0\x02\0".as_slice(),
+            &[0x10, 0x01, 2, 0, 8, 0, 0, 0, 38, 0, 0, 0],
+            &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0],
+            &[0, 0, 0, 0],
+            b"TestCam\0",
+        ]
+        .concat();
+        let mut file = Vec::new();
+        let mut enc = image_webp::WebPEncoder::new(&mut file);
+        enc.set_exif_metadata(exif);
+        enc.encode(&px, w, h, image_webp::ColorType::Rgba8).unwrap();
+        let d = decode(&file, "x.webp", Want::Fast, &cfg, None, Some((200, 150))).unwrap();
+        assert_eq!((d.width, d.height, d.full_width), (200, 300, Some(800)));
+        assert_eq!(d.info.exif, [("Camera", "TestCam".to_string())]);
+        // Zooming in keeps the EXIF and the orientation (libwebp's full decode once dropped both).
+        let f = decode(&file, "x.webp", Want::Full, &cfg, None, None).unwrap();
+        assert_eq!((f.width, f.height), (800, 1200));
+        assert_eq!(f.info.exif, d.info.exif);
+    }
+
+    #[test]
+    fn exif_skips_padding_and_unknown_values() {
+        use exif::{Field, In, Rational, Tag, Value};
+        let ascii = |parts: &[&[u8]]| Value::Ascii(parts.iter().map(|p| p.to_vec()).collect());
+        let rational = |num, denom| Value::Rational(vec![Rational { num, denom }]);
+        let info_of = |lens: &[&[u8]], f_number: Value| {
+            let fields = [
+                (Tag::Model, ascii(&[b"X-T3"])),
+                (Tag::LensModel, ascii(lens)),
+                (Tag::FNumber, f_number),
+                (Tag::FocalLength, rational(75, 1)),
+                (Tag::DateTimeOriginal, ascii(&[b"2021:09:18 20:20:01"])),
+            ]
+            .map(|(tag, value)| Field {
+                tag,
+                ifd_num: In::PRIMARY,
+                value,
+            });
+            let mut w = exif::experimental::Writer::new();
+            for f in &fields {
+                w.push_field(f);
+            }
+            let mut tiff = Cursor::new(Vec::new());
+            w.write(&mut tiff, false).unwrap();
+            let ex = exif::Reader::new().read_raw(tiff.into_inner()).unwrap();
+            let mut info = ImageInfo::default();
+            fill_exif(&mut info, &ex);
+            info.exif
+        };
+        // A lens name padded with NULs, which the reader splits into empty strings.
+        let exif = info_of(&[b"XF55-200mm", b"", b"", b""], rational(48, 10));
+        let lens = exif.iter().find(|(k, _)| *k == "Lens").unwrap();
+        assert_eq!(lens.1, "XF55-200mm");
+        assert!(exif.iter().any(|(k, v)| *k == "Aperture" && v == "f/4.8"));
+        assert!(exif.contains(&("Taken", "2021-09-18 20:20:01".into())));
+        // A manual lens: only padding (Fujifilm) or "----" (Sony), and an f-number of 0/0.
+        for lens in [&[b"" as &[u8], b"", b""][..], &[b"----"]] {
+            let exif = info_of(lens, rational(0, 0));
+            let keys: Vec<_> = exif.iter().map(|(k, _)| *k).collect();
+            assert_eq!(keys, ["Camera", "Focal length", "Taken"], "{exif:?}");
         }
     }
 

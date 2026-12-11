@@ -8,10 +8,13 @@ All notable changes to this project are documented here. Format:
 
 ### Changed
 
+- Large WebP images open faster: a 24 MP WebP is decoded straight at screen size, 87 → 72 ms, without a 96 MB intermediate buffer.
 - The gallery fills in faster after switching from an image: 35 cards of 24 MP photos take 0.9 s instead of 2.1 s, or 0.3 s when HEIC files carry their own thumbnail (as phone and camera photos do). JPEG thumbnails decode at reduced size, and more thumbnails decode at once (8 on Balanced, 16 on High).
 
 ### Fixed
 
+- Information shows lens names without a trail of `"", ""` fragments, and leaves out the lens and aperture a manual lens doesn't record instead of showing `f/NaN` or Sony's `----`.
+- WebP images show their EXIF in Information and respect their EXIF orientation. Zooming in no longer drops the EXIF or turns a rotated WebP back to its stored orientation.
 - The gallery app bar keeps its actions at the right edge, moving them below the title when space is tight.
 - Folder names and expand arrows use a hand cursor. Deep folders keep room for names, larger text no longer clips, and loading new branches no longer moves keyboard focus to a different folder.
 - Clicking a thumbnail no longer shifts it out from under the pointer before the second click. Failed previews show an unavailable indicator instead of retrying continuously.

@@ -172,7 +172,8 @@ it does for downscaled rasters. Detection is by `.svg`/`.svgz` name, else an `<s
 first KiB of a text file. Thumbnails render straight at the cell size.
 
 WebP: still images go through libwebp's advanced API with `use_threads` (the loop filter
-runs on a second thread). AVIF: with the default `libavif` feature, `decode::libavif` decodes
+runs on a second thread). A screen copy (`decode::screen_scaled`) is decoded straight at the
+size that covers the screen by libwebp's scaler, so it needs no full-size buffer or resize pass. AVIF: with the default `libavif` feature, `decode::libavif` decodes
 through the system libavif and dav1d (one thread per core) straight to RGBA8; on failure, or
 without the feature, avif-decode (rav1d) does it. JPEG, PNG and HEIC stay on zune-jpeg, png
 and heic-rs, which measured as fast as or faster than the C libraries (see `docs/decisions.md`).
