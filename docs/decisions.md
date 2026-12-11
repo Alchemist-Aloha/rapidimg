@@ -3,6 +3,31 @@
 Short records of choices that differ from `specs.md` or that a future reader would question.
 Newest first. Add an entry whenever you deviate from the spec or pick between real options.
 
+## 2026-12-10: preserve viewer shortcuts while making controls keyboard-accessible
+
+`F10` enters the gallery/canvas/Information control group. Defer Tab to that group only while it
+owns keyboard focus; otherwise keep the documented gallery and folder shortcuts. When the
+gallery is too narrow for its tree, disable the Folders button rather than toggling a hidden pane.
+
+Jump to file uses an editable field. A Wayland-only clipboard worker is used instead of enabling
+egui's clipboard feature, which also brings in an X11 backend and intercepts configurable Ctrl+C/X/V
+bindings outside the editor.
+
+Toolbar and floating Information opacity settings are requests. At render time the active scheme
+sets a contrast floor against black and white image backdrops, without rewriting the setting or
+sampling image pixels.
+
+## 2026-12-10: keep single `g` and `g g` without the long gallery delay
+
+The default `g` toggles the gallery and `g g` goes to the first image. A prefix that is also
+a complete binding now waits 350 ms rather than one second. Prefix-only sequences keep the
+one-second window. This avoids a visible toggle and reversal on `g g`, and keeps the
+unambiguous `Tab` immediate. Auto-repeat is not a second key press.
+
+Settings menus use the measured width of their options, including the checkmark and padding,
+rather than a 200 px minimum. Long menus scroll within the window instead of covering or
+clipping their trigger.
+
 ## 2026-12-10: egui replaces GPUI as the app
 
 The egui frontend is now the root `rapidimg` crate and the GPUI frontend (`gpui-pre`,

@@ -1,16 +1,16 @@
 //! Keybindings for egui with GPUI's semantics: the shared defaults of
 //! [`rapidimg_core::keymap`] plus `[keys]` overrides, written in GPUI keystroke syntax
-//! (`ctrl-left`, `shift-g`, the sequence `g g`). Modifiers must match exactly. A key that
-//! starts a longer sequence waits up to one second (GPUI's pending-input timeout) for the
-//! rest before its own binding fires.
+//! (`ctrl-shift-x`, `g g`). Modifiers must match exactly. A key that is also a complete
+//! binding (like `g`) waits only for a quick second press; other sequence prefixes can wait
+//! longer.
 
 use eframe::egui::{Key, Modifiers};
 use rapidimg_core::config::Config;
 use rapidimg_core::keymap::{DEFAULT_KEYS, keys_for};
 use std::time::{Duration, Instant};
 
-/// GPUI's `PENDING_INPUT_TIMEOUT`.
-pub const PENDING_TIMEOUT: Duration = Duration::from_secs(1);
+const SEQUENCE_TIMEOUT: Duration = Duration::from_secs(1);
+const AMBIGUOUS_TIMEOUT: Duration = Duration::from_millis(350);
 
 /// One key press in GPUI terms.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,14 +201,7 @@ impl Keymap {
         Self {
             main,
             // While the jump palette is open, only these keys are commands.
-            palette: fixed(&[
-                ("escape", "escape"),
-                ("enter", "confirm"),
-                ("up", "move_up"),
-                ("down", "move_down"),
-                ("backspace", "palette_backspace"),
-                ("ctrl-p", "escape"),
-            ]),
+            palette: fixed(&[("escape", "escape"), ("ctrl-p", "escape")]),
             settings: fixed(&[("escape", "escape"), ("ctrl-,", "escape")]),
         }
     }
@@ -235,7 +228,7 @@ pub struct Matcher {
 pub enum Outcome {
     /// Run these actions in order (a flushed pending key may add one before the new one).
     Actions(Vec<&'static str>),
-    /// Part of a longer binding; wait for the next key (or the timeout).
+    /// Part of a longer binding, or an auto-repeat suppressed while matching a sequence.
     Pending,
     /// Not bound: let the key through.
     Unbound,
@@ -266,40 +259,69 @@ impl Matcher {
             .collect()
     }
 
-    /// Feed one key press.
-    pub fn press(&mut self, map: &Keymap, cx: Context, ks: Keystroke, now: Instant) -> Outcome {
-        let mut flushed = Vec::new();
-        let mut typed = self.pending.clone();
-        typed.push(ks.clone());
+    /// Feed a key press. Only distinct presses advance a sequence.
+    pub fn press(
+        &mut self,
+        map: &Keymap,
+        cx: Context,
+        ks: Keystroke,
+        now: Instant,
+        repeat: bool,
+    ) -> Outcome {
+        let mut actions = self.expire(map, cx, now);
         let bindings = map.bindings(cx);
-        let longer = |typed: &[Keystroke]| {
-            bindings
-                .iter()
-                .any(|(seq, _)| seq.len() > typed.len() && seq.starts_with(typed))
-        };
-        if !self.pending.is_empty() && !longer(&typed) && !bindings.iter().any(|b| b.0 == typed) {
-            // The new key doesn't continue the sequence: the pending keys stand alone.
-            flushed = self.flush(map, cx);
-            typed = vec![ks];
-        }
-        if longer(&typed) {
-            self.pending = typed;
-            self.deadline = Some(now + PENDING_TIMEOUT);
-            return if flushed.is_empty() {
+        if repeat
+            && (!self.pending.is_empty()
+                || bindings.iter().any(|(seq, action)| {
+                    seq[0] == ks
+                        && (seq.len() > 1 || matches!(*action, "toggle_gallery" | "focus_controls"))
+                }))
+        {
+            return if actions.is_empty() {
                 Outcome::Pending
             } else {
-                Outcome::Actions(flushed)
+                Outcome::Actions(actions)
             };
         }
-        self.pending.clear();
-        self.deadline = None;
-        if let Some((_, a)) = bindings.iter().find(|b| b.0 == typed) {
-            flushed.push(a);
+        let matching = |typed: &[Keystroke]| {
+            let mut exact = None;
+            let mut longer = false;
+            for (seq, action) in bindings {
+                if seq.starts_with(typed) {
+                    if seq.len() == typed.len() {
+                        exact.get_or_insert(*action);
+                    } else {
+                        longer = true;
+                    }
+                }
+            }
+            (exact, longer)
+        };
+        self.pending.push(ks);
+        let (mut exact, mut longer) = matching(&self.pending);
+        if self.pending.len() > 1 && exact.is_none() && !longer {
+            let key = self.pending.pop();
+            actions.extend(self.flush(map, cx));
+            self.pending.extend(key);
+            (exact, longer) = matching(&self.pending);
         }
-        if flushed.is_empty() {
-            Outcome::Unbound
+        if longer {
+            let timeout = if exact.is_some() {
+                AMBIGUOUS_TIMEOUT
+            } else {
+                SEQUENCE_TIMEOUT
+            };
+            self.deadline = Some(now + timeout);
         } else {
-            Outcome::Actions(flushed)
+            self.reset();
+            actions.extend(exact);
+        }
+        if !actions.is_empty() {
+            Outcome::Actions(actions)
+        } else if longer {
+            Outcome::Pending
+        } else {
+            Outcome::Unbound
         }
     }
 
@@ -337,45 +359,62 @@ mod tests {
         let map = Keymap::new(&Config::default());
         let mut m = Matcher::default();
         let t = Instant::now();
-        // `g` alone toggles the gallery, `g g` goes to the first image.
-        assert_eq!(m.press(&map, Context::Main, ks("g"), t), Outcome::Pending);
-        assert_eq!(
-            m.press(&map, Context::Main, ks("g"), t),
-            Outcome::Actions(vec!["first"])
-        );
-        assert_eq!(m.press(&map, Context::Main, ks("g"), t), Outcome::Pending);
+        let press = |m: &mut Matcher, key| m.press(&map, Context::Main, ks(key), t, false);
+        assert_eq!(press(&mut m, "g"), Outcome::Pending);
+        assert_eq!(press(&mut m, "g"), Outcome::Actions(vec!["first"]));
+        assert_eq!(press(&mut m, "g"), Outcome::Pending);
         assert!(m.expire(&map, Context::Main, t).is_empty());
         assert_eq!(
-            m.expire(&map, Context::Main, t + PENDING_TIMEOUT),
+            m.expire(&map, Context::Main, t + AMBIGUOUS_TIMEOUT),
             ["toggle_gallery"]
         );
         // Another key after `g`: `g` fires, then the new key.
-        m.press(&map, Context::Main, ks("g"), t);
+        press(&mut m, "g");
         assert_eq!(
-            m.press(&map, Context::Main, ks("right"), t),
+            press(&mut m, "right"),
             Outcome::Actions(vec!["toggle_gallery", "next"])
         );
         // Exact modifiers: shift-g is `last`, ctrl-g is unbound.
-        assert_eq!(
-            m.press(&map, Context::Main, ks("shift-g"), t),
-            Outcome::Actions(vec!["last"])
-        );
-        assert_eq!(
-            m.press(&map, Context::Main, ks("ctrl-g"), t),
-            Outcome::Unbound
-        );
+        assert_eq!(press(&mut m, "shift-g"), Outcome::Actions(vec!["last"]));
+        assert_eq!(press(&mut m, "ctrl-g"), Outcome::Unbound);
         // The palette context only has its own commands.
         assert_eq!(
-            m.press(&map, Context::Palette, ks("g"), t),
+            m.press(&map, Context::Palette, ks("g"), t, false),
             Outcome::Unbound
         );
         assert_eq!(
-            m.press(&map, Context::Palette, ks("ctrl-p"), t),
+            m.press(&map, Context::Palette, ks("ctrl-p"), t, false),
             Outcome::Actions(vec!["escape"])
         );
         assert_eq!(
-            m.press(&map, Context::Capture, ks("escape"), t),
+            m.press(&map, Context::Capture, ks("ctrl-p"), t, false),
             Outcome::Unbound
+        );
+    }
+
+    #[test]
+    fn gallery_toggle_ignores_key_repeat_and_late_second_taps() {
+        let map = Keymap::new(&Config::default());
+        let mut m = Matcher::default();
+        let t = Instant::now();
+        let cx = Context::Main;
+        assert_eq!(m.press(&map, cx, ks("g"), t, false), Outcome::Pending);
+        assert_eq!(m.press(&map, cx, ks("g"), t, true), Outcome::Pending);
+        let late = t + AMBIGUOUS_TIMEOUT;
+        assert_eq!(
+            m.press(&map, cx, ks("g"), late, false),
+            Outcome::Actions(vec!["toggle_gallery"])
+        );
+        assert_eq!(
+            m.expire(&map, cx, late + AMBIGUOUS_TIMEOUT),
+            ["toggle_gallery"]
+        );
+        assert_eq!(m.press(&map, cx, ks("g"), late, true), Outcome::Pending);
+        assert_eq!(m.deadline(), None);
+        assert_eq!(m.press(&map, cx, ks("tab"), late, true), Outcome::Pending);
+        assert_eq!(
+            m.press(&map, cx, ks("right"), late, true),
+            Outcome::Actions(vec!["next"])
         );
     }
 }

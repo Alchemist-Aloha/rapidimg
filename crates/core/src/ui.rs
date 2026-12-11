@@ -22,8 +22,7 @@ pub const CHECKER_CELL: f32 = 12.;
 pub const EDGE_MS: u64 = 1200;
 /// How long a toast stays up.
 pub const TOAST_MS: u64 = 5000;
-/// Jump palette: matches kept, and rows shown.
-pub const PALETTE_MATCHES: usize = 50;
+/// Maximum number of Jump to file results presented to the user.
 pub const PALETTE_ROWS: usize = 12;
 
 /// Sort choices with their display names (settings page and info overlay).
@@ -116,28 +115,23 @@ pub fn utc_minutes(t: SystemTime) -> String {
     )
 }
 
-/// Fuzzy match score of the lowercase query `q` against `s` (`None`: no match). Subsequence
-/// match; consecutive and word-start hits score higher.
-pub fn fuzzy_score(q: &str, s: &str) -> Option<i64> {
-    if q.is_empty() {
-        return Some(0);
-    }
-    let s_l = s.to_lowercase();
+/// Fuzzy match score against the normalized filename; contiguous and word-start hits win.
+fn fuzzy_score(q: &str, s_l: &str, name_len: usize) -> Option<i64> {
     let mut score = 0i64;
-    let mut last: Option<usize> = None;
-    let mut it = s_l.char_indices().peekable();
+    let mut last_end = None;
+    let mut it = s_l.char_indices();
     for qc in q.chars() {
         loop {
             let (i, c) = it.next()?;
             if c == qc {
                 score += 1;
-                if last.is_some_and(|l| l + c.len_utf8() >= i) {
+                if last_end == Some(i) {
                     score += 5;
                 }
                 if i == 0 || matches!(s_l.as_bytes()[i - 1], b'/' | b'_' | b'-' | b' ' | b'.') {
                     score += 3;
                 }
-                last = Some(i);
+                last_end = Some(i + c.len_utf8());
                 break;
             }
         }
@@ -146,24 +140,39 @@ pub fn fuzzy_score(q: &str, s: &str) -> Option<i64> {
     if s_l.contains(q) {
         score += 50;
     }
-    Some(score * 100 - s.len() as i64)
+    Some(score * 100 - name_len as i64)
 }
 
-/// Entry indices matching the query `q`, best first, at most [`PALETTE_MATCHES`].
-pub fn palette_matches<'a>(q: &str, names: impl Iterator<Item = &'a str>) -> Vec<usize> {
-    let q = q.to_lowercase();
-    let mut scored: Vec<(i64, usize)> = names
-        .enumerate()
-        .filter_map(|(i, n)| fuzzy_score(&q, n).map(|s| (s, i)))
-        .collect();
-    // Only the best are shown; a partial select avoids sorting every match.
-    let key = |&(s, i): &(i64, usize)| (-s, i);
-    if scored.len() > PALETTE_MATCHES {
-        scored.select_nth_unstable_by_key(PALETTE_MATCHES - 1, key);
-        scored.truncate(PALETTE_MATCHES);
+/// A listing's case-folded names, shared by successive Jump to file queries.
+pub struct SearchIndex(Vec<(String, usize)>);
+
+impl SearchIndex {
+    /// Normalize each name once, retaining its original length for ranking.
+    pub fn new<'a>(names: impl Iterator<Item = &'a str>) -> Self {
+        Self(names.map(|n| (n.to_lowercase(), n.len())).collect())
     }
-    scored.sort_unstable_by_key(key);
-    scored.into_iter().map(|(_, i)| i).collect()
+
+    /// At most [`PALETTE_ROWS`] matching indices, best first.
+    pub fn matches(&self, query: &str) -> Vec<usize> {
+        if query.is_empty() {
+            return (0..self.0.len().min(PALETTE_ROWS)).collect();
+        }
+        let query = query.to_lowercase();
+        let mut best = std::collections::BinaryHeap::with_capacity(PALETTE_ROWS);
+        for (i, (name, len)) in self.0.iter().enumerate() {
+            if let Some(score) = fuzzy_score(&query, name, *len) {
+                let hit = (-score, i);
+                if best.len() < PALETTE_ROWS {
+                    best.push(hit);
+                } else if let Some(mut worst) = best.peek_mut()
+                    && hit < *worst
+                {
+                    *worst = hit;
+                }
+            }
+        }
+        best.into_sorted_vec().into_iter().map(|(_, i)| i).collect()
+    }
 }
 
 /// Whether entry `idx` is within `ahead`/`behind` of `cur` in a listing of `n` (`wrap`: the
@@ -210,11 +219,18 @@ mod tests {
 
     #[test]
     fn fuzzy() {
-        assert!(fuzzy_score("ch2", "ch02/001.jpg").is_some());
-        assert!(fuzzy_score("zz", "ch02/001.jpg").is_none());
-        assert!(fuzzy_score("001", "ch02/001.jpg") > fuzzy_score("001", "0a0b1.jpg"));
-        let names = ["b.jpg", "a.jpg", "zz.png"];
-        assert_eq!(palette_matches("JPG", names.into_iter()), [0, 1]);
+        let names = ["ch02/001.jpg", "0a0b1.jpg", "a.jpg", "zz.png", "写真🌄.JPG"];
+        let index = SearchIndex::new(names.into_iter());
+        assert_eq!(index.matches("ch2"), [0]);
+        assert_eq!(index.matches("zz"), [3]);
+        assert_eq!(index.matches("001"), [0, 1]);
+        assert_eq!(index.matches("写真🌄"), [4]);
+        assert_eq!(index.matches("JPG"), [2, 1, 0, 4]);
+        let many = ["image.jpg"; 256];
+        assert_eq!(
+            SearchIndex::new(many.into_iter()).matches("jpg"),
+            (0..PALETTE_ROWS).collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -11,7 +11,10 @@ Every key is optional.
 - **Settings (`Ctrl+,`):** use the left rail to switch between Viewing, Performance, Appearance,
   Interface, and Shortcuts. Changes apply immediately and preserve unrelated keys and comments.
   The rail's top button switches to icons only and remembers the choice until rapidimg exits.
+  When labels do not fit, rapidimg temporarily uses icons with tooltips without changing that choice.
   **Tab** and **Shift+Tab** move between controls. With a rail item focused, **↑ / ↓** switch pages.
+  In a menu, **↑ / ↓** move between choices and **Enter** picks one. **Escape** or **Tab**
+  closes the menu and returns focus to its button; press **Escape** again to close Settings.
   **Interface** contains the Toolbar and Information panel controls.
 
 ## Reference
@@ -32,9 +35,9 @@ Every key is optional.
 | `overlay.style` | `"panel"` | `panel`: a pane beside the image (the image region shrinks). `floating`: a card over the image that you move by dragging its header. In this release the card's position is not saved between runs. The header's dock/float button switches and saves this |
 | `overlay.landscape_position` | `"right"` | Panel edge when the window is at least as wide as it is tall: `left`, `right`, `top`, `bottom` |
 | `overlay.portrait_position` | `"top"` | Panel edge when the window is taller than it is wide |
-| `overlay.floating_opacity` | `100` | Floating card background opacity in percent, from 10 to 100 |
+| `overlay.floating_opacity` | `100` | Requested floating card opacity in percent, 10–100; raised when needed to keep text readable over photos |
 | `toolbar.show` | `"mouse"` | Bottom toolbar: `mouse` (pointer movement of more than 8 px over the image shows it; it hides after `overlay.hide_delay_ms` idle), `always`, `key` (hidden until `toggle_pill`). The toolbar's own show-mode button cycles and saves these |
-| `toolbar.opacity` | `100` | Toolbar background opacity in percent, from 10 to 100 |
+| `toolbar.opacity` | `100` | Requested toolbar opacity in percent, 10–100; raised when needed to keep text readable over photos |
 | `navigation.folder_boundary` | `"next_folder"` | At first/last image: `stop`, `wrap` (repeat folder), `next_folder`. With `next_folder`, nearby directories and random-access ZIP/TAR archives can preload in the background |
 | `navigation.scroll_action` | `"zoom"` | Wheel: `zoom` (to cursor) or `navigate`; `Ctrl`+wheel always zooms |
 | `navigation.prefetch_ahead` | from preset | Override the number of images preloaded ahead |
@@ -96,17 +99,21 @@ trash = []            # unbind
 | `toggle_raw` | `shift-e` | Embedded preview ↔ full development |
 | `toggle_gallery` | `g` `tab` | Middle-click too |
 | `focus_tree` | `f6` `shift-tab` | Move keyboard focus between the gallery grid and folder tree |
+| `focus_controls` | `f10` | Focus gallery, canvas toolbar, and visible Information controls. Tab / Shift+Tab move, Enter or Space activates, Escape returns to the viewer |
 | `toggle_info` / `toggle_pill` | `i` / `b` | Show Information per `overlay.trigger` / flip the toolbar from its `toolbar.show` default (pin, hide or show) |
 | `settings` | `ctrl-,` | Settings page; `escape` or `ctrl-,` closes it |
 | `fullscreen` | `f11` | |
 | `trash` / `undo` | `delete` / `ctrl-z` `u` | Directories only; undo restores from the trash |
-| `palette` | `ctrl-p` | Fuzzy jump to a file |
-| `move_up` / `move_down` | `up` `k` / `down` `j` | Gallery rows, palette results |
-| `confirm` | `enter` | Open gallery selection / palette result |
-| `escape` | `escape` | Close settings/palette → leave gallery → quit |
+| `palette` | `ctrl-p` | Search filenames in the current source. Edit or paste in the field, use Up/Down to choose a match and Enter to open it |
+| `move_up` / `move_down` | `up` `k` / `down` `j` | Gallery rows |
+| `confirm` | `enter` | Open the gallery selection |
+| `escape` | `escape` | Close the open menu or popover → close Settings or search → leave focused viewer controls, tree or gallery → quit |
 | `quit` | `q` | |
 
-`g` is both a binding and the start of `g g`: rapidimg waits up to a second for the second key.
+When `g` is also the start of `g g`, rapidimg waits 350 ms for a second tap; holding the key
+does not count as a second tap. Outside a focused control group or dialog, `Tab` switches
+views without a delay. The Folders button needs 480 logical px of gallery width; the previous
+open/closed choice returns when there is room.
 
 By default, moving the pointer over the image reveals the toolbar, and it hides again after
 `overlay.hide_delay_ms` of stillness. It stays up while the pointer is on it. The toolbar's
@@ -115,6 +122,8 @@ card. In panel style, the `mouse` trigger shows only a temporary card until Info
 A panel changes fit sizes and gallery columns, but keeps manual zoom at the same scale. Settings
 shows the card-opacity row only for the floating style, and the two panel-position rows only for
 the panel style.
+Desktop reduced motion takes effect live: loading uses a static message, and UI fades and
+programmed scroll transitions are disabled. It does not pause animated images.
 
 On the **Shortcuts** page, select a binding and press the new key to replace that action's keys
 (written as `[keys] <action> = ["<key>"]`). **Esc** cancels capture; **Reset** removes the override. To give an action

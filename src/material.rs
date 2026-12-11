@@ -6,7 +6,7 @@
 use crate::theme::GpuiText;
 use crate::theme::{Palette, Type, Weight, blend, fade};
 use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Margin, Rect, Response, Sense, Shadow, Stroke,
+    self, Color32, CornerRadius, Frame, Margin, Rect, Response, RichText, Sense, Shadow, Stroke,
     TextureHandle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 use std::collections::HashMap;
@@ -199,9 +199,18 @@ pub fn icon_button_sized(
     resp.on_hover_text(label)
 }
 
-/// A labelled pill button (height 40, 16 px side padding).
+pub(crate) fn control_height(text_height: f32) -> f32 {
+    (text_height + 12.).max(40.)
+}
+
+pub(crate) fn button_height(ui: &Ui, t: Type) -> f32 {
+    control_height(ui.fonts_mut(|f| f.row_height(&t.font(0.875, Weight::Medium))))
+}
+
+/// A labelled pill button (at least 40 px tall, 16 px side padding).
 pub fn button(ui: &mut Ui, text: &str, t: Type, p: &Palette, emphasis: Emphasis) -> Response {
-    button_sized(ui, text, t, p, emphasis, 40., 16., None)
+    let height = button_height(ui, t);
+    button_sized(ui, text, t, p, emphasis, height, 16., None)
 }
 
 /// [`button`] with explicit height, padding and an optional maximum width (text is cut with
@@ -253,6 +262,20 @@ pub fn button_sized(
     resp
 }
 
+pub(crate) fn expanded_rail_width<'a>(
+    ui: &Ui,
+    t: Type,
+    labels: impl Iterator<Item = &'a str>,
+) -> f32 {
+    let font = t.font(0.75, Weight::Medium);
+    ui.fonts_mut(|f| {
+        labels.fold(80., |width: f32, label| {
+            let galley = f.layout_no_wrap(label.into(), font.clone(), Color32::PLACEHOLDER);
+            width.max(galley.size().x.ceil() + 16.)
+        })
+    })
+}
+
 /// A navigation-rail destination: a tonal indicator around the icon and, expanded, the label.
 #[allow(clippy::too_many_arguments)]
 pub fn rail_button(
@@ -264,13 +287,20 @@ pub fn rail_button(
     t: Type,
     p: &Palette,
     selected: bool,
-    collapsed: bool,
+    expanded_width: Option<f32>,
+    focus_visible: bool,
 ) -> Response {
-    let size = if collapsed {
-        vec2(56., 48.)
-    } else {
-        vec2(80., 64.)
-    };
+    let galley = expanded_width.map(|_| {
+        ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                label.into(),
+                t.font(0.75, Weight::Medium),
+                Color32::PLACEHOLDER,
+            )
+        })
+    });
+    let label_h = galley.as_ref().map_or(0., |g| g.size().y + 4.);
+    let size = expanded_width.map_or(vec2(56., 48.), |w| vec2(w, (40. + label_h).max(64.)));
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let resp = ui.interact(rect, id, Sense::click());
     let ink = if selected {
@@ -281,8 +311,6 @@ pub fn rail_button(
     if ui.is_rect_visible(rect) {
         ui.painter()
             .rect_filled(rect, 14., state_fill(&resp, None, ink));
-        let font = t.font(0.75, Weight::Medium);
-        let label_h = if collapsed { 0. } else { font.size + 4. };
         let ind = Rect::from_center_size(
             pos2(rect.center().x, rect.center().y - label_h / 2.),
             vec2(56., 32.),
@@ -296,24 +324,30 @@ pub fn rail_button(
             ink
         };
         icons.paint(ui, icon, ind, 20., tint);
-        if !collapsed {
-            ui.painter().text(
-                pos2(rect.center().x, ind.bottom() + 4.),
-                egui::Align2::CENTER_TOP,
-                label,
-                font,
+        if let Some(galley) = galley {
+            ui.painter().galley(
+                pos2(rect.center().x - galley.size().x / 2., ind.bottom() + 4.),
+                galley,
                 ink,
             );
         }
-        focus_ring(ui, &resp, 14., p);
+        if focus_visible {
+            focus_ring(ui, &resp, 14., p);
+        }
     }
-    let label_s = label.to_string();
-    resp.widget_info(|| WidgetInfo::selected(egui::Role::Button, true, selected, &label_s));
-    if collapsed {
-        resp.on_hover_text(label)
-    } else {
-        resp
+    resp.widget_info(|| WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    if expanded_width.is_none() {
+        let tooltip = if focus_visible && resp.has_focus() && ui.clip_rect().contains(rect.center())
+        {
+            egui::Tooltip::for_widget(&resp)
+        } else {
+            egui::Tooltip::for_enabled(&resp)
+        };
+        tooltip.show(|ui| {
+            ui.label(RichText::new(label).gpui(t.xs()));
+        });
     }
+    resp
 }
 
 /// M3 list subheader (title small, primary): Information sections and Settings groups.

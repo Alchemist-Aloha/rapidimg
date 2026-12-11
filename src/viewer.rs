@@ -11,6 +11,7 @@
 //! pool (`Context::load_texture` is thread-safe) and freed when their last handle drops.
 
 mod render;
+mod search;
 mod settings;
 mod tree;
 
@@ -27,14 +28,15 @@ use rapidimg_core::config::{
 use rapidimg_core::decode::{self, ImageInfo, Stage, Want};
 use rapidimg_core::launch::{self, entry_key, priority_entry, sort_listing};
 use rapidimg_core::source::{self, DirSource, MediaEntry, MediaSource};
-use rapidimg_core::ui::{RESCAN_DEBOUNCE_MS, THUMB, TOOLBAR_DEAD_ZONE, in_window};
+use rapidimg_core::ui::{RESCAN_DEBOUNCE_MS, SearchIndex, THUMB, TOOLBAR_DEAD_ZONE, in_window};
 use rapidimg_core::{font, keymap, palette as core_palette};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// The window split into the image region and the optional Information panel.
@@ -184,15 +186,15 @@ pub(crate) enum Msg {
     Theme,
     /// Theme and UI font resolved off the UI thread.
     ThemeResolved {
-        font: font::UiFont,
-        faces: Option<Faces>,
-        palette: Palette,
-        dark: bool,
+        revision: u64,
+        theme: ResolvedTheme,
     },
-    /// `rapidimg.toml` changed on disk (read on the watcher thread).
-    Config(Result<Config, String>),
-    /// A settings-page write finished.
-    Saved(Option<String>),
+    /// A file event is an invalidation, not a snapshot of an intermediate write.
+    ConfigChanged,
+    Preferences {
+        revision: u64,
+        outcome: PreferenceOutcome,
+    },
     /// The target of a folder jump that had no preloaded listing (`None`: no such folder).
     Jump {
         epoch: u64,
@@ -213,6 +215,11 @@ pub(crate) enum Msg {
     },
     /// A desktop setting from the portal.
     Portal(Portal),
+    /// Results of one Jump to file ranking job for a particular query and listing.
+    Search {
+        revision: u64,
+        matches: Vec<usize>,
+    },
 }
 
 /// Sends a `Msg` and wakes the frame loop.
@@ -227,6 +234,102 @@ impl Tx {
         // The receiver is gone only while the app shuts down.
         let _ = self.tx.send(msg);
         self.ctx.request_repaint();
+    }
+}
+
+struct PreferenceRequest {
+    revision: u64,
+    /// Empty for a file invalidation; otherwise the edits from one user action.
+    edits: Vec<Edit>,
+}
+
+/// A config worker reply; only the current revision can change viewer preferences.
+pub(crate) enum PreferenceOutcome {
+    Reloaded(Result<Config, String>),
+    /// Saving succeeded; the fresh read may still report an unrelated invalid key.
+    Saved(Result<Config, String>),
+    SaveFailed,
+}
+
+// App construction and the post-event-loop join both run on the main thread. The
+// viewer owns the only request sender, so dropping it lets the worker drain and exit.
+thread_local! {
+    static PREFERENCE_WORKER: std::cell::RefCell<Option<JoinHandle<()>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Flush enqueued edits after eframe has dropped the viewer and stopped handling UI.
+pub(crate) fn finish_saving_preferences() {
+    if let Some(worker) = PREFERENCE_WORKER.take()
+        && worker.join().is_err()
+    {
+        log::error!("settings worker panicked");
+    }
+}
+
+fn preference_worker(tx: Tx) -> Option<Sender<PreferenceRequest>> {
+    let (send, recv) = channel();
+    let worker = thread::Builder::new()
+        .name("rapidimg-preferences".into())
+        .spawn(move || {
+            run_preferences(recv, Config::read, config::write, |revision, outcome| {
+                tx.send(Msg::Preferences { revision, outcome });
+            });
+        })
+        .inspect_err(|e| log::warn!("couldn't start settings worker: {e}"))
+        .ok()?;
+    PREFERENCE_WORKER.set(Some(worker));
+    Some(send)
+}
+
+fn run_preferences(
+    requests: Receiver<PreferenceRequest>,
+    read: impl Fn() -> anyhow::Result<Config>,
+    write: impl Fn(&[Edit]) -> anyhow::Result<()>,
+    mut reply: impl FnMut(u64, PreferenceOutcome),
+) {
+    let read = || read().map_err(|e| format!("{e:#}"));
+    let mut pending = Vec::<Edit>::new();
+    let mut last_error = None;
+    while let Ok(first) = requests.recv() {
+        let mut revision = first.revision;
+        let mut edited = false;
+        // Only this worker touches the file on behalf of the viewer. Coalesce waiting
+        // requests in send order; a later change to the same key supersedes an older one.
+        for request in std::iter::once(first).chain(requests.try_iter()) {
+            revision = request.revision;
+            for edit in request.edits {
+                pending.retain(|old| old.0 != edit.0);
+                pending.push(edit);
+                edited = true;
+            }
+        }
+        if !edited {
+            let disk = read();
+            if pending.is_empty() || disk.is_err() {
+                reply(revision, PreferenceOutcome::Reloaded(disk));
+                continue;
+            }
+            // A valid external reload can unblock a failed write. Preserve the pending
+            // keys and merge them into the current file instead of reverting the UI.
+        }
+        match write(&pending) {
+            Ok(()) => {
+                pending.clear();
+                last_error = None;
+                reply(revision, PreferenceOutcome::Saved(read()));
+            }
+            Err(e) => {
+                let error = format!("{e:#}");
+                if last_error.as_ref() != Some(&error) {
+                    log::error!("saving settings failed: {error}");
+                    last_error = Some(error);
+                }
+                // Stay optimistic. Try again only after another edit or file event.
+                reply(revision, PreferenceOutcome::SaveFailed);
+            }
+        }
     }
 }
 
@@ -265,14 +368,10 @@ struct Toast {
     until: Instant,
 }
 
-struct PaletteState {
-    query: String,
-    /// Entry indices matching `query`, best first; recomputed only when the query or the
-    /// listing changes (scoring every entry per frame stalls large folders).
-    matches: Vec<usize>,
-    sel: usize,
-    /// Scroll the selected row into view on the next frame.
-    reveal: bool,
+#[derive(Default)]
+struct ControlFocus {
+    index: usize,
+    buttons: Vec<egui::Id>,
 }
 
 /// What the startup path hands the viewer before its first frame.
@@ -292,7 +391,43 @@ pub(crate) struct Initial {
 /// Everything the startup thread prepared before the window opened.
 pub(crate) struct Boot {
     pub launch: Launch,
-    pub faces: Option<Faces>,
+    pub theme: ResolvedTheme,
+}
+
+/// The desktop palette and fonts prepared together from one set of appearance inputs.
+pub(crate) struct ResolvedTheme {
+    font: font::UiFont,
+    faces: Option<Faces>,
+    palette: Palette,
+    dark: bool,
+}
+
+impl ResolvedTheme {
+    /// Resolve the startup theme on the pool before eframe creates the window.
+    pub(crate) fn initial(cfg: &config::Theme) -> Self {
+        Self::resolve(cfg, None, true, None, None)
+    }
+
+    fn resolve(
+        cfg: &config::Theme,
+        gnome_font: Option<&str>,
+        system_dark: bool,
+        accent: Option<core_palette::Rgba>,
+        loaded: Option<Faces>,
+    ) -> Self {
+        let font = font::resolve(cfg, gnome_font);
+        let faces = match &font.family {
+            Some(f) if loaded.as_ref().is_some_and(|l| &l.family == f) => loaded,
+            family => theme::find_faces(family.as_deref()),
+        };
+        let (palette, dark) = core_palette::resolve(cfg, system_dark, accent);
+        Self {
+            font,
+            faces,
+            palette: palette.into(),
+            dark,
+        }
+    }
 }
 
 /// GPUI timer tasks as deadlines (see the module docs).
@@ -321,7 +456,7 @@ pub struct Viewer {
     epoch_atomic: Arc<AtomicU64>,
     cur_atomic: Arc<AtomicUsize>,
     source: Arc<dyn MediaSource>,
-    entries: Vec<MediaEntry>,
+    entries: Arc<Vec<MediaEntry>>,
     /// Cached sum of `entry.size` across `entries`, updated when the listing changes.
     total_bytes: u64,
     index: usize,
@@ -385,6 +520,7 @@ pub struct Viewer {
     tree: tree::FolderTree,
     /// Card size while the slider is dragged; saved to `view.gallery_tile_size` on release.
     tile_drag: Option<f32>,
+    tile_size_trigger: Option<egui::Id>,
     /// Info overlay pinned by the key (toggle and mouse triggers).
     show_info: bool,
     /// Hold trigger: the key is down.
@@ -400,8 +536,13 @@ pub struct Viewer {
     system_dark: bool,
     /// Portal `org.gnome.desktop.interface font-name`, used by `theme.font = "gnome"`.
     gnome_font: Option<String>,
-    /// Portal `enable-animations == false` (prefers reduced motion).
+    /// The desktop prefers reduced UI motion.
     reduced_motion: bool,
+    preference_tx: Option<Sender<PreferenceRequest>>,
+    /// A result started before this edit cannot replace the optimistic configuration.
+    preference_revision: u64,
+    /// Report repeated failures once until a write succeeds.
+    save_failed: bool,
     /// The watcher covers `rapidimg.toml` (its directory existed when armed).
     watching_config: bool,
     /// Last parse error of `rapidimg.toml`; one save fires several events, report it once.
@@ -412,8 +553,6 @@ pub struct Viewer {
     trash_busy: bool,
     /// The pointer is over the toolbar (keeps a mouse-shown toolbar up).
     pill_hover: bool,
-    /// Width of the toolbar's button row last frame, to centre it (GPUI `justify_center`).
-    toolbar_row_w: f32,
     /// Where the pointer was first seen while the toolbar was hidden (dead-zone origin).
     toolbar_anchor: Option<Pos2>,
     /// Floating Information card position (window coordinates); `None` = top-right default.
@@ -423,12 +562,18 @@ pub struct Viewer {
     info_drag: Option<(Pos2, Pos2)>,
     /// Image drag in progress: (pointer at press, pan at press).
     drag: Option<(Pos2, Vec2)>,
+    pointer_pos: Option<Pos2>,
     scroll_accum: f32,
-    palette: Option<PaletteState>,
+    palette: Option<search::Search>,
+    search_index: Option<Arc<OnceLock<SearchIndex>>>,
+    search_revision: u64,
+    search_busy: bool,
+    controls: Option<ControlFocus>,
     toast: Option<Toast>,
     edge: Option<(String, Instant)>,
 
     /// Theme.
+    theme_revision: u64,
     pal: Palette,
     dark: bool,
     font: font::UiFont,
@@ -437,6 +582,8 @@ pub struct Viewer {
 
     keymap: Keymap,
     matcher: Matcher,
+    /// Raw egui-winit events do not flag auto-repeat until after the input hook.
+    keys_down: HashSet<egui::Key>,
     /// The viewer asked the window to close.
     quit: bool,
 
@@ -452,24 +599,57 @@ impl Viewer {
         pool: Arc<rayon::ThreadPool>,
         boot: Boot,
     ) -> Self {
-        let (tx, rx) = channel();
-        let tx = Tx {
-            tx,
-            ctx: ctx.clone(),
-        };
-        let portal_tx = tx.clone();
+        let mut this = Self::new_state(
+            ctx,
+            cfg,
+            pool,
+            matches!(&boot.launch, Launch::Gallery(_)),
+            boot.theme,
+        );
+        this.preference_tx = preference_worker(this.tx.clone());
+        let portal_tx = this.tx.clone();
         crate::portal::spawn(move |p| {
             portal_tx.tx.send(Msg::Portal(p)).is_ok() && {
                 portal_tx.ctx.request_repaint();
                 true
             }
         });
+        this.arm_watcher();
+        log::info!(
+            "UI font: {:?}",
+            this.font.family.as_deref().unwrap_or("default")
+        );
+        log::debug!(
+            "startup: theme applied at {} ms",
+            rapidimg_core::since_start()
+        );
+        this.start(boot.launch);
+        this
+    }
+
+    fn new_state(
+        ctx: &egui::Context,
+        cfg: Arc<Config>,
+        pool: Arc<rayon::ThreadPool>,
+        gallery: bool,
+        initial_theme: ResolvedTheme,
+    ) -> Self {
+        let (tx, rx) = channel();
+        let tx = Tx {
+            tx,
+            ctx: ctx.clone(),
+        };
         // Text zoom and keyboard zoom are the viewer's own (ctrl-scroll zooms the image).
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+            o.quit_shortcuts.clear();
+        });
         let memory = cfg.memory_policy();
         let keymap = Keymap::new(&cfg);
         let default_size = cfg.view.default_size;
-        let mut this = Self {
+        theme::install_fonts(ctx, initial_theme.faces.as_ref());
+        theme::apply(ctx, &initial_theme.palette, initial_theme.dark);
+        Self {
             memory,
             preload_revision: Arc::new(AtomicU64::new(0)),
             preload_running: 0,
@@ -478,6 +658,7 @@ impl Viewer {
             thumbs: ByteLru::new(memory.thumb_bytes),
             keymap,
             matcher: Matcher::default(),
+            keys_down: HashSet::new(),
             cfg,
             pool,
             tx,
@@ -487,7 +668,7 @@ impl Viewer {
             epoch_atomic: Arc::new(AtomicU64::new(1)),
             cur_atomic: Arc::new(AtomicUsize::new(0)),
             source: Arc::new(DirSource::new(PathBuf::from("."))),
-            entries: Vec::new(),
+            entries: Arc::default(),
             total_bytes: 0,
             index: 0,
             loading_source: true,
@@ -517,13 +698,14 @@ impl Viewer {
             ppp: ctx.pixels_per_point(),
             fullscreen: false,
             title: String::new(),
-            gallery: matches!(&boot.launch, Launch::Gallery(_)),
+            gallery,
             gallery_scroll_to: None,
             gallery_cols: 6,
             gallery_labels: (0., 0., HashMap::new()),
             wait: None,
             tree: tree::FolderTree::default(),
             tile_drag: None,
+            tile_size_trigger: None,
             show_info: false,
             info_held: false,
             settings: None,
@@ -533,39 +715,37 @@ impl Viewer {
             system_dark: true,
             gnome_font: None,
             reduced_motion: false,
+            preference_tx: None,
+            preference_revision: 0,
+            save_failed: false,
             watching_config: false,
             config_err: None,
             pill_toggled: false,
             trash_busy: false,
             pill_hover: false,
-            toolbar_row_w: 0.,
             toolbar_anchor: None,
             info_pos: None,
             info_drag: None,
             drag: None,
+            pointer_pos: None,
             scroll_accum: 0.,
             palette: None,
+            search_index: None,
+            search_revision: 0,
+            search_busy: false,
+            controls: None,
             toast: None,
             edge: None,
-            pal: core_palette::resolve(&Default::default(), true, None)
-                .0
-                .into(),
-            dark: true,
-            font: font::UiFont::default(),
-            faces: None,
+            theme_revision: 0,
+            pal: initial_theme.palette,
+            dark: initial_theme.dark,
+            font: initial_theme.font,
+            faces: initial_theme.faces,
             icons: Icons::default(),
             quit: false,
             _dir_watcher: None,
             _theme_watcher: None,
-        };
-        this.arm_watcher();
-        this.reload_theme_sync(boot.faces);
-        log::debug!(
-            "startup: theme applied at {} ms",
-            rapidimg_core::since_start()
-        );
-        this.start(boot.launch);
-        this
+        }
     }
 
     fn type_scale(&self) -> Type {
@@ -595,7 +775,7 @@ impl Viewer {
             }
         };
         self.source = initial.source;
-        self.entries = initial.entries;
+        self.entries = Arc::new(initial.entries);
         self.gallery_labels.2.clear();
         self.total_bytes = self.entries.iter().map(|e| e.size).sum();
         if let Some((tex, err)) = initial.image {
@@ -636,7 +816,8 @@ impl Viewer {
             let name = entry.name.clone();
             self.source = Arc::new(DirSource::new(dir));
             self.total_bytes = entry.size;
-            self.entries = vec![entry];
+            self.entries = Arc::new(vec![entry]);
+            self.search_listing_changed();
             self.gallery_labels.2.clear();
             self.set_index(0);
             at = At::Name(name);
@@ -768,40 +949,47 @@ impl Viewer {
     /// (Re)build the watcher for `rapidimg.toml` and the active color scheme's files.
     fn arm_watcher(&mut self) {
         let tx = self.tx.clone();
+        let cfg_dir = config::config_dir();
+        let cfg_path = cfg_dir.join(config::FILE_NAME);
+        let cfg_tmp = cfg_path.with_extension("toml.tmp");
         let cfg_root = dirs::config_dir().unwrap_or_default();
         let state = font::noctalia_state_dir();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            let Ok(e) = res else { return };
+            let e = match res {
+                Ok(e) => e,
+                Err(e) => {
+                    log::warn!("config and theme watch event failed: {e}");
+                    return;
+                }
+            };
             if e.kind.is_access() {
                 return;
             }
-            let named = |n: &str| {
-                e.paths
-                    .iter()
-                    .any(|p| p.file_name().is_some_and(|f| f == n))
-            };
-            if named(config::FILE_NAME) {
-                // Read here, on the watcher thread, so the UI thread does no file I/O.
-                let cfg = Config::read().map_err(|e| format!("{e:#}"));
-                tx.send(Msg::Config(cfg));
-            } else if named("kdeglobals")
-                || e.paths.iter().any(|p| match p.parent() {
-                    Some(d) if d == cfg_root => false,
-                    Some(d) if d == state => p.file_name().is_some_and(|f| f == "settings.toml"),
-                    _ => true,
-                })
-            {
-                // Other files directly in ~/.config only matter for the KDE scheme; of
-                // Noctalia's state dir only `settings.toml` (its font) matters.
+            if e.paths.iter().any(|p| p == &cfg_path) {
+                tx.send(Msg::ConfigChanged);
+            } else if e.paths.iter().any(|p| {
+                p != &cfg_tmp
+                    && match p.parent() {
+                        Some(d) if d == cfg_root => {
+                            p.file_name().is_some_and(|f| f == "kdeglobals")
+                        }
+                        Some(d) if d == state => {
+                            p.file_name().is_some_and(|f| f == "settings.toml")
+                        }
+                        _ => true,
+                    }
+            }) {
+                // Other files directly in the config root and Noctalia's state dir
+                // don't affect the scheme. Ignore our atomic write's temporary file.
                 tx.send(Msg::Theme);
             }
         });
+        self.watching_config = false;
         self._theme_watcher = watcher
             .inspect_err(|e| log::warn!("config and theme live reload disabled: {e}"))
             .ok()
             .map(|mut w| {
                 use notify::Watcher;
-                self.watching_config = false;
                 for (p, recursive) in core_palette::watch_paths(&self.cfg.theme) {
                     let mode = if recursive {
                         notify::RecursiveMode::Recursive
@@ -810,7 +998,7 @@ impl Viewer {
                     };
                     // Missing dirs (no Noctalia, no Luciole, no config yet) are normal.
                     match w.watch(&p, mode) {
-                        Ok(()) => self.watching_config |= p == config::config_dir(),
+                        Ok(()) => self.watching_config |= p == cfg_dir,
                         Err(e) => log::debug!("not watching {}: {e}", p.display()),
                     }
                 }
@@ -865,7 +1053,13 @@ impl Viewer {
             self.rescan();
         }
         if old.theme != c.theme {
-            self.arm_watcher();
+            if self._theme_watcher.is_some()
+                && (old.theme.source != c.theme.source
+                    || old.theme.font != c.theme.font
+                    || old.theme.noctalia_config_dir != c.theme.noctalia_config_dir)
+            {
+                self.arm_watcher();
+            }
             self.reload_theme();
         }
         if old.view.default_size != c.view.default_size {
@@ -890,17 +1084,67 @@ impl Viewer {
         log::info!("configuration applied");
     }
 
-    /// Settings page: apply `update` now and write `edits` to `rapidimg.toml` on the pool.
+    /// Apply `update` immediately; persist `edits` in user-action order off the UI thread.
     fn save(&mut self, edits: Vec<Edit>, update: impl FnOnce(&mut Config)) {
         // The config is shared with pool jobs through the Arc; a change needs a new value.
         let mut new = (*self.cfg).clone();
         update(&mut new);
+        self.preference_revision += 1;
         self.apply_config(new);
-        let tx = self.tx.clone();
-        self.pool.spawn(move || {
-            let err = config::write(&edits).err().map(|e| format!("{e:#}"));
-            tx.send(Msg::Saved(err));
-        });
+        if !self.request_preferences(edits) {
+            self.toast("Couldn't save settings".into(), None);
+        }
+    }
+
+    fn request_preferences(&self, edits: Vec<Edit>) -> bool {
+        self.preference_tx.as_ref().is_some_and(|tx| {
+            tx.send(PreferenceRequest {
+                revision: self.preference_revision,
+                edits,
+            })
+            .is_ok()
+        })
+    }
+
+    fn on_preferences(&mut self, revision: u64, outcome: PreferenceOutcome) {
+        if matches!(outcome, PreferenceOutcome::Saved(_)) {
+            self.save_failed = false;
+            // The first save may have created the directory. Read after attaching
+            // the watch to cover any external edit between the write and registration.
+            if !self.watching_config {
+                self.arm_watcher();
+                if self.watching_config {
+                    self.request_preferences(Vec::new());
+                }
+            }
+        }
+        if revision != self.preference_revision {
+            return;
+        }
+        let config = match outcome {
+            PreferenceOutcome::Saved(c) | PreferenceOutcome::Reloaded(c) => c,
+            PreferenceOutcome::SaveFailed => {
+                if !std::mem::replace(&mut self.save_failed, true) {
+                    self.toast("Couldn't save settings".into(), None);
+                }
+                return;
+            }
+        };
+        match config {
+            Ok(c) => {
+                self.config_err = None;
+                self.apply_config(c);
+            }
+            Err(e) if self.config_err.as_ref() != Some(&e) => {
+                log::error!("keeping current settings: {e}");
+                self.toast(
+                    format!("{} is invalid; settings unchanged", config::FILE_NAME),
+                    None,
+                );
+                self.config_err = Some(e);
+            }
+            Err(_) => {}
+        }
     }
 
     // ------------------------------------------------------------ loading
@@ -962,7 +1206,7 @@ impl Viewer {
                             .as_ref()
                             .is_some_and(|s| s.key.0 == self.key(self.index)));
                 self.source = source;
-                if entries != self.entries {
+                if entries != *self.entries {
                     if same_source {
                         // Keep thumbnails of unchanged files (same name, size and time).
                         let pos: HashMap<&str, (usize, &MediaEntry)> = entries
@@ -983,11 +1227,11 @@ impl Viewer {
                     } else {
                         self.invalidate_thumbs();
                     }
+                    self.entries = Arc::new(entries);
+                    self.search_listing_changed();
                 }
-                self.entries = entries;
                 self.gallery_labels.2.clear();
                 self.total_bytes = self.entries.iter().map(|e| e.size).sum();
-                self.refresh_palette();
                 self.source_ready();
                 if keep_current {
                     self.index = idx;
@@ -1055,34 +1299,13 @@ impl Viewer {
             } => self.trashed(epoch, name, path, err),
             Msg::Restored { path, err } => self.restored(path, err),
             Msg::Theme => self.reload_theme(),
-            Msg::ThemeResolved {
-                font,
-                faces,
-                palette,
-                dark,
-            } => self.apply_theme(font, faces, palette, dark),
-            Msg::Config(Ok(c)) => {
-                self.config_err = None;
-                self.apply_config(c)
+            Msg::ThemeResolved { revision, theme } if revision == self.theme_revision => {
+                self.apply_theme(theme);
             }
-            Msg::Config(Err(e)) if self.config_err.as_ref() != Some(&e) => {
-                log::error!("keeping current settings: {e}");
-                self.toast(
-                    format!("{} is invalid; settings unchanged", config::FILE_NAME),
-                    None,
-                );
-                self.config_err = Some(e);
+            Msg::ConfigChanged => {
+                self.request_preferences(Vec::new());
             }
-            Msg::Saved(None) => {
-                // First save created the directory: start watching it for outside edits.
-                if !self.watching_config {
-                    self.arm_watcher();
-                }
-            }
-            Msg::Saved(Some(e)) => {
-                log::error!("saving settings failed: {e}");
-                self.toast("Couldn't save settings".into(), None);
-            }
+            Msg::Preferences { revision, outcome } => self.on_preferences(revision, outcome),
             Msg::Jump {
                 epoch,
                 forward,
@@ -1106,6 +1329,7 @@ impl Viewer {
                 self.start_preloads();
             }
             Msg::Portal(p) => self.on_portal(p),
+            Msg::Search { revision, matches } => self.search_ranked(revision, matches),
             _ => {}
         }
     }
@@ -1124,7 +1348,22 @@ impl Viewer {
                 self.gnome_font = Some(f);
                 self.reload_theme();
             }
-            Portal::ReducedMotion(r) => self.reduced_motion = r,
+            Portal::ReducedMotion(r) if r != self.reduced_motion => {
+                self.reduced_motion = r;
+                let animation_time = if r {
+                    0.
+                } else {
+                    egui::Style::default().animation_time
+                };
+                self.ctx.all_styles_mut(|style| {
+                    style.animation_time = animation_time;
+                    style.scroll_animation = if r {
+                        egui::style::ScrollAnimation::none()
+                    } else {
+                        Default::default()
+                    };
+                });
+            }
             _ => {}
         }
     }
@@ -1910,17 +2149,24 @@ impl Viewer {
             "palette" => self.open_palette(),
             "move_up" => self.move_up(),
             "move_down" => self.move_down(),
-            "confirm" => self.confirm(),
-            "palette_backspace" => {
-                if let Some(p) = &mut self.palette {
-                    p.query.pop();
-                    p.sel = 0;
-                    p.reveal = true;
-                    self.refresh_palette();
+            "confirm" if self.gallery => self.set_gallery(false),
+            "confirm" => {}
+            "settings" => {
+                self.leave_controls();
+                self.open_settings();
+            }
+            "focus_tree" => {
+                self.leave_controls();
+                self.focus_tree();
+            }
+            "focus_controls" => {
+                if self.controls.is_some() {
+                    self.leave_controls();
+                } else {
+                    self.tree.focused = false;
+                    self.controls = Some(ControlFocus::default());
                 }
             }
-            "settings" => self.open_settings(),
-            "focus_tree" => self.focus_tree(),
             other => log::debug!("unknown action {other}"),
         }
     }
@@ -1944,6 +2190,7 @@ impl Viewer {
     }
 
     fn set_gallery(&mut self, on: bool) {
+        self.leave_controls();
         self.gallery = on;
         if on {
             self.timers.anim = None;
@@ -1952,6 +2199,7 @@ impl Viewer {
             self.folders = [None, None];
         }
         if !on {
+            self.close_tile_size();
             self.gallery_visible = 0..0;
             self.thumbs.set_limit(self.memory.thumb_bytes, |_| false);
             self.tree.focused = false;
@@ -1960,6 +2208,12 @@ impl Viewer {
             t.cancel()
         }
         self.set_index(self.index);
+    }
+
+    fn close_tile_size(&mut self) {
+        egui::Popup::close_id(&self.ctx, render::tile_size_popup_id());
+        self.tile_size_trigger = None;
+        self.tile_drag = None;
     }
 
     fn pin_info(&mut self) {
@@ -1993,6 +2247,9 @@ impl Viewer {
     }
 
     fn toolbar_visible(&self) -> bool {
+        if self.controls.is_some() {
+            return true;
+        }
         match self.cfg.toolbar.show {
             ToolbarShow::Mouse => {
                 self.pill_toggled || self.pill_hover || self.timers.toolbar_mouse.is_some()
@@ -2074,7 +2331,8 @@ impl Viewer {
             .then(|| self.entries.iter().position(|e| e.name == name))
             .flatten();
         if let Some(i) = gone {
-            let removed = self.entries.remove(i);
+            // A search job may still own the original listing snapshot.
+            let removed = Arc::make_mut(&mut self.entries).remove(i);
             self.gallery_labels.2.clear();
             self.total_bytes = self.total_bytes.saturating_sub(removed.size);
             self.rekey_thumbs(|&j| match j.cmp(&i) {
@@ -2082,7 +2340,7 @@ impl Viewer {
                 std::cmp::Ordering::Equal => None,
                 std::cmp::Ordering::Greater => Some(j - 1),
             });
-            self.refresh_palette();
+            self.search_listing_changed();
             if self.entries.is_empty() {
                 self.shown = None;
                 self.error = Some("Folder is empty".into());
@@ -2148,6 +2406,8 @@ impl Viewer {
     fn on_escape(&mut self) {
         if self.settings.take().is_some() || self.palette.take().is_some() {
             self.tree.focused = false;
+        } else if self.controls.is_some() {
+            self.leave_controls();
         } else if self.gallery {
             self.set_gallery(false);
         } else {
@@ -2155,64 +2415,29 @@ impl Viewer {
         }
     }
 
-    fn open_palette(&mut self) {
-        self.palette = Some(PaletteState {
-            query: String::new(),
-            matches: Vec::new(),
-            sel: 0,
-            reveal: true,
-        });
-        self.tree.focused = false;
-        self.refresh_palette();
+    fn leave_controls(&mut self) {
+        if self.controls.take().is_some() {
+            self.ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
     }
 
     fn move_up(&mut self) {
-        if let Some(p) = &mut self.palette {
-            p.sel = p.sel.saturating_sub(1);
-            p.reveal = true;
-        } else if self.gallery {
+        if self.gallery {
             self.set_index(self.index.saturating_sub(self.gallery_cols));
         }
     }
 
     fn move_down(&mut self) {
-        if let Some(p) = &mut self.palette {
-            p.sel = (p.sel + 1).min(
-                p.matches
-                    .len()
-                    .min(rapidimg_core::ui::PALETTE_ROWS)
-                    .saturating_sub(1),
-            );
-            p.reveal = true;
-        } else if self.gallery {
+        if self.gallery {
             let j = self.index + self.gallery_cols;
             if j < self.entries.len() {
                 self.set_index(j);
             }
         }
-    }
-
-    fn confirm(&mut self) {
-        if let Some(p) = self.palette.take() {
-            if let Some(&i) = p.matches.get(p.sel) {
-                if self.gallery {
-                    self.set_gallery(false);
-                }
-                self.set_index(i);
-            }
-        } else if self.gallery {
-            self.set_gallery(false);
-        }
-    }
-
-    /// Re-score the open palette's query against the listing.
-    fn refresh_palette(&mut self) {
-        let Some(st) = &mut self.palette else { return };
-        st.matches = rapidimg_core::ui::palette_matches(
-            &st.query,
-            self.entries.iter().map(|e| e.name.as_str()),
-        );
-        st.sel = st.sel.min(st.matches.len().saturating_sub(1));
     }
 
     // ------------------------------------------------------------ input
@@ -2221,24 +2446,39 @@ impl Viewer {
     /// widgets only get keys the viewer leaves alone (GPUI's `stop_propagation`).
     pub fn filter_input(&mut self, raw: &mut egui::RawInput) {
         let now = Instant::now();
-        let events = std::mem::take(&mut raw.events);
-        let mut kept = Vec::with_capacity(events.len());
-        for ev in events {
-            if !self.key_event(&ev, now) {
-                kept.push(ev);
-            }
-        }
-        raw.events = kept;
+        raw.events.retain(|ev| !self.key_event(ev, now));
     }
 
     /// Handle one input event; true when it was consumed.
     fn key_event(&mut self, ev: &egui::Event, now: Instant) -> bool {
         match ev {
+            egui::Event::WindowFocused(false) => {
+                if let Some(search) = &mut self.palette {
+                    search.composing = false;
+                }
+                self.leave_controls();
+                self.keys_down.clear();
+                self.matcher.reset();
+                self.pointer_pos = None;
+                self.drag = None;
+                self.info_drag = None;
+                self.info_held = false;
+                false
+            }
+            egui::Event::PointerButton { pressed: true, .. } => {
+                self.leave_controls();
+                if let Some(settings) = &mut self.settings {
+                    settings.rail_focus_visible = false;
+                }
+                false
+            }
             egui::Event::Key {
                 key,
+                physical_key,
                 pressed: false,
                 ..
             } => {
+                self.keys_down.remove(&physical_key.unwrap_or(*key));
                 if self.info_held
                     && let Some(name) = keys::key_name(*key)
                     && keymap::is_bound(&keymap::keys_for(&self.cfg, "toggle_info"), name)
@@ -2249,22 +2489,88 @@ impl Viewer {
             }
             egui::Event::Key {
                 key,
+                physical_key,
                 pressed: true,
                 modifiers,
                 ..
             } => {
-                let Some(ks) = Keystroke::from_event(*key, *modifiers) else {
+                let repeat = !self.keys_down.insert(physical_key.unwrap_or(*key));
+                let mut modifiers = *modifiers;
+                modifiers.mac_cmd |= self.keys_down.contains(&egui::Key::SuperLeft)
+                    || self.keys_down.contains(&egui::Key::SuperRight);
+                let Some(ks) = Keystroke::from_event(*key, modifiers) else {
                     return false;
                 };
-                // Key-down listeners first: settings capture, the tree, palette typing.
+                if repeat
+                    && (ks.key == "escape"
+                        || self.settings.as_ref().is_some_and(|s| s.capture.is_some()))
+                {
+                    return true;
+                }
+                // Settings capture and local popovers precede viewer navigation.
                 if self.settings_key_down(&ks) {
                     return true;
+                }
+                if self.gallery
+                    && self.settings.is_none()
+                    && self.palette.is_none()
+                    && !ks.ctrl
+                    && !ks.alt
+                    && !ks.platform
+                    && egui::Popup::is_id_open(&self.ctx, render::tile_size_popup_id())
+                {
+                    match ks.key.as_str() {
+                        "escape" | "tab" => {
+                            let trigger = self.tile_size_trigger;
+                            self.close_tile_size();
+                            if let Some(id) = trigger {
+                                self.ctx.memory_mut(|m| m.request_focus(id));
+                            }
+                            return true;
+                        }
+                        "left" | "right" | "enter" | "space" | "home" | "end" if !ks.shift => {
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
+                if !ks.ctrl
+                    && !ks.alt
+                    && !ks.platform
+                    && let Some(focus) = &mut self.controls
+                {
+                    match ks.key.as_str() {
+                        "tab" => {
+                            let count = focus.buttons.len();
+                            if count != 0 {
+                                focus.index = if ks.shift {
+                                    (focus.index + count - 1) % count
+                                } else {
+                                    (focus.index + 1) % count
+                                };
+                                let id = focus.buttons[focus.index];
+                                self.ctx.memory_mut(|m| m.request_focus(id));
+                            }
+                            return true;
+                        }
+                        "enter" | "space" if !ks.shift => return false,
+                        _ => {}
+                    }
+                }
+                if ks.key == "escape"
+                    && !ks.shift
+                    && !ks.ctrl
+                    && !ks.alt
+                    && !ks.platform
+                    && self.palette.as_ref().is_some_and(|search| search.composing)
+                {
+                    return false;
                 }
                 if self.tree_key_down(&ks) {
                     return true;
                 }
                 let cx = self.key_context();
-                match self.matcher.press(&self.keymap, cx, ks, now) {
+                match self.matcher.press(&self.keymap, cx, ks, now, repeat) {
                     Outcome::Actions(actions) => {
                         for a in actions {
                             self.run(a);
@@ -2272,61 +2578,54 @@ impl Viewer {
                         true
                     }
                     Outcome::Pending => true,
-                    // Settings: unbound keys drive the dialog's own widgets.
-                    Outcome::Unbound => {
-                        cx == keys::Context::Palette && key_types_text(*key, *modifiers)
-                    }
+                    Outcome::Unbound => false,
                 }
             }
-            egui::Event::Text(t) if self.palette.is_some() && self.settings.is_none() => {
-                if let Some(p) = &mut self.palette
-                    && !t.chars().any(char::is_control)
-                {
-                    p.query.push_str(t);
-                    p.sel = 0;
-                    p.reveal = true;
-                    self.refresh_palette();
+            egui::Event::Ime(event) if let Some(search) = &mut self.palette => {
+                match event {
+                    egui::ImeEvent::Preedit { text, .. } => search.composing = !text.is_empty(),
+                    egui::ImeEvent::Commit(_) => search.composing = false,
+                    _ => {}
                 }
-                true
+                false
             }
-            // Typed text only feeds the palette; egui never needs it here otherwise.
-            egui::Event::Text(_) => self.settings.is_none(),
+            egui::Event::Text(_) => self.palette.is_none() && self.settings.is_none(),
             _ => false,
         }
     }
 
     // ------------------------------------------------------------ theme
 
-    fn reload_theme_sync(&mut self, faces: Option<Faces>) {
-        let font = font::resolve(&self.cfg.theme, self.gnome_font.as_deref());
-        let (p, dark) = core_palette::resolve(&self.cfg.theme, self.system_dark, self.accent);
-        self.apply_theme(font, faces, p.into(), dark);
-    }
-
     fn reload_theme(&mut self) {
-        // Cloned to move into the decode pool so file I/O stays off the UI thread.
-        let theme_cfg = self.cfg.theme.clone();
+        self.theme_revision += 1;
+        let revision = self.theme_revision;
+        let cfg = self.cfg.clone();
+        // Portal font names are owned by the viewer and can change while the job runs.
         let gnome_font = self.gnome_font.clone();
         let (accent, system_dark) = (self.accent, self.system_dark);
         let loaded = self.faces.clone();
         let tx = self.tx.clone();
         self.pool.spawn(move || {
-            let font = font::resolve(&theme_cfg, gnome_font.as_deref());
-            let faces = match &font.family {
-                Some(f) if loaded.as_ref().is_some_and(|l| &l.family == f) => loaded,
-                family => theme::find_faces(family.as_deref()),
-            };
-            let (palette, dark) = core_palette::resolve(&theme_cfg, system_dark, accent);
-            tx.send(Msg::ThemeResolved {
-                font,
-                faces,
-                palette: palette.into(),
-                dark,
-            });
+            let theme = ResolvedTheme::resolve(
+                &cfg.theme,
+                gnome_font.as_deref(),
+                system_dark,
+                accent,
+                loaded,
+            );
+            tx.send(Msg::ThemeResolved { revision, theme });
         });
     }
 
-    fn apply_theme(&mut self, font: font::UiFont, faces: Option<Faces>, p: Palette, dark: bool) {
+    fn apply_theme(
+        &mut self,
+        ResolvedTheme {
+            font,
+            faces,
+            palette,
+            dark,
+        }: ResolvedTheme,
+    ) {
         if self.font != font || self.faces != faces {
             log::info!("UI font: {:?}", font.family.as_deref().unwrap_or("default"));
             theme::install_fonts(&self.ctx, faces.as_ref());
@@ -2335,12 +2634,12 @@ impl Viewer {
             self.gallery_labels.2.clear();
         }
         // Appearance and file-watch events repeat; only repaint and log on a real change.
-        if self.title.is_empty() || self.pal != p || self.dark != dark {
+        if self.pal != palette || self.dark != dark {
             if !self.title.is_empty() {
                 log::info!("theme applied ({})", if dark { "dark" } else { "light" });
             }
-            theme::apply(&self.ctx, &p, dark);
-            self.pal = p;
+            theme::apply(&self.ctx, &palette, dark);
+            self.pal = palette;
             self.dark = dark;
         }
     }
@@ -2349,12 +2648,6 @@ impl Viewer {
     pub fn wants_quit(&self) -> bool {
         self.quit
     }
-}
-
-/// Keys that type into the palette query (their `Text` event follows).
-fn key_types_text(key: egui::Key, m: egui::Modifiers) -> bool {
-    !m.ctrl && !m.alt && !m.mac_cmd && keys::key_name(key).is_some_and(|k| k.chars().count() == 1)
-        || key == egui::Key::Space
 }
 
 /// How long frame `i` stays up (see [`rapidimg_core::ui::frame_delay_ms`]).
@@ -2511,6 +2804,573 @@ fn corner_uvs(rot: u8, flip_h: bool, flip_v: bool) -> [Pos2; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drive the real viewer and inspect its egui output without a desktop window or a
+    /// compositor. No startup watchers or portal listeners are needed for these scenarios.
+    pub(super) struct Gui {
+        pub(super) viewer: Viewer,
+        ctx: egui::Context,
+        size: Vec2,
+    }
+
+    impl Gui {
+        pub(super) fn new(size: Vec2, gallery: bool) -> Self {
+            let ctx = egui::Context::default();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let default_theme = config::Theme {
+                source: "gnome".into(),
+                ..Default::default()
+            };
+            let (palette, dark) = core_palette::resolve(&default_theme, true, None);
+            let initial = ResolvedTheme {
+                font: font::UiFont::default(),
+                faces: None,
+                palette: palette.into(),
+                dark,
+            };
+            let viewer = Viewer::new_state(
+                &ctx,
+                Arc::new(Config::default()),
+                Arc::new(pool),
+                gallery,
+                initial,
+            );
+            ctx.enable_accesskit();
+            Self { viewer, ctx, size }
+        }
+
+        pub(super) fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                events,
+                ..Default::default()
+            };
+            self.viewer.filter_input(&mut input);
+            let mut out = self.ctx.run_ui(input, |ui| self.viewer.frame(ui));
+            // The harness inspects layout and accessibility, not GPU textures.
+            out.textures_delta.clear();
+            out
+        }
+
+        pub(super) fn tap(&mut self, key: egui::Key) -> egui::FullOutput {
+            self.frame(vec![key_event(key, true), key_event(key, false)])
+        }
+
+        pub(super) fn click(&mut self, pos: Pos2) -> egui::FullOutput {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }])
+        }
+
+        pub(super) fn control(out: &egui::FullOutput, label: &str) -> Pos2 {
+            let bounds = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.label() == Some(label))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap_or_else(|| panic!("control not rendered: {label}"));
+            pos2(
+                ((bounds.x0 + bounds.x1) / 2.) as f32,
+                ((bounds.y0 + bounds.y1) / 2.) as f32,
+            )
+        }
+    }
+
+    fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn display_size_edit(size: DisplaySize) -> Edit {
+        (
+            vec!["view".into(), "default_size".into()],
+            config::item(&size),
+        )
+    }
+
+    #[test]
+    fn preference_reload_cannot_undo_a_newer_local_edit() {
+        let mut gui = Gui::new(vec2(800., 600.), false);
+        let (send, _requests) = channel();
+        gui.viewer.preference_tx = Some(send);
+        gui.viewer.watching_config = true;
+        gui.viewer
+            .save(vec![display_size_edit(DisplaySize::FitWidth)], |c| {
+                c.view.default_size = DisplaySize::FitWidth;
+            });
+        let mut first_snapshot = (*gui.viewer.cfg).clone();
+        let first_revision = gui.viewer.preference_revision;
+        gui.viewer
+            .save(vec![display_size_edit(DisplaySize::FitHeight)], |c| {
+                c.view.default_size = DisplaySize::FitHeight;
+            });
+        for outcome in [
+            PreferenceOutcome::Reloaded(Ok(first_snapshot.clone())),
+            PreferenceOutcome::Saved(Ok(first_snapshot.clone())),
+            PreferenceOutcome::SaveFailed,
+        ] {
+            gui.viewer.on_msg(Msg::Preferences {
+                revision: first_revision,
+                outcome,
+            });
+            assert_eq!(gui.viewer.mode, ViewMode::Preset(DisplaySize::FitHeight));
+            assert!(gui.viewer.toast.is_none());
+        }
+        // A fresh read of the edited file can still apply an unrelated external key.
+        first_snapshot.view.default_size = DisplaySize::FitHeight;
+        first_snapshot.overlay.style = InfoStyle::Floating;
+        gui.viewer.on_msg(Msg::Preferences {
+            revision: gui.viewer.preference_revision,
+            outcome: PreferenceOutcome::Reloaded(Ok(first_snapshot)),
+        });
+        assert_eq!(gui.viewer.cfg.overlay.style, InfoStyle::Floating);
+    }
+
+    #[test]
+    fn preference_worker_preserves_the_newest_choices_after_close() {
+        assert_preference_recovery(Some(DisplaySize::FitHeight));
+    }
+
+    #[test]
+    fn preference_worker_retries_unsaved_choices_when_the_file_is_repaired() {
+        assert_preference_recovery(None);
+    }
+
+    fn assert_preference_recovery(newer: Option<DisplaySize>) {
+        use std::cell::RefCell;
+        let (send, requests) = channel();
+        send.send(PreferenceRequest {
+            revision: 1,
+            edits: vec![
+                display_size_edit(DisplaySize::FitWidth),
+                (
+                    vec!["general".into(), "borderless".into()],
+                    config::item(&true),
+                ),
+            ],
+        })
+        .unwrap();
+        let viewer_sender = RefCell::new(Some(send));
+        let disk = RefCell::new(Config::default());
+        let mut saved = None;
+        run_preferences(
+            requests,
+            || Ok(disk.borrow().clone()),
+            |edits| {
+                if let Some(send) = viewer_sender.borrow_mut().take() {
+                    // The editor repairs the file and changes an unrelated key.
+                    // An optional second UI edit is queued before the app closes.
+                    disk.borrow_mut().overlay.style = InfoStyle::Floating;
+                    send.send(PreferenceRequest {
+                        revision: 1,
+                        edits: Vec::new(),
+                    })
+                    .unwrap();
+                    if let Some(size) = newer {
+                        send.send(PreferenceRequest {
+                            revision: 2,
+                            edits: vec![display_size_edit(size)],
+                        })
+                        .unwrap();
+                    }
+                    anyhow::bail!("file was read-only");
+                }
+                let mut disk = disk.borrow_mut();
+                for (keys, value) in edits {
+                    let value = value.as_ref().unwrap();
+                    match (keys[0].as_str(), keys[1].as_str()) {
+                        ("general", "borderless") => {
+                            disk.general.borderless = value.as_bool().unwrap();
+                        }
+                        ("view", "default_size") => {
+                            disk.view.default_size = match value.as_str() {
+                                Some("fit_width") => DisplaySize::FitWidth,
+                                Some("fit_height") => DisplaySize::FitHeight,
+                                _ => panic!("unexpected display size: {value}"),
+                            };
+                        }
+                        _ => panic!("unexpected setting: {keys:?}"),
+                    }
+                }
+                Ok(())
+            },
+            |revision, outcome| match outcome {
+                PreferenceOutcome::Saved(Ok(config)) => saved = Some((revision, config)),
+                PreferenceOutcome::SaveFailed => assert_eq!(revision, 1),
+                _ => panic!("unexpected preference outcome"),
+            },
+        );
+        let (revision, saved) = saved.unwrap();
+        assert_eq!(revision, if newer.is_some() { 2 } else { 1 });
+        assert!(saved.general.borderless);
+        assert_eq!(
+            saved.view.default_size,
+            newer.unwrap_or(DisplaySize::FitWidth)
+        );
+        assert_eq!(saved.overlay.style, InfoStyle::Floating);
+    }
+
+    #[test]
+    fn theme_reload_discards_an_older_palette_and_font_result() {
+        let mut gui = Gui::new(vec2(800., 600.), false);
+        gui.viewer.theme_revision = 2;
+        let resolved = |mode, font_size| {
+            let cfg = config::Theme {
+                source: "gnome".into(),
+                font: "system".into(),
+                font_size,
+                mode,
+                ..Default::default()
+            };
+            let (palette, dark) = core_palette::resolve(&cfg, true, None);
+            ResolvedTheme {
+                font: font::resolve(&cfg, None),
+                faces: None,
+                palette: palette.into(),
+                dark,
+            }
+        };
+        let latest = resolved(config::ThemeMode::Light, 16.);
+        let (palette, font) = (latest.palette, latest.font.clone());
+        gui.viewer.on_msg(Msg::ThemeResolved {
+            revision: 2,
+            theme: latest,
+        });
+        gui.viewer.on_msg(Msg::ThemeResolved {
+            revision: 1,
+            theme: resolved(config::ThemeMode::Dark, 20.),
+        });
+        assert!(!gui.viewer.dark);
+        assert_eq!(gui.viewer.pal, palette);
+        assert_eq!(gui.viewer.font, font);
+    }
+
+    fn listing(count: usize) -> Arc<Vec<MediaEntry>> {
+        Arc::new(
+            (0..count)
+                .map(|i| MediaEntry {
+                    name: format!("{i:04}.png"),
+                    size: 0,
+                    modified: None,
+                    created: None,
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn g_returns_to_gallery_and_holding_it_does_not_undo_the_toggle() {
+        let mut gui = Gui::new(vec2(800., 600.), true);
+        gui.tap(egui::Key::Enter);
+        assert!(!gui.viewer.gallery);
+        gui.frame(vec![
+            key_event(egui::Key::G, true),
+            key_event(egui::Key::G, true),
+        ]);
+        let deadline = gui.viewer.matcher.deadline().unwrap();
+        gui.viewer.tick(deadline);
+        assert!(gui.viewer.gallery);
+        gui.frame(vec![
+            key_event(egui::Key::G, true),
+            key_event(egui::Key::G, false),
+        ]);
+        assert!(gui.viewer.gallery);
+        assert!(gui.viewer.matcher.deadline().is_none());
+        gui.tap(egui::Key::G);
+        gui.viewer.tick(gui.viewer.matcher.deadline().unwrap());
+        assert!(!gui.viewer.gallery);
+    }
+
+    #[test]
+    fn gallery_reveals_the_selected_card_far_down_the_grid() {
+        let mut gui = Gui::new(vec2(480., 260.), true);
+        gui.viewer.entries = listing(800);
+        gui.tap(egui::Key::End);
+        let out = gui.frame(vec![]);
+        let selected = Gui::control(&out, "0799.png");
+        assert!(selected.y > 60. && selected.y < 260., "{selected:?}");
+    }
+
+    #[test]
+    fn card_size_popup_keeps_gallery_navigation_out() {
+        let mut gui = Gui::new(vec2(800., 600.), true);
+        // At maximum, Right must stay in the slider without a change to save.
+        Arc::make_mut(&mut gui.viewer.cfg).view.gallery_tile_size = *config::TILE_SIZES.end();
+        gui.viewer.entries = listing(2);
+        let out = gui.frame(vec![]);
+        gui.click(Gui::control(&out, "Card size"));
+        gui.frame(vec![]);
+        assert!(egui::Popup::is_id_open(
+            &gui.ctx,
+            render::tile_size_popup_id()
+        ));
+        gui.tap(egui::Key::ArrowRight);
+        assert_eq!(gui.viewer.index, 0);
+        gui.tap(egui::Key::Escape);
+        assert!(gui.viewer.gallery);
+        assert!(!egui::Popup::is_id_open(
+            &gui.ctx,
+            render::tile_size_popup_id()
+        ));
+        gui.tap(egui::Key::ArrowRight);
+        assert_eq!(gui.viewer.index, 1);
+    }
+
+    #[test]
+    fn compact_toolbar_wraps_actions_in_groups_and_jump_close_keeps_the_image() {
+        let mut gui = Gui::new(vec2(320., 240.), false);
+        gui.viewer.entries = listing(2);
+        gui.viewer.run("toggle_pill");
+        gui.frame(vec![]);
+        let out = gui.frame(vec![]);
+        let zoom = Gui::control(&out, "Zoom out");
+        assert_eq!(zoom.y, Gui::control(&out, "Zoom in").y);
+        let gallery = Gui::control(&out, "Gallery");
+        assert!(gallery.y > zoom.y);
+        assert_eq!(
+            gallery.y,
+            Gui::control(&out, "Toolbar: show on mouse movement").y
+        );
+
+        gui.viewer.open_palette();
+        gui.frame(vec![]);
+        gui.frame(vec![]);
+        gui.tap(egui::Key::ArrowDown);
+        gui.tap(egui::Key::Tab);
+        gui.tap(egui::Key::Enter);
+        assert!(gui.viewer.palette.is_none());
+        assert_eq!(gui.viewer.index, 0);
+    }
+
+    #[test]
+    fn keyboard_controls_open_card_size_and_skip_unavailable_folders() {
+        let mut gui = Gui::new(vec2(320., 240.), true);
+        let out = gui.frame(vec![]);
+        gui.click(Gui::control(&out, "Widen the gallery to show folders"));
+        assert!(gui.viewer.tree.open);
+        gui.tap(egui::Key::F10);
+        gui.frame(vec![]);
+        gui.tap(egui::Key::Enter);
+        gui.frame(vec![]);
+        assert!(egui::Popup::is_id_open(
+            &gui.ctx,
+            render::tile_size_popup_id()
+        ));
+        gui.tap(egui::Key::Escape);
+        assert!(!egui::Popup::is_id_open(
+            &gui.ctx,
+            render::tile_size_popup_id()
+        ));
+        gui.tap(egui::Key::Escape);
+        assert!(gui.viewer.gallery);
+        gui.size = vec2(800., 600.);
+        let out = gui.frame(vec![]);
+        Gui::control(&out, "Hide folders");
+        gui.tap(egui::Key::Tab);
+        assert!(!gui.viewer.gallery);
+    }
+
+    #[test]
+    fn keyboard_controls_reach_the_information_header() {
+        let mut gui = Gui::new(vec2(800., 600.), false);
+        gui.viewer.entries = listing(1);
+        gui.viewer.show_info = true;
+        gui.tap(egui::Key::F10);
+        gui.frame(vec![]);
+        let shift_tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: Some(egui::Key::Tab),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        gui.frame(vec![shift_tab, key_event(egui::Key::Enter, true)]);
+        assert!(!gui.viewer.show_info);
+        assert!(!gui.viewer.quit);
+    }
+
+    #[test]
+    fn jump_editor_replaces_pasted_text_and_opens_only_the_current_match() {
+        let mut gui = Gui::new(vec2(800., 600.), false);
+        gui.viewer.entries = listing(2_000);
+        gui.viewer.open_palette();
+        gui.frame(vec![]);
+        gui.frame(vec![]);
+        // Hold the ranking worker to check that editing and Enter never use stale hits.
+        let (release, wait) = channel();
+        gui.viewer.pool.spawn(move || {
+            wait.recv().unwrap();
+        });
+        gui.frame(vec![egui::Event::Paste("1987".into())]);
+        gui.tap(egui::Key::Backspace);
+        gui.frame(vec![egui::Event::Text("8".into())]);
+        gui.tap(egui::Key::Enter);
+        assert!(gui.viewer.palette.is_some());
+        assert_eq!(gui.viewer.index, 0);
+        release.send(()).unwrap();
+        while gui.viewer.search_busy {
+            let msg = gui.viewer.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            gui.viewer.on_msg(msg);
+        }
+        gui.frame(vec![]);
+        gui.tap(egui::Key::Enter);
+        assert!(gui.viewer.palette.is_none());
+        assert_eq!(gui.viewer.index, 1988);
+    }
+
+    #[test]
+    fn jump_editor_keeps_ime_confirmation_separate_from_result_activation() {
+        let mut gui = Gui::new(vec2(800., 600.), false);
+        let entries = Arc::make_mut(&mut gui.viewer.entries);
+        entries.push(MediaEntry {
+            name: "photo.png".into(),
+            size: 0,
+            modified: None,
+            created: None,
+        });
+        entries.push(MediaEntry {
+            name: "写真🌄.png".into(),
+            size: 0,
+            modified: None,
+            created: None,
+        });
+        gui.viewer.open_palette();
+        gui.frame(vec![]);
+        gui.frame(vec![]);
+        gui.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "しゃしん".into(),
+            active_range_chars: None,
+        })]);
+        gui.frame(vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("写真".into())),
+            key_event(egui::Key::Enter, true),
+            key_event(egui::Key::Enter, false),
+        ]);
+        assert!(gui.viewer.palette.is_some());
+        while gui.viewer.search_busy {
+            let msg = gui.viewer.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            gui.viewer.on_msg(msg);
+        }
+        gui.tap(egui::Key::Enter);
+        assert!(gui.viewer.palette.is_none());
+        assert_eq!(gui.viewer.index, 1);
+    }
+
+    #[test]
+    fn motion_changes_update_scroll_and_overlay_animation_without_restart() {
+        let mut gui = Gui::new(vec2(800., 600.), false);
+        gui.viewer.on_msg(Msg::Portal(Portal::ReducedMotion(true)));
+        let style = gui.ctx.global_style();
+        assert_eq!(style.animation_time, 0.);
+        assert_eq!(style.scroll_animation, egui::style::ScrollAnimation::none());
+        gui.viewer.on_msg(Msg::Portal(Portal::ReducedMotion(false)));
+        let style = gui.ctx.global_style();
+        assert!(style.animation_time > 0.);
+        assert_eq!(
+            style.scroll_animation,
+            egui::style::ScrollAnimation::default()
+        );
+    }
+
+    #[test]
+    fn floating_information_drag_keeps_the_initial_and_final_motion() {
+        let mut gui = Gui::new(vec2(800., 600.), false);
+        gui.viewer.entries = listing(1);
+        Arc::make_mut(&mut gui.viewer.cfg).overlay.style = InfoStyle::Floating;
+        gui.viewer.show_info = true;
+        gui.frame(vec![]);
+        let out = gui.frame(vec![]);
+        let original_close = Gui::control(&out, "Close information");
+        let id = egui::Id::unique("info-floating");
+        let original = gui.ctx.read_response(id).unwrap().rect.min;
+        let start = original + vec2(48., 22.);
+        let end = start + vec2(-100., 40.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        gui.frame(vec![egui::Event::PointerMoved(start)]);
+        gui.frame(vec![button(start, true)]);
+        gui.frame(vec![egui::Event::PointerMoved(start + (end - start) * 0.5)]);
+        gui.frame(vec![egui::Event::PointerMoved(end), button(end, false)]);
+        let out = gui.frame(vec![]);
+        let moved_close = Gui::control(&out, "Close information");
+        assert_eq!(moved_close - original_close, end - start);
+    }
+
+    #[test]
+    fn information_header_aligns_its_actions_and_keeps_metadata_below() {
+        for (size, style, action) in [
+            (vec2(320., 240.), InfoStyle::Panel, "Float information"),
+            (vec2(800., 600.), InfoStyle::Floating, "Dock information"),
+        ] {
+            let mut gui = Gui::new(size, false);
+            gui.viewer.entries = listing(1);
+            let cfg = Arc::make_mut(&mut gui.viewer.cfg);
+            cfg.overlay.style = style;
+            cfg.overlay.landscape_position = DockSide::Top;
+            gui.viewer.show_info = true;
+            gui.frame(vec![]);
+            let out = gui.frame(vec![]);
+            let text_rect = |label| {
+                out.shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some(Rect::from_min_size(text.pos, text.galley.size()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("text not rendered: {label}"))
+            };
+            let heading = text_rect("Information");
+            let file = text_rect("0000.png");
+            let toggle = Gui::control(&out, action);
+            let close = Gui::control(&out, "Close information");
+            assert!((heading.center().y - toggle.y).abs() <= 1.);
+            assert_eq!(toggle.y, close.y);
+            assert!(heading.right() < toggle.x - 18. && toggle.x + 36. <= close.x);
+            assert_eq!(heading.left(), file.left());
+            assert!(file.top() > close.y + 20.);
+            assert!(
+                file.bottom()
+                    <= gui
+                        .viewer
+                        .workspace()
+                        .dock
+                        .map_or(size.y, |dock| dock.bottom())
+            );
+            gui.click(close);
+            assert!(!gui.viewer.info_visible());
+        }
+    }
 
     #[test]
     fn info_pane_stays_outside_the_media_region() {

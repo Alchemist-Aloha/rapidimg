@@ -1,6 +1,6 @@
 [package]
 name = "rapidimg"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Wayland-only, GPU-accelerated image viewer with archive, RAW and HEIF support"
 license = "MIT"
@@ -30,9 +30,12 @@ libavif = ["rapidimg-core/libavif"]
 
 [dependencies]
 rapidimg-core = { path = "crates/core" }
-# Text and AccessKit; no X11 or clipboard. `system_fonts`: glyphs the UI font lacks (e.g. ↑)
+# Text and AccessKit; no X11. `system_fonts`: glyphs the UI font lacks (e.g. ↑)
 # come from system fonts through fontconfig (dlopened), as under GPUI.
 eframe = { version = "0.38", default-features = false, features = ["wayland", "default_fonts", "accesskit", "system_fonts"] }
+# Keep native clipboard transfers Wayland-only and off the UI thread.
+raw-window-handle = "0.6"
+smithay-clipboard = "0.7.3"
 rayon = "1.12"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }

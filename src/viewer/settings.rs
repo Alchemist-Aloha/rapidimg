@@ -7,8 +7,8 @@ use crate::material::{self, Emphasis, Icon};
 use crate::theme::GpuiText;
 use crate::theme::{Palette, Type, Weight};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, RichText, Sense,
-    Stroke, Ui, UiBuilder, pos2, vec2,
+    self, Align, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, RichText, Sense, Stroke,
+    Ui, UiBuilder, pos2, vec2,
 };
 use rapidimg_core::config::{
     self, Boundary, Config, InfoStyle, LaunchView, MemoryAggressiveness, OverlayTrigger,
@@ -54,11 +54,25 @@ pub(super) struct SettingsState {
     pub(super) capture: Option<(&'static str, Id)>,
     /// Focus to move on the next frame (a widget must exist to take focus).
     focus: Option<Id>,
+    pub(super) rail_focus_visible: bool,
+    menu: Option<MenuFocus>,
 }
 
 fn rail_id(page: Page) -> Id {
     Id::unique(("settings-destination", page as usize))
 }
+
+#[derive(Clone, Copy)]
+struct MenuFocus {
+    popup: Id,
+    trigger: Id,
+}
+
+const MENU_LEADING: f32 = 32.;
+const MENU_TRAILING: f32 = 12.;
+const MENU_MARGIN: i8 = 4;
+const TRIGGER_PADDING: f32 = 52.; // Leading inset, label-to-caret gap, caret, trailing inset.
+const FORM_COLUMN_GAP: f32 = 12.;
 
 /// A settings write: the file edit plus how to apply it to the config.
 type Pick = (config::Edit, Box<dyn FnOnce(&mut Config)>);
@@ -66,33 +80,46 @@ type Pick = (config::Edit, Box<dyn FnOnce(&mut Config)>);
 struct Form<'a> {
     p: &'a Palette,
     t: Type,
-    compact: bool,
     width: f32,
     picks: Vec<Pick>,
     icons: &'a mut material::Icons,
+    menu: Option<MenuFocus>,
 }
 
 impl Form<'_> {
     /// Label and control side by side, or stacked when the window is narrow.
-    fn row(&mut self, ui: &mut Ui, title: &str, control: impl FnOnce(&mut Self, &mut Ui)) {
+    fn row(&mut self, ui: &mut Ui, title: &str, control: impl FnOnce(&mut Self, &mut Ui, bool)) {
+        let font = self.t.sm();
+        // Leave enough room for a useful value column before attempting a two-column row.
+        let stacked = self.width < 20. * self.t.rem
+            || ui.fonts_mut(|f| {
+                f.layout_no_wrap(title.into(), font.clone(), Color32::PLACEHOLDER)
+                    .size()
+                    .x
+            }) + FORM_COLUMN_GAP
+                > self.width * 0.4;
+        let height = (self.t.line(&font) + 8.).max(48.);
         let label = |ui: &mut Ui, f: &Self| {
-            ui.label(RichText::new(title).gpui(f.t.sm()).color(f.p.on_surface));
+            ui.label(RichText::new(title).gpui(font).color(f.p.on_surface));
         };
-        if self.compact {
+        if stacked {
             ui.vertical(|ui| {
                 ui.add_space(4.);
                 label(ui, self);
-                control(self, ui);
+                control(self, ui, stacked);
                 ui.add_space(4.);
             });
         } else {
             ui.allocate_ui_with_layout(
-                vec2(self.width, 48.),
+                vec2(self.width, height),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.set_min_height(48.);
+                    ui.set_min_height(height);
                     label(ui, self);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| control(self, ui));
+                    ui.add_space(FORM_COLUMN_GAP);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        control(self, ui, stacked);
+                    });
                 },
             );
         }
@@ -111,45 +138,103 @@ impl Form<'_> {
         set: fn(&mut Config, T),
     ) {
         // A value typed into the file that the menu doesn't offer.
-        let current = opts.iter().find(|o| o.0 == cur).map_or("Custom", |o| o.1);
-        self.row(ui, title, |f, ui| {
-            let resp = dropdown(ui, f.icons, current, f.t, f.p, f.width * 0.6);
-            let resp = resp.on_hover_text(format!("{title}: {current}"));
-            let p = *f.p;
-            let t = f.t;
-            let align = if f.compact {
+        let checked = opts.iter().position(|o| o.0 == cur);
+        let current = checked.map_or("Custom", |i| opts[i].1);
+        self.row(ui, title, |f, ui, stacked| {
+            let max_w = if stacked { f.width } else { f.width * 0.6 };
+            let trigger = Id::unique(("settings-choice", path));
+            let resp = dropdown(ui, trigger, f.icons, current, f.t, f.p, max_w);
+            let label = format!("{title}: {current}");
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &label));
+            if resp.gained_focus() {
+                resp.scroll_to_me(None);
+            }
+            let resp = resp.on_hover_text(RichText::new(label).gpui(f.t.xs()));
+            let popup = egui::Popup::menu(&resp).align(if stacked {
                 egui::RectAlign::BOTTOM_START
             } else {
                 egui::RectAlign::BOTTOM_END
-            };
+            });
+            if !popup.is_open() && !resp.clicked() {
+                return;
+            }
+            if resp.clicked() && !popup.is_open() {
+                resp.request_focus();
+            }
+            let popup_id = egui::Popup::default_response_id(&resp);
+            let p = *f.p;
+            let font = f.t.sm();
+            let screen = ui.ctx().content_rect();
+            let width = ui.fonts_mut(|fonts| {
+                opts.iter()
+                    .map(|(_, label)| {
+                        fonts
+                            .layout_no_wrap((*label).into(), font.clone(), Color32::PLACEHOLDER)
+                            .size()
+                            .x
+                    })
+                    .fold(0., f32::max)
+            }) + MENU_LEADING
+                + MENU_TRAILING;
+            let width = width.ceil().min(screen.width() - 24.);
+            let height =
+                (screen.bottom() - resp.rect.bottom()).max(resp.rect.top() - screen.top()) - 16.;
             let mut picked = None;
-            egui::Popup::menu(&resp)
-                .align(align)
+            popup
+                .width(width + 2. * f32::from(MENU_MARGIN) + 2.)
+                .gap(4.)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .frame(
                     Frame::new()
                         .fill(p.surface_container)
                         .stroke(Stroke::new(1., p.outline_variant))
                         .corner_radius(CornerRadius::same(12))
                         .shadow(material::shadow_md())
-                        .inner_margin(Margin::same(4)),
+                        .inner_margin(Margin::same(MENU_MARGIN)),
                 )
                 .show(|ui| {
-                    ui.set_min_width(200.);
-                    for &(val, label) in opts {
-                        if menu_item(ui, f.icons, label, val == cur, t, &p).clicked() {
-                            picked = Some(val);
-                            ui.close();
-                        }
-                    }
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    egui::ScrollArea::vertical()
+                        .max_height(height)
+                        .show(ui, |ui| {
+                            for (i, &(val, label)) in opts.iter().enumerate() {
+                                let r = menu_item(
+                                    ui,
+                                    f.icons,
+                                    label,
+                                    checked == Some(i),
+                                    &font,
+                                    &p,
+                                    width,
+                                );
+                                if r.gained_focus() {
+                                    r.scroll_to_me(None);
+                                }
+                                if r.clicked() {
+                                    picked = Some(val);
+                                    ui.close();
+                                }
+                            }
+                        });
                 });
+            if egui::Popup::is_id_open(ui.ctx(), popup_id) {
+                f.menu = Some(MenuFocus {
+                    popup: popup_id,
+                    trigger,
+                });
+            }
             if let Some(val) = picked {
-                f.picks.push((
-                    (
-                        vec![path[0].to_string(), path[1].to_string()],
-                        config::item(&val),
-                    ),
-                    Box::new(move |c| set(c, val)),
-                ));
+                resp.request_focus();
+                if val != cur {
+                    f.picks.push((
+                        (
+                            vec![path[0].to_string(), path[1].to_string()],
+                            config::item(&val),
+                        ),
+                        Box::new(move |c| set(c, val)),
+                    ));
+                }
             }
         });
     }
@@ -171,6 +256,7 @@ impl Form<'_> {
 /// An outlined menu button: the current choice and a caret.
 fn dropdown(
     ui: &mut Ui,
+    id: Id,
     icons: &mut material::Icons,
     text: &str,
     t: Type,
@@ -179,12 +265,16 @@ fn dropdown(
 ) -> egui::Response {
     let font = t.font(0.875, Weight::Medium);
     let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, p.on_surface_variant);
-    job.wrap.max_width = (max_w - 56.).max(40.);
+    job.wrap.max_width = max_w - TRIGGER_PADDING;
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = ui.fonts_mut(|f| f.layout_job(job));
-    let size = vec2(galley.size().x + 16. + 8. + 16. + 12., 40.);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let size = vec2(
+        galley.size().x + TRIGGER_PADDING,
+        material::control_height(galley.size().y),
+    );
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let resp = ui.interact(rect, id, Sense::click());
     let fill = if resp.is_pointer_button_down_on() {
         p.on_surface_variant.gamma_multiply(0.12)
     } else if resp.hovered() {
@@ -215,8 +305,6 @@ fn dropdown(
     let caret =
         egui::Rect::from_center_size(pos2(rect.right() - 20., rect.center().y), vec2(16., 16.));
     icons.paint(ui, Icon::ChevronDown, caret, 16., p.on_surface_variant);
-    let label = text.to_string();
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &label));
     resp
 }
 
@@ -226,12 +314,20 @@ fn menu_item(
     icons: &mut material::Icons,
     label: &str,
     checked: bool,
-    t: Type,
+    font: &egui::FontId,
     p: &Palette,
+    width: f32,
 ) -> egui::Response {
-    let h = 32.;
-    let (rect, resp) =
-        ui.allocate_exact_size(vec2(ui.available_width().max(200.), h), Sense::click());
+    let galley = ui.fonts_mut(|f| {
+        f.layout(
+            label.into(),
+            font.clone(),
+            Color32::PLACEHOLDER,
+            width - MENU_LEADING - MENU_TRAILING,
+        )
+    });
+    let height = (galley.size().y + 8.).max(32.);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let (bg, fg) = if resp.hovered() || resp.has_focus() {
         (p.hover, p.on_hover)
     } else {
@@ -240,14 +336,15 @@ fn menu_item(
     ui.painter().rect_filled(rect, 8., bg);
     if checked {
         let r =
-            egui::Rect::from_center_size(pos2(rect.left() + 18., rect.center().y), vec2(16., 16.));
+            egui::Rect::from_center_size(pos2(rect.left() + 16., rect.center().y), vec2(16., 16.));
         icons.paint(ui, Icon::Check, r, 16., fg);
     }
-    ui.painter().text(
-        pos2(rect.left() + 36., rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        t.sm(),
+    ui.painter().galley(
+        pos2(
+            rect.left() + MENU_LEADING,
+            rect.center().y - galley.size().y / 2.,
+        ),
+        galley,
         fg,
     );
     let l = label.to_string();
@@ -259,12 +356,17 @@ fn menu_item(
 
 impl Viewer {
     pub(super) fn open_settings(&mut self) {
+        self.matcher.reset();
+        self.leave_controls();
+        self.close_tile_size();
         self.palette = None;
         self.tree.focused = false;
         self.settings = Some(SettingsState {
             page: Page::default(),
             capture: None,
             focus: Some(rail_id(Page::default())),
+            rail_focus_visible: false,
+            menu: None,
         });
     }
 
@@ -296,6 +398,17 @@ impl Viewer {
             }
             return true;
         }
+        st.rail_focus_visible = true;
+        if !ks.ctrl
+            && !ks.alt
+            && !ks.platform
+            && (ks.key == "tab" || (ks.key == "escape" && !ks.shift))
+            && let Some(menu) = st.menu.take()
+        {
+            egui::Popup::close_id(&self.ctx, menu.popup);
+            st.focus = Some(menu.trigger);
+            return true;
+        }
         if ks.ctrl || ks.alt || ks.platform || ks.shift {
             return false;
         }
@@ -321,7 +434,8 @@ impl Viewer {
         let Some(st) = &mut self.settings else { return };
         // Keep asking until it sticks: a Modal's first frame is a disabled sizing pass, whose
         // widgets drop focus.
-        if let Some(id) = st.focus {
+        let requested_focus = st.focus;
+        if let Some(id) = requested_focus {
             if ctx.memory(|m| m.has_focus(id)) {
                 st.focus = None;
             } else {
@@ -330,11 +444,12 @@ impl Viewer {
         }
         let page = st.page;
         let capture = st.capture.map(|c| c.0);
+        let rail_focus_visible = st.rail_focus_visible;
         let compact = self.viewport.x < 600.;
         let pad = if compact { 8. } else { 24. };
         let w = 800f32.min(self.viewport.x - 2. * pad);
         let h = 640f32.min(self.viewport.y - 2. * pad);
-        let collapsed = self.settings_rail_collapsed;
+        let rail_preference = self.settings_rail_collapsed;
         let p = *p;
         let id = Id::unique("settings");
         let mut done = false;
@@ -343,6 +458,7 @@ impl Viewer {
         let mut picks: Vec<Pick> = Vec::new();
         let mut rebinds: Vec<(&'static str, Option<Vec<String>>)> = Vec::new();
         let mut start_capture = None;
+        let mut menu = None;
         let memory = self.memory;
         let cfg = self.cfg.clone();
         let icons = &mut self.icons;
@@ -359,8 +475,15 @@ impl Viewer {
                 ui.set_max_size(vec2(w, h));
                 ui.spacing_mut().item_spacing = vec2(0., 0.);
                 let full = ui.max_rect();
-                let header_h = 56.;
-                let footer_h = 32.;
+                let title_font = t.font(1.25, Weight::Medium);
+                let title_h = ui.fonts_mut(|f| f.row_height(&title_font));
+                let button_h = material::button_height(ui, t);
+                let header_h = title_h.max(button_h) + 16.;
+                let footer_h = t.line(&t.xs()) + 16.;
+                // Dock the save location only if the page can still fit a heading and a full
+                // stacked row, with enough room to show there is more content to scroll to.
+                let dock_footer =
+                    h - header_h - footer_h >= title_h + t.line(&t.sm()) + button_h + 40.;
                 // Header.
                 let header = egui::Rect::from_min_size(full.min, vec2(w, header_h));
                 let mut hui = ui.new_child(
@@ -368,50 +491,88 @@ impl Viewer {
                         .max_rect(header.shrink2(vec2(16., 8.)))
                         .layout(Layout::right_to_left(Align::Center)),
                 );
-                if material::button(&mut hui, "Done", t, &p, Emphasis::Filled).clicked() {
+                hui.set_clip_rect(hui.clip_rect().intersect(header));
+                if material::button_sized(
+                    &mut hui,
+                    "Done",
+                    t,
+                    &p,
+                    Emphasis::Filled,
+                    button_h,
+                    16.,
+                    None,
+                )
+                .clicked()
+                {
                     done = true;
                 }
                 hui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("Settings")
-                            .gpui(t.font(1.25, Weight::Medium))
-                            .color(p.on_surface),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Settings")
+                                .font(title_font.clone())
+                                .color(p.on_surface),
+                        )
+                        .truncate(),
                     );
                 });
                 // Body: rail | page.
                 let body = egui::Rect::from_min_max(
                     pos2(full.left(), header.bottom()),
-                    pos2(full.right(), full.bottom() - footer_h),
+                    pos2(
+                        full.right(),
+                        full.bottom() - if dock_footer { footer_h } else { 0. },
+                    ),
                 );
                 let stroke = Stroke::new(1., p.outline_variant);
                 ui.painter()
                     .line_segment([body.left_top(), body.right_top()], stroke);
                 ui.painter()
                     .line_segment([body.left_bottom(), body.right_bottom()], stroke);
-                let rail_w = if collapsed { 64. } else { 88. };
+                let side = if compact { 12_i8 } else { 24_i8 };
+                let scroll = egui::style::ScrollStyle::solid();
+                let scroll_w = scroll.allocated_width();
+                let natural_width = material::expanded_rail_width(
+                    ui,
+                    t,
+                    Page::ALL.into_iter().map(|pg| pg.destination().0),
+                );
+                // An expanded rail must leave enough width for large-text form controls.
+                // This layout fallback never changes the user's session preference.
+                let rail_gutter = 8. + scroll_w;
+                let form_gutter = 2. * f32::from(side) + scroll_w;
+                let can_expand =
+                    w - natural_width - rail_gutter - form_gutter >= (7.5 * t.rem).max(160.);
+                let expanded_width = (can_expand && !rail_preference).then_some(natural_width);
+                let rail_w = expanded_width.unwrap_or(56.) + rail_gutter;
                 let rail = egui::Rect::from_min_size(body.min, vec2(rail_w, body.height()));
                 let mut rui = ui.new_child(
                     UiBuilder::new()
                         .max_rect(rail)
                         .layout(Layout::top_down(Align::Center)),
                 );
-                rui.set_clip_rect(rail);
+                rui.set_clip_rect(rui.clip_rect().intersect(rail));
                 // GPUI: `pt_2` toggle row, then the `py_2` destination list, no gaps.
                 rui.spacing_mut().item_spacing.y = 0.;
                 rui.add_space(8.);
-                let (label, icon) = if collapsed {
-                    ("Expand navigation rail", Icon::PanelLeftOpen)
-                } else {
-                    ("Collapse navigation rail", Icon::PanelLeftClose)
-                };
-                if material::icon_button(&mut rui, icons, icon, label, &p, false).clicked() {
-                    toggle_rail = true;
+                // When expanded doesn't fit, use the space for destinations instead of a
+                // toggle that would have no effect. Destinations keep their names and tooltips.
+                if can_expand {
+                    let (label, icon) = if rail_preference {
+                        ("Expand navigation rail", Icon::PanelLeftOpen)
+                    } else {
+                        ("Collapse navigation rail", Icon::PanelLeftClose)
+                    };
+                    toggle_rail =
+                        material::icon_button(&mut rui, icons, icon, label, &p, false).clicked();
+                    rui.add_space(8.);
                 }
+                rui.spacing_mut().scroll = scroll;
                 egui::ScrollArea::vertical()
                     .id_salt("settings-destinations")
                     .auto_shrink([false, false])
+                    .animated(false)
                     .show(&mut rui, |ui| {
-                        ui.add_space(8.);
                         ui.spacing_mut().item_spacing.y = 0.;
                         ui.vertical_centered(|ui| {
                             for pg in Page::ALL {
@@ -425,48 +586,54 @@ impl Viewer {
                                     t,
                                     &p,
                                     pg == page,
-                                    collapsed,
+                                    expanded_width,
+                                    rail_focus_visible,
                                 );
                                 if resp.clicked() {
                                     select = Some(pg);
                                 }
-                                if resp.has_focus() {
-                                    resp.scroll_to_me(None);
+                                if rail_focus_visible
+                                    && (resp.gained_focus() || requested_focus == Some(resp.id))
+                                    && !resp.interact_rect.contains_rect(resp.rect)
+                                {
+                                    resp.scroll_to_me(Some(Align::Center));
                                 }
                             }
                         });
+                        ui.add_space(4.);
                     });
                 let page_rect = egui::Rect::from_min_max(pos2(rail.right(), body.top()), body.max);
                 ui.painter().rect_filled(page_rect, 0., p.surface_container);
-                let side = if compact { 12. } else { 24. };
                 let mut pui = ui.new_child(
                     UiBuilder::new()
-                        .max_rect(page_rect.shrink2(vec2(side, 0.)))
+                        .max_rect(page_rect)
                         .layout(Layout::top_down(Align::Min)),
                 );
-                pui.set_clip_rect(page_rect);
-                pui.add_space(12.);
-                pui.label(
-                    RichText::new(page.destination().0)
-                        .gpui(t.font(1.25, Weight::Medium))
-                        .color(p.on_surface),
-                );
-                pui.add_space(8.);
-                let form_w = page_rect.width() - 2. * side;
-                let mut f = Form {
-                    p: &p,
-                    t,
-                    compact,
-                    width: form_w,
-                    picks: Vec::new(),
-                    icons,
-                };
-                egui::ScrollArea::vertical()
+                pui.set_clip_rect(pui.clip_rect().intersect(page_rect));
+                pui.spacing_mut().scroll = scroll;
+                let output = egui::ScrollArea::vertical()
                     .id_salt(("settings-page", page as usize))
                     .auto_shrink([false, false])
+                    .content_margin(Margin::symmetric(side, 0))
                     .show(&mut pui, |ui| {
-                        ui.set_width(form_w);
+                        let width = ui.available_width();
+                        ui.set_width(width);
+                        let mut f = Form {
+                            p: &p,
+                            t,
+                            width,
+                            picks: Vec::new(),
+                            icons,
+                            menu: None,
+                        };
                         ui.spacing_mut().item_spacing.y = 0.;
+                        ui.add_space(12.);
+                        ui.label(
+                            RichText::new(page.destination().0)
+                                .font(title_font)
+                                .color(p.on_surface),
+                        );
+                        ui.add_space(8.);
                         match page {
                             Page::Viewing => viewing(&mut f, ui, &cfg),
                             Page::Performance => {
@@ -494,25 +661,26 @@ impl Viewer {
                             ),
                         }
                         ui.add_space(16.);
+                        if !dock_footer {
+                            saved_to(ui, t, &p);
+                            ui.add_space(12.);
+                        }
+                        (f.picks, f.menu)
                     });
-                picks = f.picks;
-                // Footer.
-                let footer = egui::Rect::from_min_max(pos2(full.left(), body.bottom()), full.max);
-                let mut fui = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(footer.shrink2(vec2(16., 8.)))
-                        .layout(Layout::left_to_right(Align::Center)),
-                );
-                fui.add(
-                    egui::Label::new(
-                        RichText::new(format!("Saved to {}", config::config_path().display()))
-                            .gpui(t.xs())
-                            .color(p.on_surface_variant),
-                    )
-                    .truncate(),
-                );
+                (picks, menu) = output.inner;
+                if dock_footer {
+                    let footer =
+                        egui::Rect::from_min_max(pos2(full.left(), body.bottom()), full.max);
+                    let mut fui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(footer.shrink2(vec2(16., 8.)))
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    saved_to(&mut fui, t, &p);
+                }
             });
         if let Some(st) = &mut self.settings {
+            st.menu = menu;
             if let Some(pg) = select {
                 st.capture = None;
                 st.page = pg;
@@ -537,6 +705,20 @@ impl Viewer {
             self.settings = None;
         }
     }
+}
+
+fn saved_to(ui: &mut Ui, t: Type, p: &Palette) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!(
+                "Settings file: {}",
+                config::config_path().display()
+            ))
+            .gpui(t.xs())
+            .color(p.on_surface_variant),
+        )
+        .truncate(),
+    );
 }
 
 fn viewing(f: &mut Form, ui: &mut Ui, c: &Config) {
@@ -749,6 +931,7 @@ fn shortcuts(
         "Select a binding, then press the new key. Reset restores the defaults.",
     );
     ui.add_space(8.);
+    let button_h = material::button_height(ui, f.t);
     for (n, &(name, _)) in DEFAULT_KEYS.iter().enumerate() {
         let capturing = capture == Some(name);
         let bound = keys_for(c, name).join("  ");
@@ -761,12 +944,19 @@ fn shortcuts(
         };
         let custom = c.keys.contains_key(name);
         let title = action_label(name);
-        f.row(ui, &title, |f, ui| {
+        f.row(ui, &title, |f, ui, stacked| {
             ui.push_id(("binding", n), |ui| {
                 let emphasis = if capturing {
                     Emphasis::Tonal
                 } else {
                     Emphasis::Outlined
+                };
+                let button_w = if stacked {
+                    f.width
+                } else if custom {
+                    f.width * 0.36 // Reserve the rest of the value column for Reset.
+                } else {
+                    f.width * 0.6
                 };
                 let b = material::button_sized(
                     ui,
@@ -774,22 +964,203 @@ fn shortcuts(
                     f.t,
                     f.p,
                     emphasis,
-                    40.,
+                    button_h,
                     16.,
-                    Some(f.width * 0.6),
+                    Some(button_w),
                 )
                 .on_hover_text(format!("{title}: {label}"));
+                if b.gained_focus() {
+                    b.scroll_to_me(None);
+                }
                 if b.clicked() {
                     *start_capture = Some((name, b.id));
                 }
                 if custom {
+                    if stacked {
+                        ui.add_space(4.);
+                    }
                     let r = material::button(ui, "Reset", f.t, f.p, Emphasis::Text)
                         .on_hover_text(format!("Reset {title}"));
+                    if r.gained_focus() {
+                        r.scroll_to_me(None);
+                    }
                     if r.clicked() {
                         rebinds.push((name, None));
                     }
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewer::tests::Gui;
+
+    #[test]
+    fn rail_focus_is_visible_for_keys_and_not_for_pointer_navigation() {
+        let mut gui = Gui::new(vec2(800., 600.), false);
+        gui.viewer.open_settings();
+        gui.frame(vec![]);
+        let out = gui.frame(vec![]);
+        let viewing = Gui::control(&out, "Viewing");
+        let ring = |out: &egui::FullOutput, center: egui::Pos2| {
+            out.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Rect(r)
+                    if r.stroke.width == 2. && r.rect.contains(center))
+            })
+        };
+        assert!(!ring(&out, viewing));
+        let out = gui.tap(egui::Key::ArrowDown);
+        let perf = Gui::control(&out, "Performance");
+        assert!(ring(&out, perf));
+        assert!(gui.viewer.settings.as_ref().unwrap().page == Page::Performance);
+        let out = gui.click(viewing);
+        assert!(!ring(&out, viewing));
+        assert!(gui.viewer.settings.as_ref().unwrap().page == Page::Viewing);
+    }
+
+    #[test]
+    fn option_menu_fits_its_labels_and_escape_closes_only_the_menu() {
+        for size in [vec2(1280., 840.), vec2(320., 240.)] {
+            let mut gui = Gui::new(size, false);
+            gui.viewer.open_settings();
+            gui.frame(vec![]);
+            let out = gui.frame(vec![]);
+            let trigger = Gui::control(&out, "Default size: Fit (no upscale)");
+            gui.click(trigger);
+            let out = gui.frame(vec![]);
+            let menu = gui.viewer.settings.as_ref().unwrap().menu.unwrap();
+            let ctx = &gui.viewer.ctx;
+            let rect = ctx.read_response(menu.popup).unwrap().rect;
+            assert!(rect.width() < 200., "{rect:?}");
+            assert!(ctx.content_rect().contains_rect(rect), "{rect:?}");
+            assert!(rect.contains(Gui::control(&out, "Fit (no upscale)")));
+            gui.tap(egui::Key::Escape);
+            assert!(gui.viewer.settings.as_ref().unwrap().menu.is_none());
+            assert!(gui.viewer.ctx.memory(|m| m.has_focus(menu.trigger)));
+            gui.tap(egui::Key::Enter);
+            gui.frame(vec![]);
+            gui.tap(egui::Key::ArrowDown);
+            let out = gui.frame(vec![]);
+            let axs = out.platform_output.accesskit_update.unwrap();
+            let focused = axs.nodes.iter().find(|(id, _)| *id == axs.focus).unwrap();
+            assert_eq!(focused.1.label(), Some("Fit (no upscale)"));
+            // The first menu option is already selected. Enter closes the menu
+            // and returns focus without writing the same value to disk.
+            gui.tap(egui::Key::Enter);
+            assert!(gui.viewer.settings.as_ref().unwrap().menu.is_none());
+            assert!(gui.viewer.ctx.memory(|m| m.has_focus(menu.trigger)));
+            gui.tap(egui::Key::Escape);
+            assert!(gui.viewer.settings.is_none());
+        }
+    }
+
+    fn visible_text(out: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
+        out.shapes.iter().find_map(|clipped| {
+            let egui::Shape::Text(shape) = &clipped.shape else {
+                return None;
+            };
+            let rect = shape.visual_bounding_rect();
+            (shape.galley.text() == text
+                && !shape.galley.elided
+                && clipped.clip_rect.contains_rect(rect))
+            .then_some(rect)
+        })
+    }
+
+    #[test]
+    fn settings_controls_remain_reachable_at_minimum_size_and_large_text() {
+        let size = vec2(320., 240.);
+        let screen = egui::Rect::from_min_size(pos2(0., 0.), size);
+        let mut gui = Gui::new(size, false);
+        gui.viewer.font.rem = Some(32.);
+        gui.viewer.open_settings();
+        gui.frame(vec![]);
+        let out = gui.frame(vec![]);
+        let title = visible_text(&out, "Settings").unwrap();
+        let done = visible_text(&out, "Done").unwrap();
+        assert!(screen.contains_rect(title));
+        assert!(screen.contains_rect(done));
+        assert!(title.right() < done.left());
+        assert!(visible_text(&out, "Performance").is_none());
+        assert!(screen.contains(Gui::control(&out, "Performance")));
+        let trigger = Gui::control(&out, "Default size: Fit (no upscale)");
+        assert!(trigger.y > visible_text(&out, "Default size").unwrap().bottom());
+
+        // The bottom preference has to scroll into view, then respond to a click.
+        gui.frame(vec![
+            egui::Event::PointerMoved(trigger),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Page,
+                delta: vec2(0., -6.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        for _ in 0..8 {
+            gui.frame(vec![]);
+        }
+        let out = gui.frame(vec![]);
+        let order = Gui::control(&out, "Order: Ascending");
+        assert!(screen.contains(order));
+        gui.click(order);
+        gui.frame(vec![]);
+        let menu = gui.viewer.settings.as_ref().unwrap().menu.unwrap();
+        let popup = gui.viewer.ctx.read_response(menu.popup).unwrap();
+        assert!(screen.contains_rect(popup.rect));
+        gui.tap(egui::Key::Escape);
+        assert!(gui.viewer.ctx.memory(|m| m.has_focus(menu.trigger)));
+
+        let viewing = gui
+            .viewer
+            .ctx
+            .read_response(rail_id(Page::Viewing))
+            .unwrap();
+        gui.click(viewing.rect.center());
+        for _ in 1..Page::ALL.len() {
+            gui.tap(egui::Key::ArrowDown);
+        }
+        let out = gui.frame(vec![]);
+        assert_eq!(gui.viewer.settings.as_ref().unwrap().page, Page::Shortcuts);
+        let last = gui
+            .viewer
+            .ctx
+            .read_response(rail_id(Page::Shortcuts))
+            .unwrap();
+        assert!(last.interact_rect.contains(last.rect.center()), "{last:?}");
+        assert!(last.has_focus());
+        gui.click(Gui::control(&out, "Done"));
+        assert!(gui.viewer.settings.is_none());
+    }
+
+    #[test]
+    fn automatic_rail_collapse_preserves_both_explicit_preferences() {
+        let mut gui = Gui::new(vec2(400., 420.), false);
+        gui.viewer.open_settings();
+        gui.frame(vec![]);
+        let out = gui.frame(vec![]);
+        assert!(visible_text(&out, "Performance").is_some());
+
+        gui.viewer.font.rem = Some(32.);
+        let out = gui.frame(vec![]);
+        assert!(visible_text(&out, "Performance").is_none());
+        assert!(!gui.viewer.settings_rail_collapsed);
+
+        gui.viewer.font.rem = None;
+        let out = gui.frame(vec![]);
+        assert!(visible_text(&out, "Performance").is_some());
+        gui.click(Gui::control(&out, "Collapse navigation rail"));
+
+        gui.viewer.font.rem = Some(32.);
+        gui.frame(vec![]);
+        gui.viewer.font.rem = None;
+        let out = gui.frame(vec![]);
+        assert!(visible_text(&out, "Performance").is_none());
+        gui.click(Gui::control(&out, "Expand navigation rail"));
+        let out = gui.frame(vec![]);
+        assert!(visible_text(&out, "Performance").is_some());
     }
 }

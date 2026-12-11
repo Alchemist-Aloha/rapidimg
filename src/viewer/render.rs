@@ -6,17 +6,15 @@
 use super::{Viewer, Workspace, corner_uvs, past_dead_zone};
 use crate::material::{self, Emphasis, Icon};
 use crate::theme::GpuiText;
-use crate::theme::{Palette, Type, Weight, fade};
+use crate::theme::{Palette, Type, Weight};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Frame, Id, LayerId, Layout, Margin, Mesh, Order,
-    Pos2, Rect, RichText, Sense, Stroke, TextureOptions, Ui, UiBuilder, Vec2, pos2,
-    text::LayoutJob, vec2,
+    self, Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, Mesh, Order, Pos2, Rect,
+    RichText, Sense, Stroke, TextureOptions, Ui, UiBuilder, Vec2, pos2, text::LayoutJob, vec2,
 };
 use rapidimg_core::config::{self, CanvasBg, InfoStyle, OverlayTrigger, ScrollAction, ToolbarShow};
 use rapidimg_core::decode::Stage;
 use rapidimg_core::ui::{
-    CHECKER_CELL, GRID_INSET, LOADING_DELAY_MS, PALETTE_ROWS, SORTS, base_name, grid, human_size,
-    utc_minutes,
+    CHECKER_CELL, GRID_INSET, LOADING_DELAY_MS, SORTS, base_name, grid, human_size, utc_minutes,
 };
 use std::time::{Duration, Instant};
 
@@ -81,7 +79,12 @@ fn two_lines(ui: &mut Ui, text: &str, t: Type, font: egui::FontId, color: Color3
 }
 
 /// One line, truncated with `…` at the end.
-fn truncated(ui: &mut Ui, text: &str, font: egui::FontId, color: Color32) -> egui::Response {
+pub(super) fn truncated(
+    ui: &mut Ui,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+) -> egui::Response {
     ui.add(
         egui::Label::new(RichText::new(text).gpui(font).color(color))
             .truncate()
@@ -89,10 +92,13 @@ fn truncated(ui: &mut Ui, text: &str, font: egui::FontId, color: Color32) -> egu
     )
 }
 
+pub(super) fn tile_size_popup_id() -> Id {
+    Id::unique("gallery-card-size")
+}
+
 /// The pointer is over an overlay (any layer above the window background).
-pub(super) fn pointer_over_area(ctx: &egui::Context) -> bool {
-    ctx.pointer_latest_pos()
-        .and_then(|p| ctx.layer_id_at(p))
+pub(super) fn pointer_over_area(ctx: &egui::Context, pos: Pos2) -> bool {
+    ctx.layer_id_at(pos)
         .is_some_and(|l| l.order != Order::Background)
 }
 
@@ -105,6 +111,9 @@ impl Viewer {
     pub fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.drain();
+        if let Some(focus) = &mut self.controls {
+            focus.buttons.clear();
+        }
         let now = Instant::now();
         let mut next = self.tick(now);
 
@@ -288,10 +297,8 @@ impl Viewer {
                             pill_text(ui, &text, t, p.surface);
                             if undo {
                                 // The snackbar's own ink: the palette has no inverse primary.
-                                let inverse = Palette {
-                                    on_surface_variant: p.surface,
-                                    ..p
-                                };
+                                let mut inverse = p;
+                                inverse.on_surface_variant = p.surface;
                                 let b = material::button_sized(
                                     ui,
                                     "Undo",
@@ -313,6 +320,14 @@ impl Viewer {
         if self.info_visible() {
             self.render_info(&ctx, &p, t, &workspace);
         }
+        if let Some(focus) = &mut self.controls {
+            if focus.buttons.is_empty() {
+                self.leave_controls();
+            } else if focus.index >= focus.buttons.len() {
+                focus.index = focus.buttons.len() - 1;
+                ctx.request_repaint();
+            }
+        }
         self.render_settings(&ctx, &p, t);
         self.render_palette(&ctx, &p, t);
         self.pointer(&ctx, &workspace);
@@ -325,109 +340,110 @@ impl Viewer {
     /// wheel zoom / navigation, middle click, and pointer movement for the auto-hiding
     /// toolbar and Information.
     fn pointer(&mut self, ctx: &egui::Context, ws: &Workspace) {
-        let (pos, moved, middle, wheel, primary_down) = ctx.input(|i| {
-            let wheel: Vec<(f32, bool)> = i
-                .events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::MouseWheel {
-                        unit,
-                        delta,
-                        modifiers,
-                        ..
-                    } => {
-                        // GPUI on Wayland scales both kinds by 3 (`SCROLL_LINES` per notch,
-                        // `3.0 *` touchpad pixels), then `pixel_delta(px(20.))`: a line is 20 px.
-                        let dy = match unit {
-                            egui::MouseWheelUnit::Point => delta.y * 3.,
-                            egui::MouseWheelUnit::Line => delta.y * 3. * 20.,
-                            egui::MouseWheelUnit::Page => delta.y * self.viewport.y,
-                        };
-                        Some((dy, modifiers.ctrl))
-                    }
-                    _ => None,
-                })
-                .collect();
-            (
-                i.pointer.latest_pos(),
-                // Any motion event, as GPUI's on_mouse_move: `pointer.delta()` is zero for the
-                // first move after the pointer enters, which would arm the dead zone late.
-                i.events
-                    .iter()
-                    .any(|e| matches!(e, egui::Event::PointerMoved(_))),
-                i.pointer.button_pressed(egui::PointerButton::Middle),
-                wheel,
-                i.pointer.primary_down(),
-            )
-        });
-        let over_overlay = pointer_over_area(ctx);
+        let count = ctx.input(|i| i.events.len());
         let modal = self.palette.is_some() || self.settings.is_some();
-        if middle && !over_overlay && !modal {
-            let g = !self.gallery;
-            self.set_gallery(g);
+        for index in 0..count {
+            // Read only pointer events, and release the input lock before running any action.
+            let event = ctx.input(|i| match &i.events[index] {
+                e @ (egui::Event::PointerMoved(_)
+                | egui::Event::PointerButton { .. }
+                | egui::Event::PointerGone
+                | egui::Event::MouseWheel { .. }) => Some(e.clone()),
+                _ => None,
+            });
+            match event {
+                Some(egui::Event::PointerMoved(pos)) => {
+                    self.pointer_pos = Some(pos);
+                    if let Some((start, pos0)) = self.info_drag {
+                        self.info_pos = Some(pos0 + (pos - start));
+                        ctx.request_repaint();
+                        continue;
+                    }
+                    if let Some((start, pan0)) = self.drag {
+                        self.pan = pan0 + (pos - start);
+                        ctx.request_repaint();
+                    }
+                    if ws.contains_canvas_point(pos) && !modal {
+                        if self.cfg.overlay.trigger == OverlayTrigger::Mouse {
+                            self.poke_info();
+                        }
+                        if self.cfg.toolbar.show == ToolbarShow::Mouse
+                            && !self.gallery
+                            && (self.timers.toolbar_mouse.is_some()
+                                || past_dead_zone(&mut self.toolbar_anchor, pos))
+                        {
+                            self.poke_toolbar();
+                        }
+                    }
+                }
+                Some(egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                }) => {
+                    self.pointer_pos = Some(pos);
+                    if button == egui::PointerButton::Primary && !pressed {
+                        if let Some((start, pan0)) = self.drag.take() {
+                            self.pan = pan0 + (pos - start);
+                            ctx.request_repaint();
+                        }
+                        if let Some((start, pos0)) = self.info_drag.take() {
+                            self.info_pos = Some(pos0 + (pos - start));
+                            ctx.request_repaint();
+                        }
+                    } else if button == egui::PointerButton::Middle
+                        && pressed
+                        && !modal
+                        && ws.contains_canvas_point(pos)
+                        && !pointer_over_area(ctx, pos)
+                    {
+                        self.set_gallery(!self.gallery);
+                        ctx.request_repaint();
+                    }
+                }
+                Some(egui::Event::PointerGone) => self.pointer_pos = None,
+                Some(egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                    ..
+                }) => {
+                    let Some(pos) = self
+                        .pointer_pos
+                        .filter(|&pos| ws.contains_canvas_point(pos))
+                    else {
+                        continue;
+                    };
+                    if self.gallery || modal || pointer_over_area(ctx, pos) {
+                        continue;
+                    }
+                    // GPUI on Wayland scales notches and touchpad pixels by three.
+                    let dy = match unit {
+                        egui::MouseWheelUnit::Point => delta.y * 3.,
+                        egui::MouseWheelUnit::Line => delta.y * 60.,
+                        egui::MouseWheelUnit::Page => delta.y * self.viewport.y,
+                    };
+                    if modifiers.ctrl || self.cfg.navigation.scroll_action == ScrollAction::Zoom {
+                        self.zoom_at(1.0015f32.powf(dy), Some(ws.local(pos)));
+                        ctx.request_repaint();
+                    } else {
+                        self.scroll_accum += dy;
+                        if self.scroll_accum.abs() >= 40. {
+                            let d = if self.scroll_accum > 0. { -1 } else { 1 };
+                            self.scroll_accum = 0.;
+                            self.step(d);
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
-        if let Some(pos) = pos
-            && moved
-        {
-            if self.drag_info(pos, primary_down) {
-                return;
-            }
-            if ws.contains_canvas_point(pos) && !modal {
-                if self.cfg.overlay.trigger == OverlayTrigger::Mouse {
-                    self.poke_info();
-                }
-                // A shown toolbar stays up on any movement; a hidden one needs the dead zone.
-                if self.cfg.toolbar.show == ToolbarShow::Mouse
-                    && !self.gallery
-                    && (self.timers.toolbar_mouse.is_some()
-                        || past_dead_zone(&mut self.toolbar_anchor, pos))
-                {
-                    self.poke_toolbar();
-                }
-            }
-            if let Some((start, pan0)) = self.drag {
-                if primary_down {
-                    self.pan = pan0 + (pos - start);
-                } else {
-                    // The release happened outside the window.
-                    self.drag = None;
-                }
-            }
-        }
-        if !primary_down {
+        if !ctx.input(|i| i.pointer.primary_down()) {
             self.drag = None;
             self.info_drag = None;
         }
-        if self.gallery || modal || over_overlay {
-            return;
-        }
-        for (dy, ctrl) in wheel {
-            if ctrl || self.cfg.navigation.scroll_action == ScrollAction::Zoom {
-                let at = pos.map(|p| ws.local(p));
-                self.zoom_at(1.0015f32.powf(dy), at);
-            } else {
-                self.scroll_accum += dy;
-                if self.scroll_accum.abs() >= 40. {
-                    let d = if self.scroll_accum > 0. { -1 } else { 1 };
-                    self.scroll_accum = 0.;
-                    self.step(d);
-                }
-            }
-        }
-    }
-
-    /// Move the floating Information card while its header is dragged; true while dragging.
-    fn drag_info(&mut self, pos: Pos2, primary_down: bool) -> bool {
-        let Some((start, pos0)) = self.info_drag else {
-            return false;
-        };
-        if !primary_down {
-            // The release happened outside any listener (e.g. off the window).
-            self.info_drag = None;
-            return false;
-        }
-        self.info_pos = Some(pos0 + (pos - start));
-        true
     }
 
     fn checker_texture(
@@ -537,27 +553,34 @@ impl Viewer {
                     // Bounded to the title's height: unbounded, Center would use the page's.
                     let h = title.response.rect.height().max(36.);
                     let size = vec2(ui.available_width(), h);
-                    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.;
-                        self.viewer_tools(ui, p, true);
-                        self.tile_size_popover(ui, p, t, tile, saved);
-                        let (label, icon) = if self.tree.open {
+                        let enabled = super::tree::folders_fit(content.width());
+                        let (label, icon) = if !enabled {
+                            ("Widen the gallery to show folders", Icon::PanelLeftOpen)
+                        } else if self.tree.open {
                             ("Hide folders", Icon::PanelLeftClose)
                         } else {
                             ("Show folders", Icon::PanelLeftOpen)
                         };
-                        if material::icon_button(
+                        let response = material::icon_button_sized(
                             ui,
                             &mut self.icons,
                             icon,
                             label,
                             p,
-                            self.tree.open,
-                        )
-                        .clicked()
-                        {
-                            self.tree.open = !self.tree.open;
+                            enabled && self.tree.open,
+                            vec2(36., 40.),
+                            enabled,
+                        );
+                        if enabled {
+                            self.control(&response);
+                            if response.clicked() {
+                                self.tree.open = !self.tree.open;
+                            }
                         }
+                        self.tile_size_popover(ui, p, t, tile, saved);
+                        self.viewer_tools(ui, p);
                     });
                 });
             });
@@ -566,6 +589,9 @@ impl Viewer {
             content.max,
         );
         let tree_w = self.tree_width(content.width());
+        if tree_w == 0. {
+            self.tree.focused = false;
+        }
         if tree_w > 0. {
             let r = Rect::from_min_size(below.min, vec2(tree_w, below.height()));
             let mut tui = ui.new_child(UiBuilder::new().max_rect(r));
@@ -589,6 +615,7 @@ impl Viewer {
         let row_h = tile_h + GRID_INSET;
         let mut gui = ui.new_child(UiBuilder::new().max_rect(grid_rect));
         gui.set_clip_rect(grid_rect);
+        gui.spacing_mut().item_spacing.y = 0.;
         let mut area = egui::ScrollArea::vertical()
             .id_salt("gallery")
             .auto_shrink([false, false]);
@@ -599,7 +626,6 @@ impl Viewer {
         let p = *p;
         let label_font = t.xs();
         area.show_rows(&mut gui, row_h, rows, |ui, range| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
             self.gallery_visible = range.start * cols..range.end * cols;
             for row in range {
                 let (row_rect, _) =
@@ -689,6 +715,7 @@ impl Viewer {
             egui::WidgetInfo::selected(egui::Role::GridCell, true, selected, &label)
         });
         if resp.clicked() {
+            self.tree.focused = false;
             self.set_index(i);
             if resp.double_clicked() {
                 self.set_gallery(false);
@@ -700,8 +727,11 @@ impl Viewer {
     fn tile_size_popover(&mut self, ui: &mut Ui, p: &Palette, t: Type, tile: f32, saved: f32) {
         let resp =
             material::icon_button(ui, &mut self.icons, Icon::LayoutGrid, "Card size", p, false);
+        self.control(&resp);
+        let entering = self.tile_size_trigger.is_none();
         let p = *p;
         egui::Popup::from_toggle_button_response(&resp)
+            .id(tile_size_popup_id())
             .align(egui::RectAlign::BOTTOM_END)
             .frame(
                 Frame::new()
@@ -734,6 +764,10 @@ impl Viewer {
                     .step_by(8.)
                     .show_value(false),
                 );
+                if entering && r.enabled() {
+                    r.request_focus();
+                    self.tile_size_trigger = Some(resp.id);
+                }
                 let r = r.on_hover_text("Card size");
                 if r.changed() {
                     self.tile_drag = Some(v);
@@ -749,71 +783,67 @@ impl Viewer {
                     self.save(vec![edit], |c| c.view.gallery_tile_size = size);
                 }
             });
+        if !egui::Popup::is_id_open(ui.ctx(), tile_size_popup_id())
+            && self.tile_size_trigger.take().is_some()
+        {
+            self.tile_drag = None;
+        }
     }
 
-    /// Gallery/canvas, jump, Information and Settings buttons (right-to-left when `rtl`).
-    fn viewer_tools(&mut self, ui: &mut Ui, p: &Palette, rtl: bool) {
+    /// Gallery/canvas, jump, Information and Settings, in visual and keyboard order.
+    fn viewer_tools(&mut self, ui: &mut Ui, p: &Palette) {
+        let (label, icon) = if self.gallery {
+            ("Canvas", Icon::Frame)
+        } else {
+            ("Gallery", Icon::GalleryVerticalEnd)
+        };
+        if self.control_button(ui, p, icon, label) {
+            self.run("toggle_gallery");
+        }
+        if self.control_button(ui, p, Icon::Search, "Jump to file") {
+            self.run("palette");
+        }
         let has_entry = self.entries.get(self.index).is_some();
         let info_on = self.info_visible();
-        let mut order = [0, 1, 2, 3];
-        if rtl {
-            order.reverse();
-        }
-        for b in order {
-            match b {
-                0 => {
-                    let (label, icon) = if self.gallery {
-                        ("Canvas", Icon::Frame)
-                    } else {
-                        ("Gallery", Icon::GalleryVerticalEnd)
-                    };
-                    if material::icon_button(ui, &mut self.icons, icon, label, p, false).clicked() {
-                        self.run("toggle_gallery");
-                    }
-                }
-                1 => {
-                    let r = material::icon_button(
-                        ui,
-                        &mut self.icons,
-                        Icon::Search,
-                        "Jump to file",
-                        p,
-                        false,
-                    );
-                    if r.clicked() {
-                        self.run("palette");
-                    }
-                }
-                2 => {
-                    let r = material::icon_button_sized(
-                        ui,
-                        &mut self.icons,
-                        Icon::Info,
-                        "Information",
-                        p,
-                        info_on,
-                        vec2(36., 40.),
-                        has_entry,
-                    );
-                    if r.clicked() {
-                        self.pin_info();
-                    }
-                }
-                _ => {
-                    let r = material::icon_button(
-                        ui,
-                        &mut self.icons,
-                        Icon::Settings,
-                        "Settings",
-                        p,
-                        false,
-                    );
-                    if r.clicked() {
-                        self.run("settings");
-                    }
-                }
+        let r = material::icon_button_sized(
+            ui,
+            &mut self.icons,
+            Icon::Info,
+            "Information",
+            p,
+            info_on,
+            vec2(36., 40.),
+            has_entry,
+        );
+        if has_entry {
+            self.control(&r);
+            if r.clicked() {
+                self.pin_info();
             }
         }
+        if self.control_button(ui, p, Icon::Settings, "Settings") {
+            self.run("settings");
+        }
+    }
+
+    fn control_button(&mut self, ui: &mut Ui, p: &Palette, icon: Icon, label: &str) -> bool {
+        let response = material::icon_button(ui, &mut self.icons, icon, label, p, false);
+        self.control(&response);
+        response.clicked()
+    }
+
+    fn control(&mut self, response: &egui::Response) {
+        let Some(focus) = &mut self.controls else {
+            return;
+        };
+        if focus.buttons.len() == focus.index
+            && !egui::Popup::is_id_open(&self.ctx, tile_size_popup_id())
+            && !response.has_focus()
+        {
+            response.request_focus();
+            self.ctx.request_repaint();
+        }
+        focus.buttons.push(response.id);
     }
 
     fn render_toolbar(&mut self, ctx: &egui::Context, p: &Palette, t: Type, ws: &Workspace) {
@@ -836,11 +866,7 @@ impl Viewer {
                 .is_none_or(|s| s.key.0 != self.key(self.index));
         let archive = self.source.is_archive().then(|| self.source.source_label());
         let counter = format!("{} / {}", self.index + 1, self.entries.len());
-        let fill = fade(
-            p.surface_container_high,
-            config::alpha(self.cfg.toolbar.opacity),
-        );
-        let p = *p;
+        let (p, fill) = p.photo_overlay(config::alpha(self.cfg.toolbar.opacity));
         let resp = egui::Area::new(Id::unique("toolbar"))
             .order(Order::Middle)
             .fixed_pos(pos2(content.center().x, content.bottom() - 16.))
@@ -851,32 +877,43 @@ impl Viewer {
                     ui.spacing_mut().item_spacing = vec2(8., 4.);
                     // Status line.
                     ui.horizontal(|ui| {
-                        ui.add_space(8.);
                         let font = t.xs();
-                        let right_w = 64.;
-                        let mut fixed = right_w + 16.;
-                        if archive.is_some() {
-                            fixed += 108. + 8.;
-                        }
-                        if stage.is_some_and(|s| s != Stage::Final) {
-                            fixed += 96.;
-                        }
-                        if loading {
-                            fixed += 56.;
-                        }
-                        let name_w = (ui.available_width() - fixed).max(40.);
+                        let zoom = format!("{zoom}%");
+                        let raw = match stage {
+                            Some(Stage::RawPreview) => Some(("RAW (Preview)", false)),
+                            Some(Stage::RawFull) => Some(("RAW", true)),
+                            _ => None,
+                        };
+                        let measure = |text: &str| {
+                            ui.fonts_mut(|f| {
+                                f.layout_no_wrap(text.into(), font.clone(), Color32::PLACEHOLDER)
+                                    .size()
+                                    .x
+                            })
+                        };
+                        let right_w = measure(&counter).max(measure(&zoom)) + 8.;
+                        let raw_w = raw.map_or(0., |(text, _)| measure(text) + 24.);
+                        let loading_w = if loading {
+                            measure("Loading…") + 8.
+                        } else {
+                            0.
+                        };
+                        let text_w = (ui.available_width() - right_w - raw_w - loading_w).max(0.);
+                        let archive_w = if archive.is_some() {
+                            (text_w * 0.4).min(108.)
+                        } else {
+                            0.
+                        };
+                        let name_w =
+                            (text_w - archive_w - if archive.is_some() { 8. } else { 0. }).max(0.);
                         let cut = two_line_middle(ui, &name, &font, name_w);
                         two_lines(ui, &cut, t, font.clone(), p.on_surface, name_w);
                         if let Some(label) = &archive {
-                            let cut = two_line_middle(ui, label, &font, 108.);
-                            two_lines(ui, &cut, t, font.clone(), p.on_surface_variant, 108.);
+                            let cut = two_line_middle(ui, label, &font, archive_w);
+                            two_lines(ui, &cut, t, font.clone(), p.on_surface_variant, archive_w);
                         }
-                        match stage {
-                            Some(Stage::RawPreview) => {
-                                material::badge(ui, "RAW (Preview)", t, &p, false)
-                            }
-                            Some(Stage::RawFull) => material::badge(ui, "RAW", t, &p, true),
-                            _ => {}
+                        if let Some((text, strong)) = raw {
+                            material::badge(ui, text, t, &p, strong);
                         }
                         if loading {
                             ui.label(
@@ -889,62 +926,10 @@ impl Viewer {
                             ui.spacing_mut().item_spacing.y = 0.;
                             let c = p.on_surface_variant;
                             ui.label(RichText::new(&counter).gpui(font.clone()).color(c));
-                            ui.label(
-                                RichText::new(format!("{zoom}%"))
-                                    .gpui(font.clone())
-                                    .color(c),
-                            );
+                            ui.label(RichText::new(zoom).gpui(font.clone()).color(c));
                         });
                     });
-                    // Buttons, centered.
-                    ui.vertical_centered(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.;
-                            // GPUI's `justify_center`: centre on the row's width as measured
-                            // last frame (it varies with the tool set).
-                            let lead = ((ui.available_width() - self.toolbar_row_w) / 2.).max(0.);
-                            ui.add_space(lead);
-                            let row_left = ui.cursor().left();
-                            for (icon, label, action) in [
-                                (Icon::Minus, "Zoom out", "zoom_out"),
-                                (Icon::Maximize, "Fit to window", "fit"),
-                                (Icon::Plus, "Zoom in", "zoom_in"),
-                            ] {
-                                if material::icon_button(
-                                    ui,
-                                    &mut self.icons,
-                                    icon,
-                                    label,
-                                    &p,
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    self.run(action);
-                                }
-                            }
-                            self.viewer_tools(ui, &p, false);
-                            let (label, icon) = match self.cfg.toolbar.show {
-                                ToolbarShow::Mouse => {
-                                    ("Toolbar: show on mouse movement", Icon::MousePointer)
-                                }
-                                ToolbarShow::Always => ("Toolbar: always shown", Icon::Pin),
-                                ToolbarShow::Key => {
-                                    ("Toolbar: hidden, toggle with key", Icon::EyeOff)
-                                }
-                            };
-                            if material::icon_button(ui, &mut self.icons, icon, label, &p, false)
-                                .clicked()
-                            {
-                                self.cycle_toolbar_show();
-                            }
-                            let w = ui.min_rect().right() - row_left;
-                            if (w - self.toolbar_row_w).abs() > 0.5 {
-                                self.toolbar_row_w = w;
-                                ui.ctx().request_discard("toolbar row width");
-                            }
-                        });
-                    });
+                    self.toolbar_actions(ui, &p);
                 });
             });
         let hovered = resp.response.contains_pointer();
@@ -957,6 +942,49 @@ impl Viewer {
         }
     }
 
+    fn toolbar_actions(&mut self, ui: &mut Ui, p: &Palette) {
+        // Center intact groups; only wrap at the split between zoom and viewer controls.
+        let zoom_width = 3. * 36. + 2. * 4.;
+        let viewer_width = 5. * 36. + 4. * 4.;
+        let width = zoom_width + 4. + viewer_width;
+        let together = ui.available_width() >= width;
+        let layout = Layout::left_to_right(Align::Center);
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            let zoom = |ui: &mut Ui, viewer: &mut Self| {
+                for (icon, label, action) in [
+                    (Icon::Minus, "Zoom out", "zoom_out"),
+                    (Icon::Maximize, "Fit to window", "fit"),
+                    (Icon::Plus, "Zoom in", "zoom_in"),
+                ] {
+                    if viewer.control_button(ui, p, icon, label) {
+                        viewer.run(action);
+                    }
+                }
+            };
+            let tools = |ui: &mut Ui, viewer: &mut Self| {
+                viewer.viewer_tools(ui, p);
+                let (label, icon) = match viewer.cfg.toolbar.show {
+                    ToolbarShow::Mouse => ("Toolbar: show on mouse movement", Icon::MousePointer),
+                    ToolbarShow::Always => ("Toolbar: always shown", Icon::Pin),
+                    ToolbarShow::Key => ("Toolbar: hidden, toggle with key", Icon::EyeOff),
+                };
+                if viewer.control_button(ui, p, icon, label) {
+                    viewer.cycle_toolbar_show();
+                }
+            };
+            if together {
+                ui.allocate_ui_with_layout(vec2(width, 40.), layout, |ui| {
+                    zoom(ui, self);
+                    tools(ui, self);
+                });
+            } else {
+                ui.allocate_ui_with_layout(vec2(zoom_width, 40.), layout, |ui| zoom(ui, self));
+                ui.allocate_ui_with_layout(vec2(viewer_width, 40.), layout, |ui| tools(ui, self));
+            }
+        });
+    }
+
     /// The info overlay: file name, position in the folder, folder totals, then image and EXIF
     /// details for the image on screen (the gallery shows only the file and folder parts).
     fn render_info(&mut self, ctx: &egui::Context, p: &Palette, t: Type, ws: &Workspace) {
@@ -965,13 +993,18 @@ impl Viewer {
         }
         let p = *p;
         let vp = self.viewport;
+        let title_font = t.font(1.125, Weight::Medium);
+        let header_h = (t.line(&title_font) + 8.).max(48.);
         if let Some(dock) = ws.dock {
             egui::Area::new(Id::unique("info-panel"))
                 .order(Order::Middle)
                 .fixed_pos(dock.min)
+                .default_size(dock.size())
+                .constrain(false)
                 .show(ctx, |ui| {
                     ui.set_min_size(dock.size());
                     ui.set_max_size(dock.size());
+                    ui.set_clip_rect(dock);
                     ui.painter().rect_filled(dock, 0., p.surface_container);
                     // M3 side/bottom sheet: one divider on the edge that faces the image.
                     let stroke = Stroke::new(1., p.outline_variant);
@@ -986,23 +1019,25 @@ impl Viewer {
                     };
                     ui.painter().line_segment(edge, stroke);
                     ui.vertical(|ui| {
-                        self.info_header(ui, &p, t, dock.width(), None);
-                        self.info_card(ui, &p, t, dock.width(), dock.height() - 44.);
+                        self.info_header(ui, &p, &title_font, vec2(dock.width(), header_h), None);
+                        self.info_card(ui, &p, t, dock.width(), dock.bottom());
                     });
                 });
         } else if self.cfg.overlay.style == InfoStyle::Floating {
             let w = 300f32.min(vp.x - 24.).max(160.);
             let pos = self.info_pos.unwrap_or(pos2(vp.x - w - 12., 12.));
             // Keep the header reachable after a window resize.
-            let pos = pos2(pos.x.min(vp.x - w).max(0.), pos.y.min(vp.y - 56.).max(0.));
-            let max_h = (vp.y - pos.y - 12.).max(56.);
-            let fill = fade(
-                p.surface_container_high,
-                config::alpha(self.cfg.overlay.floating_opacity),
+            let pos = pos2(
+                pos.x.clamp(0., vp.x - w),
+                pos.y.clamp(0., (vp.y - header_h - 12.).max(0.)),
             );
+            let bottom = vp.y - 12.;
+            let (p, fill) = p.photo_overlay(config::alpha(self.cfg.overlay.floating_opacity));
             egui::Area::new(Id::unique("info-floating"))
                 .order(Order::Middle)
                 .fixed_pos(pos)
+                .default_width(w)
+                .constrain(false)
                 .show(ctx, |ui| {
                     Frame::new()
                         .fill(fill)
@@ -1011,8 +1046,8 @@ impl Viewer {
                         .show(ui, |ui| {
                             ui.set_width(w);
                             ui.vertical(|ui| {
-                                self.info_header(ui, &p, t, w, Some(pos));
-                                self.info_card(ui, &p, t, w, max_h - 44.);
+                                self.info_header(ui, &p, &title_font, vec2(w, header_h), Some(pos));
+                                self.info_card(ui, &p, t, w, bottom);
                             });
                         });
                 });
@@ -1023,6 +1058,7 @@ impl Viewer {
                 .order(Order::Middle)
                 .fixed_pos(pos2(vp.x - 12., 12.))
                 .pivot(Align2::RIGHT_TOP)
+                .default_width(w)
                 .show(ctx, |ui| {
                     Frame::new()
                         .fill(p.surface_container_high)
@@ -1034,7 +1070,7 @@ impl Viewer {
                         })
                         .show(ui, |ui| {
                             ui.set_width(w);
-                            self.info_card(ui, &p, t, w, c.y * 0.56 - 12.);
+                            self.info_card(ui, &p, t, w, 12. + c.y * 0.56);
                         });
                 });
         }
@@ -1046,55 +1082,55 @@ impl Viewer {
         &mut self,
         ui: &mut Ui,
         p: &Palette,
-        t: Type,
-        width: f32,
+        font: &egui::FontId,
+        size: Vec2,
         drag_from: Option<Pos2>,
     ) {
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, 44.), Sense::click_and_drag());
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let right = rect.right() - 8.;
+        let controls_left = right - (2. * 36. + 4.);
+        let title_rect = Rect::from_min_max(
+            pos2(rect.left() + 16., rect.top()),
+            pos2(controls_left - 8., rect.bottom()),
+        );
+        let layout = Layout::left_to_right(Align::Center);
+        let mut title = ui.new_child(UiBuilder::new().max_rect(title_rect).layout(layout));
+        let heading = truncated(&mut title, "Information", font.clone(), p.on_surface);
+        heading.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Heading, true, "Information"));
+
         if let Some(pos) = drag_from {
-            if resp.hovered() {
+            let handle = Rect::from_min_max(rect.min, pos2(controls_left - 4., rect.bottom()));
+            let resp = ui.interact(handle, Id::unique("floating-info-handle"), Sense::drag());
+            if resp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
             if resp.drag_started_by(egui::PointerButton::Primary)
-                && let Some(at) = resp.interact_pointer_pos()
+                && let Some(at) = ui.input(|i| i.pointer.press_origin())
             {
                 self.info_drag = Some((at, pos));
             }
         }
-        let mut hui = ui.new_child(
-            UiBuilder::new()
-                .max_rect(rect.shrink2(vec2(8., 4.)))
-                .layout(Layout::right_to_left(Align::Center)),
-        );
-        hui.spacing_mut().item_spacing.x = 4.;
-        if material::icon_button(
-            &mut hui,
-            &mut self.icons,
-            Icon::Close,
-            "Close information",
-            p,
-            false,
-        )
-        .clicked()
-        {
+        let controls_rect =
+            Rect::from_min_max(pos2(controls_left, rect.top()), pos2(right, rect.bottom()));
+        let mut controls = ui.new_child(UiBuilder::new().max_rect(controls_rect).layout(layout));
+        controls.spacing_mut().item_spacing.x = 4.;
+        let (label, icon) = match self.cfg.overlay.style {
+            InfoStyle::Panel => ("Float information", Icon::PictureInPicture2),
+            InfoStyle::Floating => ("Dock information", Icon::PanelRight),
+        };
+        if self.control_button(&mut controls, p, icon, label) {
+            self.toggle_info_style();
+        }
+        if self.control_button(&mut controls, p, Icon::Close, "Close information") {
             self.show_info = false;
             self.info_held = false;
             self.timers.info_mouse = None;
         }
-        let (label, icon) = match self.cfg.overlay.style {
-            InfoStyle::Panel => ("Float as card", Icon::PictureInPicture2),
-            InfoStyle::Floating => ("Dock as panel", Icon::PanelRight),
-        };
-        if material::icon_button(&mut hui, &mut self.icons, icon, label, p, false).clicked() {
-            self.toggle_info_style();
-        }
-        hui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.add_space(8.);
-            truncated(ui, "Information", t.font(1., Weight::Medium), p.on_surface);
-        });
     }
 
-    fn info_card(&mut self, ui: &mut Ui, p: &Palette, t: Type, width: f32, max_h: f32) {
+    fn info_card(&mut self, ui: &mut Ui, p: &Palette, t: Type, width: f32, bottom: f32) {
         let Some(e) = self.entries.get(self.index) else {
             return;
         };
@@ -1152,11 +1188,19 @@ impl Viewer {
         let name = e.name.clone();
         let label = self.source.source_label();
         let mouse = self.cfg.overlay.trigger == OverlayTrigger::Mouse;
+        // Give the scroll area its own rectangle: resizing the parent UI here would
+        // reset its cursor and lay the metadata over the header.
+        let top = ui.next_widget_position();
+        let max_h = (bottom - top.y).max(0.);
+        let mut details =
+            ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(top, vec2(width, max_h))));
+        let wheel = mouse && ui.input(|i| i.smooth_scroll_delta() != Vec2::ZERO);
         let out = egui::ScrollArea::vertical()
             .id_salt(("info-details", self.index))
-            .max_height(max_h.max(40.))
+            .max_height(max_h)
+            .min_scrolled_height(max_h.min(64.))
             .auto_shrink([false, true])
-            .show(ui, |ui| {
+            .show(&mut details, |ui| {
                 Frame::new()
                     .inner_margin(Margin {
                         left: 16,
@@ -1212,177 +1256,14 @@ impl Viewer {
                         }
                     });
             });
-        // The area sizes itself from last frame's content (stale after a dock/float switch or
-        // a new image): lay out again when the details no longer fit but there is room.
-        if out.inner_rect.height() + 0.5 < out.content_size.y.min(max_h.max(40.)) {
-            ui.ctx().request_discard("info details grew");
-        }
+        ui.advance_cursor_after_rect(details.min_rect());
         // Scrolling the details keeps a mouse-triggered card up.
-        if mouse
+        if wheel
             && out
                 .inner_rect
                 .contains(ui.ctx().pointer_latest_pos().unwrap_or(Pos2::ZERO))
-            && ui.ctx().input(|i| i.smooth_scroll_delta() != Vec2::ZERO)
         {
             self.poke_info();
-        }
-    }
-
-    fn render_palette(&mut self, ctx: &egui::Context, p: &Palette, t: Type) {
-        let Some(st) = &self.palette else { return };
-        let sel = st.sel.min(st.matches.len().saturating_sub(1));
-        let reveal = st.reveal;
-        let query = st.query.clone();
-        let rows: Vec<(usize, String)> = st
-            .matches
-            .iter()
-            .take(PALETTE_ROWS)
-            .enumerate()
-            .filter_map(|(n, &i)| Some((n, self.entries.get(i)?.name.clone())))
-            .collect();
-        let p = *p;
-        let w = 560f32.min(self.viewport.x - 24.);
-        let id = Id::unique("jump-palette");
-        let modal = egui::Modal::new(id)
-            .area(
-                egui::Modal::default_area(id)
-                    .anchor(Align2::CENTER_TOP, vec2(0., 40.))
-                    .order(Order::Foreground),
-            )
-            .backdrop_color(fade(p.shadow, 0.35))
-            .frame(
-                material::dialog(&p)
-                    .inner_margin(Margin::same(12))
-                    .fill(p.surface_container_high),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(w - 24.);
-                ui.spacing_mut().item_spacing.y = 8.;
-                let mut close = false;
-                let mut pick = None;
-                // Search field.
-                Frame::new()
-                    .fill(p.surface_container_highest)
-                    .stroke(Stroke::new(2., p.primary))
-                    .corner_radius(CornerRadius::same(255))
-                    .inner_margin(Margin {
-                        left: 16,
-                        right: 4,
-                        top: 4,
-                        bottom: 4,
-                    })
-                    .show(ui, |ui| {
-                        // The field spans the card, as GPUI's `w_full` input.
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.;
-                            let (r, _) = ui.allocate_exact_size(vec2(16., 36.), Sense::hover());
-                            self.icons
-                                .paint(ui, Icon::Search, r, 16., p.on_surface_variant);
-                            let avail = ui.available_width() - 48.;
-                            let (text, color) = if query.is_empty() {
-                                ("Jump to file…".to_string(), p.on_surface_variant)
-                            } else {
-                                (query.clone(), p.on_surface)
-                            };
-                            ui.allocate_ui_with_layout(
-                                vec2(avail, 36.),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.set_min_width(avail);
-                                    truncated(ui, &text, t.base(), color);
-                                },
-                            );
-                            if material::icon_button(
-                                ui,
-                                &mut self.icons,
-                                Icon::Close,
-                                "Close search",
-                                &p,
-                                false,
-                            )
-                            .clicked()
-                            {
-                                close = true;
-                            }
-                        });
-                    });
-                let max_h = (self.viewport.y - 40. - 16. - 100.).max(60.);
-                let list = egui::ScrollArea::vertical()
-                    .id_salt("search-results")
-                    .max_height(max_h)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.;
-                        if rows.is_empty() {
-                            Frame::new()
-                                .inner_margin(Margin::symmetric(16, 12))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new("No matching files")
-                                            .gpui(t.sm())
-                                            .color(p.on_surface_variant),
-                                    );
-                                });
-                        }
-                        for (n, name) in &rows {
-                            let h = t.line(&t.base()) + 16.;
-                            let (rect, resp) = ui
-                                .allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
-                            let (bg, fg) = if *n == sel {
-                                (p.secondary_container, p.on_secondary_container)
-                            } else if resp.hovered() {
-                                (p.hover, p.on_hover)
-                            } else {
-                                (Color32::TRANSPARENT, p.on_surface)
-                            };
-                            ui.painter().rect_filled(rect, 12., bg);
-                            let mut lui = ui.new_child(
-                                UiBuilder::new()
-                                    .max_rect(rect.shrink2(vec2(16., 0.)))
-                                    .layout(Layout::left_to_right(Align::Center)),
-                            );
-                            truncated(&mut lui, name, t.base(), fg);
-                            resp.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::Role::ListBoxOption,
-                                    true,
-                                    *n == sel,
-                                    name,
-                                )
-                            });
-                            if *n == sel && reveal {
-                                resp.scroll_to_me(None);
-                            }
-                            if resp.clicked() {
-                                pick = Some(*n);
-                            }
-                        }
-                    });
-                let grew = list.inner_rect.height() + 0.5 < list.content_size.y.min(max_h);
-                (close, pick, grew)
-            });
-        if let Some(st) = &mut self.palette {
-            st.reveal = false;
-        }
-        let (close, pick, grew) = modal.inner;
-        // The dialog's area keeps last frame's size and caps the list with it, so more matches
-        // (reopening after a filtered search, deleting query text) would stay clipped: give the
-        // area room and lay this frame out again.
-        if grew && let Some(mut a) = egui::AreaState::load(ctx, id) {
-            a.size = a.size.map(|s| vec2(s.x, self.viewport.y));
-            ctx.memory_mut(|m| {
-                m.areas_mut()
-                    .set_state(LayerId::new(Order::Foreground, id), a)
-            });
-            ctx.request_discard("palette results grew");
-        }
-        if let Some(n) = pick {
-            if let Some(st) = &mut self.palette {
-                st.sel = n;
-            }
-            self.confirm();
-        } else if close || modal.backdrop_response.clicked() {
-            self.palette = None;
         }
     }
 }

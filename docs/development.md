@@ -134,6 +134,12 @@ for the watcher). `compare.sh` writes side-by-side PNGs to `out/cmp/` and RMSE p
 `$W/cfg/rapidimg/rapidimg.toml` to test live reload. Never point it at a real session: it needs `umbriel` and headless wlroots, and
 must not use a screenshot tool that talks to the desktop compositor.
 
+`cargo test -p rapidimg --bin rapidimg` also exercises navigation and layout through the
+viewer’s offscreen egui frames. It sends input through the raw hook and inspects rendered
+bounds and accessibility nodes, without starting a compositor or using the desktop session.
+The search scenarios inject egui clipboard and IME events; native clipboard transfers
+go through Smithay on the existing Wayland display and require a compositor to exercise end to end.
+
 ## Checklists
 
 **New image format:** add magic bytes to `sniff()` and a name to `format_name()`; decode to

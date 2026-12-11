@@ -58,8 +58,9 @@ through. You can change this on the settings page.
 | Drag | Pan |
 | `r` / `Shift+R`, `x` / `y` | Rotate, flip |
 | `g` or `Tab`, middle-click | Thumbnail grid |
+| `F10`, then `Tab` / `Shift+Tab` | Focus and move through viewer controls |
 | `i` | Image info: file name, position in the folder, size and camera details |
-| `Ctrl+P` | Jump to a file by typing part of its name |
+| `Ctrl+P` | Search by filename; use arrows and Enter to open a match |
 | `Delete` / `u` | Move to trash / undo |
 | `F11` | Fullscreen |
 | `Ctrl+,` | Settings |

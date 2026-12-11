@@ -6,13 +6,16 @@ All notable changes to this project are documented here. Format:
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-11
+
 ### Added
 
 - Experimental minimal frontend `rapidimg-nsh` (Native Shell, GTK 4): shows one image and steps through its folder with the arrow keys (`cargo run --release -p rapidimg-nsh`). Not packaged.
+- `F10` focuses the gallery or canvas controls. Tab moves through the controls, including Card size and Information actions, without changing views.
 
 ### Changed
 
-- rapidimg now runs on egui with OpenGL ES (EGL) instead of GPUI and Vulkan. Behavior, keys, settings and config are unchanged, and it shows the first image about 2× sooner (1.9–2.4×; 1.25× for HEIC, where decoding dominates; see `docs/benchmarks.md`). Packages now depend on EGL (`libglvnd`, Debian `libegl1 libwayland-egl1`) instead of the Vulkan loader.
+- rapidimg now runs on egui with OpenGL ES (EGL) instead of GPUI and Vulkan. It shows the first image about 2× sooner (1.9–2.4×; 1.25× for HEIC, where decoding dominates; see `docs/benchmarks.md`). Packages now depend on EGL (`libglvnd`, Debian `libegl1 libwayland-egl1`) instead of the Vulkan loader.
 - With no UI font set (`theme.font = "system"`), or a family that isn't installed, text uses IBM Plex Sans, else Noto Sans, as before. Characters the font lacks come from other installed fonts.
 - HEIC/HEIF photos open about 40% faster (12 MP phone-style photo: 44 → 26 ms; 24 MP: 79 → 44 ms). 10-bit files now decode straight to 8 bits, which rounds the same way as before, and 8-bit files no longer take the 16-bit path. `heif.prefer_10bit` has no effect anymore.
 - Large single-picture HEIC files (as some cameras and encoders write them) decode on all cores through the system libheif (24 MP: 638 → 164 ms). Tiled phone photos stay on the faster built-in decoder, which is also the fallback. `system-libheif` is now a default feature: packages depend on `libheif` (Debian: also `libheif-plugin-libde265`); without the plugin, HEIF still opens through the built-in decoder.
@@ -21,6 +24,16 @@ All notable changes to this project are documented here. Format:
 
 - `g g` goes to the first image, as documented; it did nothing before.
 - With the gallery's folder tree focused (F6), Up/Down/Enter/Escape move, open and leave the tree. Before, the viewer's own bindings took them, so Escape left the gallery.
+- A single `g` switches between the image and gallery after a short pause. Holding it no longer counts as `g g`, and two quick taps still go to the first image.
+- Settings menus fit their options, and Escape closes the open menu before closing Settings. The navigation rail shows a focus outline only during keyboard navigation.
+- Collapsing a populated folder no longer crashes the gallery. Keyboard navigation reveals the right row and returns to the grid when the folder tree is hidden or a thumbnail is clicked. The Card size slider now receives its arrow keys.
+- Jump to file respects the focused button or result. The compact toolbar keeps its controls in groups.
+- Docked and floating Information views keep the title aligned with the Dock/Float and Close buttons. Metadata scrolls below the header instead of overlapping it, and the floating title area works as a drag handle.
+- Custom shortcuts can use Ctrl+C/X/V and Super chords delivered by the compositor. Unbound Ctrl+Q no longer quits the viewer.
+- Jump to file has an editable search field with Wayland clipboard and IME support. Arrow keys and Enter use the same active result. Large listings are searched in the background.
+- Settings reflows at large desktop text sizes. The gallery disables the Folders button when the pane cannot fit, without changing the saved-in-session choice.
+- Rapid preference changes now keep the latest choice, including when closing the app. An older theme or font load cannot replace a newer one.
+- The toolbar and floating Information card raise their opacity only as needed to keep text readable over photos. Desktop reduced-motion changes now apply without restarting.
 
 ## [0.3.0] - 2026-12-09
 
@@ -137,7 +150,8 @@ All notable changes to this project are documented here. Format:
 - `--decode-check` headless canary; `log`/`env_logger` logging (`RUST_LOG`).
 - Packaging: PKGBUILD, `.deb`, AppImage; GitHub Actions building and verifying all three.
 
-[Unreleased]: https://github.com/Alchemist-Aloha/rapidimg/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Alchemist-Aloha/rapidimg/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Alchemist-Aloha/rapidimg/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Alchemist-Aloha/rapidimg/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Alchemist-Aloha/rapidimg/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Alchemist-Aloha/rapidimg/releases/tag/v0.1.0

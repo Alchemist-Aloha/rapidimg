@@ -1,10 +1,13 @@
 //! Desktop settings from the XDG settings portal, read on a dedicated thread: the color
 //! scheme (system dark mode, as GPUI's window appearance), the accent color (GNOME scheme),
-//! the GNOME UI font and the animation preference. Changes to the color scheme and accent
-//! are followed; the font and animation preference are read once, as in the GPUI frontend.
+//! the GNOME UI font and the animation preference. Color, accent and reduced motion are
+//! followed live; the font is read once.
 
-use futures::StreamExt;
+use futures::{StreamExt, stream::SelectAll};
 use rapidimg_core::palette::Rgba;
+
+const GNOME: &str = "org.gnome.desktop.interface";
+const ANIMATIONS: &str = "enable-animations";
 
 /// One portal value, sent to the viewer.
 #[derive(Debug)]
@@ -45,7 +48,7 @@ fn dark(s: ashpd::desktop::settings::ColorScheme) -> bool {
 }
 
 async fn run(send: impl Fn(Portal) -> bool) {
-    use ashpd::desktop::settings::Settings;
+    use ashpd::desktop::settings::{ReducedMotion, Settings};
     let settings = match Settings::new().await {
         Ok(s) => s,
         Err(e) => return log::debug!("no settings portal: {e}"),
@@ -61,10 +64,7 @@ async fn run(send: impl Fn(Portal) -> bool) {
         Err(e) => log::debug!("no portal accent color: {e}"),
     }
     // shortcut: read once; a GNOME font change applies on the next start.
-    match settings
-        .read::<String>("org.gnome.desktop.interface", "font-name")
-        .await
-    {
+    match settings.read::<String>(GNOME, "font-name").await {
         Ok(f) => {
             if !send(Portal::Font(f)) {
                 return;
@@ -72,26 +72,54 @@ async fn run(send: impl Fn(Portal) -> bool) {
         }
         Err(e) => log::debug!("no portal GNOME font: {e}"),
     }
-    match settings
-        .read::<bool>("org.gnome.desktop.interface", "enable-animations")
-        .await
-    {
-        Ok(enable) if !send(Portal::ReducedMotion(!enable)) => return,
-        Ok(_) => {}
-        Err(e) => log::debug!("no portal animation preference: {e}"),
+    let mut changes = SelectAll::new();
+    match settings.receive_color_scheme_changed().await {
+        Ok(s) => changes.push(s.map(|s| Portal::Dark(dark(s))).boxed()),
+        Err(e) => log::debug!("portal scheme changes unavailable: {e}"),
     }
-    let schemes = settings.receive_color_scheme_changed().await;
-    let accents = settings.receive_accent_color_changed().await;
-    let schemes = schemes.map(|s| s.map(|s| Portal::Dark(dark(s))).boxed());
-    let accents = accents.map(|s| s.map(|c| Portal::Accent(accent(c))).boxed());
-    let mut changes = match (schemes, accents) {
-        (Ok(a), Ok(b)) => futures::stream::select(a, b).boxed(),
-        (Ok(a), Err(e)) | (Err(e), Ok(a)) => {
-            log::debug!("portal change stream unavailable: {e}");
-            a
+    match settings.receive_accent_color_changed().await {
+        Ok(s) => changes.push(s.map(|c| Portal::Accent(accent(c))).boxed()),
+        Err(e) => log::debug!("portal accent changes unavailable: {e}"),
+    }
+    let motion = |m| Portal::ReducedMotion(m == ReducedMotion::ReducedMotion);
+    let standard = settings.receive_reduced_motion_changed().await;
+    match settings.reduced_motion().await {
+        Ok(initial) => {
+            if !send(motion(initial)) {
+                return;
+            }
+            match standard {
+                Ok(s) => changes.push(s.map(motion).boxed()),
+                Err(e) => log::debug!("portal motion changes unavailable: {e}"),
+            }
         }
-        (Err(e), Err(_)) => return log::debug!("portal change streams unavailable: {e}"),
-    };
+        Err(e) => {
+            log::debug!("no standard portal motion preference: {e}");
+            let legacy = settings
+                .receive_setting_changed_with_args::<bool>(GNOME, ANIMATIONS)
+                .await;
+            match settings.read::<bool>(GNOME, ANIMATIONS).await {
+                Ok(enable) if !send(Portal::ReducedMotion(!enable)) => return,
+                Ok(_) => {}
+                Err(e) => log::debug!("no GNOME animation preference: {e}"),
+            }
+            match legacy {
+                Ok(s) => changes.push(
+                    s.filter_map(|result| async move {
+                        match result {
+                            Ok(enable) => Some(Portal::ReducedMotion(!enable)),
+                            Err(e) => {
+                                log::warn!("invalid portal animation preference: {e}");
+                                None
+                            }
+                        }
+                    })
+                    .boxed(),
+                ),
+                Err(e) => log::debug!("GNOME animation changes unavailable: {e}"),
+            }
+        }
+    }
     while let Some(p) = changes.next().await {
         if !send(p) {
             break;

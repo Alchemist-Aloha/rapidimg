@@ -39,6 +39,7 @@ pub const DEFAULT_KEYS: &[(&str, &[&str])] = &[
     ("confirm", &["enter"]),
     ("settings", &["ctrl-,"]),
     ("focus_tree", &["f6", "shift-tab"]),
+    ("focus_controls", &["f10"]),
 ];
 
 /// The keystrokes `name` is bound to under `cfg`.

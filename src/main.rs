@@ -6,6 +6,7 @@
 //! window and GL context; the app creator then waits for them, so the window's first frame
 //! already shows the image.
 
+mod clipboard;
 mod keys;
 mod material;
 mod portal;
@@ -38,15 +39,19 @@ enum Started {
 
 struct App {
     viewer: viewer::Viewer,
+    clipboard: clipboard::Clipboard,
 }
 
 impl eframe::App for App {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.viewer.filter_input(raw_input);
+        self.clipboard
+            .input(ctx, raw_input, self.viewer.search_clipboard_session());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.viewer.frame(ui);
+        self.clipboard.output(ui.ctx());
         if self.viewer.wants_quit() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -127,12 +132,11 @@ fn main() -> eframe::Result {
             let _ = boot_tx.send(Started::Image(Box::new(r)));
         });
     }
-    let (font_tx, font_rx) = channel();
+    let (theme_tx, theme_rx) = channel();
     {
         let theme = cfg.theme.clone();
         pool.spawn(move || {
-            let font = rapidimg_core::font::resolve(&theme, None);
-            let _ = font_tx.send(theme::find_faces(font.family.as_deref()));
+            let _ = theme_tx.send(viewer::ResolvedTheme::initial(&theme));
         });
     }
     let viewport = egui::ViewportBuilder::default()
@@ -144,13 +148,14 @@ fn main() -> eframe::Result {
         .with_fullscreen(cfg.general.start_fullscreen);
     let options = eframe::NativeOptions {
         viewport,
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     log::debug!(
         "startup: eframe starting at {} ms",
         rapidimg_core::since_start()
     );
-    eframe::run_native(
+    let result = eframe::run_native(
         "rapidimg",
         options,
         Box::new(move |cc| {
@@ -160,10 +165,7 @@ fn main() -> eframe::Result {
             );
             // Blocks only until the work that started before the window finishes.
             let started = boot_rx.recv().map_err(|e| e.to_string())?;
-            let faces = font_rx.recv().unwrap_or_else(|e| {
-                log::warn!("font lookup did not finish: {e}");
-                None
-            });
+            let theme = theme_rx.recv().map_err(|e| e.to_string())?;
             let ctx = &cc.egui_ctx;
             let launch = match started {
                 Started::Gallery(p) => viewer::Launch::Gallery(p),
@@ -184,8 +186,13 @@ fn main() -> eframe::Result {
                     }
                 })),
             };
-            let viewer = viewer::Viewer::new(ctx, cfg, pool, viewer::Boot { launch, faces });
-            Ok(Box::new(App { viewer }))
+            let viewer = viewer::Viewer::new(ctx, cfg, pool, viewer::Boot { launch, theme });
+            Ok(Box::new(App {
+                viewer,
+                clipboard: clipboard::Clipboard::new(cc),
+            }))
         }),
-    )
+    );
+    viewer::finish_saving_preferences();
+    result
 }

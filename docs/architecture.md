@@ -35,7 +35,9 @@ written per frontend against its toolkit's executor and texture type.
 | `core::lib` | `mark_start` / `since_start` startup clock | — |
 | `core::launch` | `prepare` (path → source, listing, first decode), `rescan`, `decode_entry` with its `decoded … in N ms` log line, `entry_key`, `priority_entry`, `sort_listing` | `config`, `decode`, `source` |
 | `viewer.rs` | View state, scheduler (request/prefetch/cancel), texture cache, `Msg` handling, actions (`run(name)`), key dispatch, timers (`tick`), theme reload | all modules |
-| `viewer/render.rs` | Per-frame layout: canvas (image mesh, checkerboard), toolbar, edge pill, toast, gallery grid, Information panel, Jump to file, pointer input | `viewer`, `material`, `theme` |
+| `viewer/render.rs` | Per-frame layout: canvas (image mesh, checkerboard), toolbar, edge pill, toast, gallery grid, Information panel, pointer input | `viewer`, `material`, `theme` |
+| `viewer/search.rs` | Jump editor, active-result navigation and one-at-a-time ranking of immutable listing snapshots | `core::ui`, `viewer` |
+| `clipboard.rs` | Wayland clipboard worker; translates search-editor clipboard shortcuts only when the editor owns focus | `main`, `smithay-clipboard` |
 | `viewer/tree.rs` | Gallery folder tree: listings, expansion, flattened rows | `core::source` |
 | `viewer/settings.rs` | Settings modal: rail, pages, dropdowns, key capture | `core::ui`, `keys` |
 | `core::source` | `MediaSource` trait, `DirSource`, `ArchiveSource`, sorting, folder-tree listing (`tree_children`, `tree_root`) and folder-jump walk (`neighbor_container`) | `config` |
@@ -45,7 +47,7 @@ written per frontend against its toolkit's executor and texture type.
 | `core::font` | UI font (`UiFont`: family + rem size) from Noctalia, KDE, GNOME (portal) or the config | `config` |
 | `theme.rs` | egui `Palette` (`Color32`) from `core::palette`, visuals, system font faces via fontdb, type scale and GPUI-compatible line heights (`GpuiText`) | `core::palette`, `core::font` |
 | `core::keymap` | Default bindings in display order (`DEFAULT_KEYS`), `[keys]` overrides, action labels | `config` |
-| `core::ui` | Shared constants (thumb size, delays, toast time), Settings choice tables, `grid`, `palette_matches`, `in_window`, `frame_delay_ms`, name and size formatting | — |
+| `core::ui` | Shared constants (thumb size, delays, toast time), Settings choice tables, `grid`, `SearchIndex`, `in_window`, `frame_delay_ms`, name and size formatting | — |
 | `material.rs` | Lucide icons (resvg, tinted, cached), Material 3 buttons, rail items, dialog and toolbar containers | `theme` |
 | `keys.rs` | Keystroke syntax (`ctrl-shift-x`, `g g`), exact-modifier matching, 1 s sequence timeout, key contexts (Main, Palette, Settings, Capture) | `core::keymap` |
 | `portal.rs` | `rapidimg-portal` thread: color-scheme, accent, GNOME font name, reduced motion via ashpd | — |
@@ -119,16 +121,18 @@ written per frontend against its toolkit's executor and texture type.
 - **Watcher thread (`notify`):** one watcher covers `~/.config/rapidimg/` (config and
   `colors.toml`), Noctalia, Luciole, for the KDE scheme or font `~/.config` itself (only
   `kdeglobals` counts) and, for the Noctalia font, Noctalia's state dir (only `settings.toml`
-  counts). A change to `rapidimg.toml` is parsed *on the watcher thread* and sent
-  as `Msg::Config`; other changes send `Msg::Theme`. `arm_watcher` rebuilds it when the theme
-  section changes.
-- **Settings writes:** the settings page applies the new `Config` immediately, then a pool
-  job runs `config::write` (read, edit with `toml_edit`, write a temp file, rename) under a
-  process-wide mutex and replies with `Msg::Saved`. The watcher then delivers an equal config,
-  which `apply_config` ignores.
-- **Portal:** the `rapidimg-portal` thread reads the xdg-desktop-portal color scheme, accent
-  color, GNOME font name and reduced-motion setting through `ashpd` and follows changes. The
-  accent only feeds the GNOME scheme.
+  counts). A change to `rapidimg.toml` sends `Msg::ConfigChanged`; other changes send
+  `Msg::Theme`. `arm_watcher` rebuilds it when the theme section changes.
+- **Settings writes:** the viewer applies the new `Config` immediately. A lazy FIFO worker
+  coalesces edits by key, preserves unrelated TOML, and reads current disk state when the watcher
+  invalidates it. Replies have revisions so an older snapshot cannot undo a newer edit.
+  Unwritten edits are retried on another edit or valid external reload. Normal exit drains the
+  worker after the window closes.
+- **Portal:** the `rapidimg-portal` thread follows XDG color scheme, accent, and reduced motion
+  (or GNOME's animation setting on older portals). GNOME font is read once. Theme/font resolution
+  runs off-thread and only the newest request may apply its result.
+- **Clipboard:** a lazy thread owns text transfers on the application's existing Wayland display.
+  Paste replies only reach the search session that requested them.
 
 | `Msg` | Sent by | Effect |
 | --- | --- | --- |
@@ -139,9 +143,9 @@ written per frontend against its toolkit's executor and texture type.
 | `Jump` | folder-jump job (no preloaded listing) | open the target folder or archive |
 | `Tree` | gallery tree listing job | store one folder's children; rebuild the tree rows |
 | `Theme` | watcher | spawn off-thread theme/font resolution (`reload_theme`) |
-| `ThemeResolved` | theme reload job | `apply_theme` (palette + UI font) |
-| `Config(Result)` | watcher | `apply_config` (or one error toast) |
-| `Saved(Option<err>)` | settings write job | re-arm watcher after first save, or error toast |
+| `ThemeResolved` | theme reload job | apply palette and font if the revision is current |
+| `ConfigChanged` / `Preferences` | watcher / settings worker | ask for a fresh read, then apply a current reply or surface a save failure |
+| `Search` | search ranker | apply matching indices only for the current query and listing; start any newer queued query |
 
 ## Decode pipeline (`decode.rs`)
 
@@ -235,24 +239,29 @@ thumbnails are pinned. Dropping the last `TextureHandle` of an evicted entry fre
 - The canvas toolbar, gallery controls and dialogs share Material 3 components
   (`material.rs`). Missing tonal-container roles are derived once when resolving the selected
   desktop or built-in scheme. Text uses GPUI's 1.618× line height (`GpuiText`) so layouts keep
-  the sizes they had under GPUI. The toolbar's button row is centered with its measured width
-  (`toolbar_row_w`); a frame whose measurement changed is discarded and laid out again.
+  the sizes they had under GPUI. The toolbar wraps and centers complete action groups.
 - Gallery: a `ScrollArea::show_rows` of grid rows. The rows laid out in a frame queue their
   thumbnails (`request_thumb` → `thumbs_queue`, in reading order) and record `gallery_visible`.
   `start_thumbs` caps concurrent decodes at one (Low), two (Balanced), or four (High),
   limited by pool size. It drops queued cells that have scrolled out of view. A listing
   generation prevents late thumbnails from being assigned to a reordered row. Jobs are
   counted until their one `Msg::Thumb` reply even if the source changed in the meantime.
+  Each virtual list uses the same row pitch for keyboard scroll targets and layout.
+  Tree click actions are applied after rendering its visible rows so a collapse can't invalidate
+  the range in use.
   Thumbnails are keyed by listing index. A rescan of the same source re-keys them by name
   (`ByteLru::rekey`), keeping files whose name, size and time are unchanged; trashing shifts the
   later ones down. The generation bump discards in-flight jobs for old indices.
-- The jump palette caches its matches (`PaletteState::matches`) and re-scores only when the
-  query or listing changes.
-- Keys are filtered in `raw_input_hook` before egui widgets see them, so bound keys never
-  reach focus traversal or text fields; unbound keys pass through. `keys::Context` picks the
-  bindings: `Main` normally, `Palette` while the jump palette is open, `Settings` on the
-  settings page (only Escape/Ctrl+, bound) and `Capture` (nothing bound) while a rebind waits.
-  The folder tree, when focused (F6), takes Up/Down/Enter/Escape before the keymap.
+- Jump to file uses a native egui text editor and one active result. It shares its source listing
+  with a single ranking job on the pool. A per-listing index caches normalized names, and the
+  worker keeps only the best displayed results. Revision checks discard old queries and listings.
+- Keys are filtered in `raw_input_hook` before egui widgets see them. Physical key-down state
+  distinguishes repeats from sequence presses because egui annotates repeat after the hook.
+  `keys::Context` picks the bindings: `Main` normally, `Palette` for Jump to file, `Settings`
+  for the dialog, and `Capture` during a rebind. Focused modal controls and popups handle their
+  own keys before viewer navigation. The visible folder tree gets first use of its navigation keys.
+  `F10` explicitly enters the toolbar/Information focus group instead of replacing the main Tab
+  shortcut. Tab stays in that group until Escape, F10, a view change, or pointer use exits it.
 - `viewer::tree` owns the gallery folder panel: listed children per folder, the expanded set and
   flattened rows (rebuilt only when a listing or expansion changes, rendered with `show_rows`).
   `source_ready` reveals each newly opened location by expanding its ancestors from `tree_root`.
@@ -271,9 +280,9 @@ thumbnails are pinned. Dropping the last `TextureHandle` of an evicted entry fre
   from where it was first seen (`toolbar_anchor`, `past_dead_zone`) to show it. Gallery
   columns, preset zoom, cursor anchoring and keyboard pan all use the media size. Manual zoom
   stays a fixed device-pixel ratio. A pointer-triggered info card does not change the layout.
-- egui sizes scroll areas and popups from the previous frame's content. Where that would show a
-  stale size for one frame (Jump to file results, Information details, the toolbar row), the
-  frame calls `request_discard` and is laid out again before it is shown.
+- The Jump to file popup retries layout when its result list grows. The Information dock and cards
+  give the metadata scroll area its own layout rectangle below the header. A floating card is
+  dragged from the title region; its Dock and Close controls sit outside that hit region.
 
 ## Theme
 

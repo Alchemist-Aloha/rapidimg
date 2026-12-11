@@ -29,6 +29,97 @@ pub struct Palette {
     pub error: Color32,
     pub error_container: Color32,
     pub on_error_container: Color32,
+    overlay: Overlay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Overlay {
+    fill: Color32,
+    on_surface: Color32,
+    on_variant: Color32,
+    primary: Color32,
+    minimum_alpha: u8,
+}
+
+fn luminance([r, g, b]: [f32; 3]) -> f32 {
+    let linear = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+fn contrast(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+impl Overlay {
+    fn new(p: &core::Palette) -> Self {
+        let bg = [
+            p.surface_container_high.r,
+            p.surface_container_high.g,
+            p.surface_container_high.b,
+        ];
+        let bg_luma = luminance(bg);
+        let readable = |ink: Rgba| {
+            let luma = luminance([ink.r, ink.g, ink.b]);
+            if ink.a == 1. && contrast(luma, bg_luma) >= 4.55 {
+                (ink, luma)
+            } else if contrast(1., bg_luma) >= contrast(0., bg_luma) {
+                (Rgba::WHITE, 1.)
+            } else {
+                (Rgba::BLACK, 0.)
+            }
+        };
+        let (on_surface, text_luma) = readable(p.on_surface);
+        let (on_variant, muted_luma) = readable(p.on_surface_variant);
+        let (primary, accent_luma) = readable(p.primary);
+        let safe = |alpha: u8| {
+            let a = f32::from(alpha) / 255.;
+            // Bound both sRGB and linear blending over any photo by testing black and white.
+            let low = luminance(bg.map(|v| v * a));
+            let high = bg_luma * a + 1. - a;
+            [text_luma, muted_luma, accent_luma].into_iter().all(|ink| {
+                (ink <= low && contrast(ink, low) >= 4.55)
+                    || (ink >= high && contrast(ink, high) >= 4.55)
+            })
+        };
+        let (mut low, mut high) = (0u8, 255u8);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if safe(mid) { high = mid } else { low = mid + 1 }
+        }
+        Self {
+            fill: color(Rgba {
+                a: 1.,
+                ..p.surface_container_high
+            }),
+            on_surface: color(on_surface),
+            on_variant: color(on_variant),
+            primary: color(primary),
+            minimum_alpha: low,
+        }
+    }
+}
+
+impl Palette {
+    /// Photo-overlay colors and fill, clamped so arbitrary photos cannot wash out the ink.
+    pub fn photo_overlay(self, opacity: f32) -> (Self, Color32) {
+        let ink = self.overlay;
+        let fill = fade(ink.fill, opacity.max(f32::from(ink.minimum_alpha) / 255.));
+        (
+            Self {
+                on_surface: ink.on_surface,
+                on_surface_variant: ink.on_variant,
+                primary: ink.primary,
+                ..self
+            },
+            fill,
+        )
+    }
 }
 
 fn color(c: Rgba) -> Color32 {
@@ -58,6 +149,7 @@ impl From<core::Palette> for Palette {
             error: color(p.error),
             error_container: color(p.error_container),
             on_error_container: color(p.on_error_container),
+            overlay: Overlay::new(&p),
         }
     }
 }
@@ -263,5 +355,43 @@ impl GpuiText for egui::RichText {
     fn gpui(self, font: FontId) -> Self {
         let h = font.size * 1.618;
         self.font(font).line_height(Some(h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn photo_overlays_keep_ink_readable_over_black_and_white_photos() {
+        for mode in [
+            rapidimg_core::config::ThemeMode::Dark,
+            rapidimg_core::config::ThemeMode::Light,
+        ] {
+            let cfg = rapidimg_core::config::Theme {
+                source: "github".into(),
+                mode,
+                ..Default::default()
+            };
+            let (p, _) = core::resolve(&cfg, true, None);
+            let rgb = |c: Color32| {
+                let [r, g, b, _] = c.to_srgba_unmultiplied();
+                [r, g, b].map(|v| f32::from(v) / 255.)
+            };
+            let (ink, fill) = Palette::from(p).photo_overlay(0.1);
+            assert!(fill.a() > 26);
+            let a = f32::from(fill.a()) / 255.;
+            let background = rgb(fill);
+            let bg = luminance(background);
+            for color in [ink.on_surface, ink.on_surface_variant, ink.primary] {
+                let text = luminance(rgb(color));
+                for photo in [0., 1.] {
+                    let srgb = luminance(background.map(|v| v * a + photo * (1. - a)));
+                    let linear = bg * a + photo * (1. - a);
+                    assert!(contrast(text, srgb) >= 4.5, "{cfg:?}, {text} vs {srgb}");
+                    assert!(contrast(text, linear) >= 4.5, "{cfg:?}, {text} vs {linear}");
+                }
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 # Maintainer: AlchemistAloha
 pkgname=rapidimg
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='Wayland-only, GPU-accelerated image viewer with RAW, HEIF and archive support'
 arch=('x86_64' 'aarch64')

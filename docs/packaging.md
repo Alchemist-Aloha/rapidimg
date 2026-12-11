@@ -20,9 +20,10 @@ Action versions and runner labels are pinned exactly; bump them together.
 
 ## Releasing
 
-1. Update `version` in `Cargo.toml`, run `cargo build` (updates `Cargo.lock`), add a
-   `CHANGELOG.md` section.
-2. Commit, tag `vX.Y.Z`, push the tag. CI builds, verifies and publishes.
+1. Bump `version` in the rapidimg manifests and `pkgver` in `packaging/PKGBUILD`, update
+   `Cargo.lock`, and add a dated `CHANGELOG.md` section.
+2. Commit, tag `vX.Y.Z`, and push. CI builds and verifies the packages before creating a draft.
+3. Check the draft's notes and assets, then publish it.
 
 ## Local builds
 
@@ -51,6 +52,9 @@ automatic dependency detection misses them. They are listed explicitly:
   runner's (Ubuntu 26.04). libheif's codec plugins are not bundled: on a host without the
   libde265 plugin, libheif fails and HEIF decodes through the built-in heic-rs (slower only on
   large single-picture files).
+
+Jump to file uses the existing Wayland connection for clipboard support; it does not add X11 or
+require a clipboard command-line tool.
 
 ## Installed files
 

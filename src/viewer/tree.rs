@@ -15,6 +15,10 @@ use rapidimg_core::source::{self, Node};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+pub(super) fn folders_fit(width: f32) -> bool {
+    width >= 480.
+}
+
 /// One visible line of the tree.
 struct Row {
     path: PathBuf,
@@ -24,6 +28,11 @@ struct Row {
     expanded: bool,
     /// Not known to be empty (an unlisted folder may still have children).
     expandable: bool,
+}
+
+enum RowAction {
+    Toggle(usize),
+    Open(usize),
 }
 
 /// Folder tree state; rows are rebuilt only when a listing or expansion changes.
@@ -184,9 +193,11 @@ impl Viewer {
             || !self.gallery
             || self.settings.is_some()
             || self.palette.is_some()
+            || self.tree_width(self.workspace().content.x) == 0.
             || ks.ctrl
             || ks.alt
             || ks.platform
+            || ks.shift
             || self.tree.rows.is_empty()
         {
             return false;
@@ -261,11 +272,12 @@ impl Viewer {
         if !self.gallery {
             return;
         }
-        if self.tree.focused {
+        if !folders_fit(self.workspace().content.x) {
             self.tree.focused = false;
             return;
         }
-        if self.workspace().content.x < 480. {
+        if self.tree.focused {
+            self.tree.focused = false;
             return;
         }
         self.tree.open = true;
@@ -280,11 +292,12 @@ impl Viewer {
             );
         }
         self.tree.focused = true;
+        self.tree.scroll_to = self.tree.cursor.map(|i| (i, false));
     }
 
     /// Panel width for a gallery `width`; zero when closed or the window is too narrow.
     pub(super) fn tree_width(&self, width: f32) -> f32 {
-        if !self.tree.open || width < 480. {
+        if !self.tree.open || !folders_fit(width) {
             return 0.;
         }
         (width * 0.3).clamp(180., 280.)
@@ -301,13 +314,16 @@ impl Viewer {
         let inner = rect.shrink(8.);
         let mut lui = ui.new_child(UiBuilder::new().max_rect(inner));
         lui.set_clip_rect(inner);
+        lui.spacing_mut().item_spacing.y = 0.;
+        lui.ctx().accesskit_node_builder(lui.unique_id(), |node| {
+            node.set_role(egui::Role::Tree);
+            node.set_label("Folders");
+        });
         // A click in the panel focuses the tree.
         if ui.ctx().input(|i| i.pointer.primary_pressed())
-            && ui
-                .ctx()
-                .pointer_latest_pos()
-                .is_some_and(|pos| rect.contains(pos))
-            && !super::render::pointer_over_area(ui.ctx())
+            && ui.ctx().pointer_latest_pos().is_some_and(|pos| {
+                rect.contains(pos) && !super::render::pointer_over_area(ui.ctx(), pos)
+            })
         {
             self.tree.focused = true;
         }
@@ -335,10 +351,13 @@ impl Viewer {
         }
         let p = *p;
         let out = area.show_rows(&mut lui, row_h, self.tree.rows.len(), |ui, range| {
-            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            let mut action = None;
             for i in range {
-                self.tree_row(ui, &p, t, i, inner.width(), row_h);
+                if let Some(clicked) = self.tree_row(ui, &p, t, i, inner.width(), row_h) {
+                    action = Some(clicked);
+                }
             }
+            action
         });
         lui.ctx().data_mut(|d| {
             d.insert_temp(
@@ -346,9 +365,34 @@ impl Viewer {
                 out.state.clamped_offset().y,
             )
         });
+        // Applying a click can rebuild the flattened rows. Do it after the virtual list
+        // finishes rendering the range it calculated from the original rows.
+        match out.inner {
+            Some(RowAction::Toggle(i)) => {
+                let path = self.tree.rows[i].path.clone();
+                self.tree.cursor = Some(i);
+                self.toggle_tree(&path);
+            }
+            Some(RowAction::Open(i)) => {
+                self.tree.cursor = Some(i);
+                self.tree.focused = true;
+                if self.source.location() != self.tree.rows[i].path {
+                    self.open(self.tree.rows[i].path.clone(), None);
+                }
+            }
+            None => {}
+        }
     }
 
-    fn tree_row(&mut self, ui: &mut Ui, p: &Palette, t: Type, i: usize, width: f32, h: f32) {
+    fn tree_row(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        t: Type,
+        i: usize,
+        width: f32,
+        h: f32,
+    ) -> Option<RowAction> {
         let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
         let active = self.source.location();
         let r = &self.tree.rows[i];
@@ -377,8 +421,7 @@ impl Viewer {
         } else {
             Icon::FolderClosed
         };
-        let (expandable, expanded, name, path) =
-            (r.expandable, r.expanded, r.name.clone(), r.path.clone());
+        let (expandable, expanded, name) = (r.expandable, r.expanded, &r.name);
         let depth = r.depth;
         let mut row = ui.new_child(
             UiBuilder::new()
@@ -401,7 +444,7 @@ impl Viewer {
                 &mut self.icons,
                 chevron,
                 label,
-                &p.clone(),
+                p,
                 false,
                 vec2(28., 28.),
                 true,
@@ -421,17 +464,51 @@ impl Viewer {
             Weight::Regular
         };
         let font = t.font(0.875, weight);
-        let cut = super::render::middle_cut(&row, &name, &font, row.available_width());
+        let cut = super::render::middle_cut(&row, name, &font, row.available_width());
         row.label(RichText::new(cut).gpui(font).color(fg));
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, current, &name));
-        if toggled {
-            self.toggle_tree(&path);
-        } else if resp.clicked() {
-            self.tree.cursor = Some(i);
-            self.tree.focused = true;
-            if self.source.location() != path {
-                self.open(path, None);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, current, name));
+        ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_level(depth + 1);
+            if expandable {
+                node.set_expanded(expanded);
             }
+        });
+        if toggled {
+            Some(RowAction::Toggle(i))
+        } else if resp.clicked() {
+            Some(RowAction::Open(i))
+        } else {
+            None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewer::tests::Gui;
+
+    #[test]
+    fn collapsing_a_rendered_subtree_and_hiding_the_rail_leave_gallery_keys_active() {
+        let mut gui = Gui::new(vec2(800., 600.), true);
+        let path = PathBuf::from("/photos");
+        let tree = &mut gui.viewer.tree;
+        tree.root = Some(path.clone());
+        tree.expanded.insert(path.clone());
+        tree.children.insert(
+            path.clone(),
+            vec![Node {
+                path: path.join("trip"),
+                archive: false,
+            }],
+        );
+        tree.rebuild(&path);
+        let out = gui.frame(vec![]);
+        gui.click(Gui::control(&out, "Collapse folder"));
+        assert_eq!(gui.viewer.tree.rows.len(), 1);
+        let out = gui.frame(vec![]);
+        gui.click(Gui::control(&out, "Hide folders"));
+        gui.tap(egui::Key::Escape);
+        assert!(!gui.viewer.gallery);
     }
 }
