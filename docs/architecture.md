@@ -246,9 +246,10 @@ thumbnails are pinned. Dropping the last `TextureHandle` of an evicted entry fre
   limited by pool size. It drops queued cells that have scrolled out of view. A listing
   generation prevents late thumbnails from being assigned to a reordered row. Jobs are
   counted until their one `Msg::Thumb` reply even if the source changed in the meantime.
+  Failed previews are remembered until the listing is refreshed, preventing repaint-driven retries.
   Each virtual list uses the same row pitch for keyboard scroll targets and layout.
-  Tree click actions are applied after rendering its visible rows so a collapse can't invalidate
-  the range in use.
+  Gallery and tree click actions are applied after rendering their visible rows so a view change
+  or collapse can't invalidate the range in use. Pointer selection leaves the grid scroll position alone.
   Thumbnails are keyed by listing index. A rescan of the same source re-keys them by name
   (`ByteLru::rekey`), keeping files whose name, size and time are unchanged; trashing shifts the
   later ones down. The generation bump discards in-flight jobs for old indices.
@@ -264,6 +265,7 @@ thumbnails are pinned. Dropping the last `TextureHandle` of an evicted entry fre
   shortcut. Tab stays in that group until Escape, F10, a view change, or pointer use exits it.
 - `viewer::tree` owns the gallery folder panel: listed children per folder, the expanded set and
   flattened rows (rebuilt only when a listing or expansion changes, rendered with `show_rows`).
+  Row identity follows the path, so an asynchronous branch expansion does not move keyboard focus.
   `source_ready` reveals each newly opened location by expanding its ancestors from `tree_root`.
   Collapsing drops that folder's listing, so the next expand re-lists it on the pool.
 - `viewer::settings` renders only the selected page, with a scroll area separate from the rail.

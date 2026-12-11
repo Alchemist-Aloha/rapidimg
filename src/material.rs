@@ -147,6 +147,9 @@ fn focus_ring(ui: &Ui, resp: &Response, radius: f32, p: &Palette) {
     }
 }
 
+/// Default icon-button hit target, shared with fixed-width action groups.
+pub(crate) const ICON_BUTTON_SIZE: Vec2 = vec2(36., 40.);
+
 /// A 36 × 40 icon button with a tooltip; `selected` uses the tonal container.
 pub fn icon_button(
     ui: &mut Ui,
@@ -156,7 +159,7 @@ pub fn icon_button(
     p: &Palette,
     selected: bool,
 ) -> Response {
-    icon_button_sized(ui, icons, icon, label, p, selected, vec2(36., 40.), true)
+    icon_button_sized(ui, icons, icon, label, p, selected, ICON_BUTTON_SIZE, true)
 }
 
 /// [`icon_button`] at another size; `enabled = false` greys it out and ignores clicks.

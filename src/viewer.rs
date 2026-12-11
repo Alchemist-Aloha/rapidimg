@@ -471,6 +471,8 @@ pub struct Viewer {
     inflight: HashSet<Key>,
     thumbs: ByteLru<usize, Thumb>,
     thumbs_inflight: HashSet<usize>,
+    /// Failed previews stay failed until a fresh listing instead of decoding every frame.
+    thumbs_failed: HashSet<usize>,
     thumbs_generation: u64,
     thumbs_running: usize,
     /// Thumbnails wanted by the grid, in reading order, not yet started (see `start_thumbs`).
@@ -675,6 +677,7 @@ impl Viewer {
             error: None,
             inflight: HashSet::new(),
             thumbs_inflight: HashSet::new(),
+            thumbs_failed: HashSet::new(),
             thumbs_generation: 0,
             thumbs_running: 0,
             thumbs_queue: VecDeque::new(),
@@ -852,6 +855,7 @@ impl Viewer {
     fn rekey_thumbs(&mut self, f: impl Fn(&usize) -> Option<usize>) {
         self.thumbs_generation += 1;
         self.thumbs_inflight.clear();
+        self.thumbs_failed.clear();
         self.thumbs_queue.clear();
         self.gallery_visible = 0..0;
         // Dropped handles free their textures.
@@ -1206,6 +1210,7 @@ impl Viewer {
                             .as_ref()
                             .is_some_and(|s| s.key.0 == self.key(self.index)));
                 self.source = source;
+                self.thumbs_failed.clear();
                 if entries != *self.entries {
                     if same_source {
                         // Keep thumbnails of unchanged files (same name, size and time).
@@ -1277,6 +1282,8 @@ impl Viewer {
                     if let Some(img) = img {
                         let visible = &self.gallery_visible;
                         self.thumbs.insert(idx, Thumb(img), |i| visible.contains(i));
+                    } else {
+                        self.thumbs_failed.insert(idx);
                     }
                 }
                 self.start_thumbs();
@@ -1674,6 +1681,7 @@ impl Viewer {
     /// Queue a grid cell's thumbnail; `start_thumbs` decodes it while it stays visible.
     fn request_thumb(&mut self, idx: usize) {
         if !self.thumbs.contains(&idx)
+            && !self.thumbs_failed.contains(&idx)
             && !self.thumbs_inflight.contains(&idx)
             && !self.thumbs_queue.contains(&idx)
         {
@@ -3114,6 +3122,96 @@ mod tests {
         let out = gui.frame(vec![]);
         let selected = Gui::control(&out, "0799.png");
         assert!(selected.y > 60. && selected.y < 260., "{selected:?}");
+    }
+
+    #[test]
+    fn gallery_header_keeps_actions_trailing_with_long_names_and_docked_information() {
+        let name = "A very long gallery name – 写真集 – from the archive";
+        for (size, rem, dock, wrapped) in [
+            (vec2(800., 600.), 16., false, false),
+            (vec2(720., 520.), 16., true, false),
+            (vec2(320., 240.), 32., true, true),
+        ] {
+            let mut gui = Gui::new(size, true);
+            gui.viewer.font.rem = Some(rem);
+            gui.viewer.show_info = dock;
+            gui.viewer.loading_source = false;
+            gui.viewer.source = Arc::new(DirSource::new(PathBuf::from("/photos").join(name)));
+            gui.viewer.entries = listing(1);
+            gui.viewer.memory.thumb_jobs = 0;
+            let out = gui.frame(vec![]);
+            let title = Gui::control(&out, name);
+            let count = out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "1 image" => {
+                        Some(Rect::from_min_size(text.pos, text.galley.size()))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let right = gui.viewer.workspace().rect().right();
+            let actions = [
+                "Card size",
+                "Canvas",
+                "Jump to file",
+                "Information",
+                "Settings",
+            ]
+            .map(|label| Gui::control(&out, label));
+            assert!((actions[4].x + 18. - (right - 16.)).abs() < 0.5);
+            assert!(
+                actions
+                    .windows(2)
+                    .all(|pair| (pair[1].x - pair[0].x - 40.).abs() < 0.5
+                        && (pair[1].y - pair[0].y).abs() < 0.5)
+            );
+            assert!(title.y < count.top());
+            if wrapped {
+                assert!(count.bottom() < actions[0].y - 20.);
+            } else {
+                assert!(title.y < actions[0].y && actions[0].y < count.center().y);
+            }
+            gui.click(actions[4]);
+            assert!(gui.viewer.settings.is_some());
+        }
+    }
+
+    #[test]
+    fn gallery_single_click_stays_put_and_double_click_opens_that_card() {
+        let mut gui = Gui::new(vec2(800., 600.), true);
+        gui.viewer.entries = listing(50);
+        gui.viewer.memory.thumb_jobs = 0;
+        let out = gui.frame(vec![]);
+        let card = Gui::control(&out, "0006.png");
+        gui.click(card);
+        assert_eq!(gui.viewer.index, 6);
+        assert!(gui.viewer.gallery);
+        let out = gui.frame(vec![]);
+        assert_eq!(Gui::control(&out, "0006.png"), card);
+        gui.click(card);
+        assert_eq!(gui.viewer.index, 6);
+        assert!(!gui.viewer.gallery);
+    }
+
+    #[test]
+    fn failed_thumbnail_stops_retrying_and_reports_an_unavailable_preview() {
+        let mut gui = Gui::new(vec2(800., 600.), true);
+        gui.viewer.entries = listing(1);
+        gui.viewer.memory.thumb_jobs = 0;
+        gui.viewer.thumbs_running = 1;
+        gui.viewer.on_msg(Msg::Thumb {
+            generation: gui.viewer.thumbs_generation,
+            idx: 0,
+            img: None,
+        });
+        let out = gui.frame(vec![]);
+        let update = out.platform_output.accesskit_update.unwrap();
+        assert!(update.nodes.iter().any(|(_, node)| {
+            node.label() == Some("0000.png") && node.description() == Some("Thumbnail unavailable")
+        }));
+        assert!(gui.viewer.thumbs_queue.is_empty());
     }
 
     #[test]

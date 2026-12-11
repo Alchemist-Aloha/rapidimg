@@ -6,10 +6,9 @@
 use super::{Msg, Viewer};
 use crate::keys::Keystroke;
 use crate::material::{self, Icon};
-use crate::theme::GpuiText;
 use crate::theme::{Palette, Type, Weight};
 use eframe::egui::{
-    self, Align, Color32, Id, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2,
+    self, Align, Color32, CursorIcon, Id, Layout, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2,
 };
 use rapidimg_core::source::{self, Node};
 use std::collections::{HashMap, HashSet};
@@ -82,10 +81,19 @@ impl FolderTree {
             );
             self.walk(root, name, 0, false, &mut rows);
         }
-        self.rows = rows;
         if let Some(cur) = self.cursor {
-            self.cursor = (!self.rows.is_empty()).then(|| cur.min(self.rows.len() - 1));
+            // Async expansion can insert rows above the focused folder. Keep its path, or
+            // fall back to a visible ancestor if that branch was collapsed.
+            self.cursor = self
+                .rows
+                .get(cur)
+                .and_then(|old| rows.iter().rposition(|row| old.path.starts_with(&row.path)))
+                .or_else(|| (!rows.is_empty()).then(|| cur.min(rows.len() - 1)));
+            if self.focused && self.cursor != Some(cur) {
+                self.scroll_to = self.cursor.map(|i| (i, false));
+            }
         }
+        self.rows = rows;
         if self.scroll_to_active
             && let Some(i) = self.rows.iter().position(|r| r.path == active)
         {
@@ -327,7 +335,7 @@ impl Viewer {
         {
             self.tree.focused = true;
         }
-        let row_h = 32.;
+        let row_h = (t.line(&t.font(0.875, Weight::Regular)) + 8.).max(32.);
         let mut area = egui::ScrollArea::vertical()
             .id_salt("folder-tree")
             .auto_shrink([false, false]);
@@ -352,8 +360,9 @@ impl Viewer {
         let p = *p;
         let out = area.show_rows(&mut lui, row_h, self.tree.rows.len(), |ui, range| {
             let mut action = None;
+            let width = ui.available_width();
             for i in range {
-                if let Some(clicked) = self.tree_row(ui, &p, t, i, inner.width(), row_h) {
+                if let Some(clicked) = self.tree_row(ui, &p, t, i, width, row_h) {
                     action = Some(clicked);
                 }
             }
@@ -393,9 +402,12 @@ impl Viewer {
         width: f32,
         h: f32,
     ) -> Option<RowAction> {
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
+        let (_, rect) = ui.allocate_space(vec2(width, h));
         let active = self.source.location();
         let r = &self.tree.rows[i];
+        let resp = ui
+            .interact(rect, Id::unique(("folder-row", &r.path)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
         let current = r.path == active;
         let focused_row = self.tree.focused && self.tree.cursor == Some(i);
         let (bg, fg) = if current {
@@ -423,10 +435,14 @@ impl Viewer {
         };
         let (expandable, expanded, name) = (r.expandable, r.expanded, &r.name);
         let depth = r.depth;
+        // Indentation yields to the label on deep branches.
+        let name_width = (3. * t.rem).min(width / 2.);
+        let indent = (16. * depth as f32).min((width - 66. - name_width).max(0.));
         let mut row = ui.new_child(
             UiBuilder::new()
+                .id_salt(&r.path)
                 .max_rect(Rect::from_min_max(
-                    pos2(rect.left() + 4. + 16. * depth as f32, rect.top()),
+                    pos2(rect.left() + 4. + indent, rect.top()),
                     pos2(rect.right() - 8., rect.bottom()),
                 ))
                 .layout(Layout::left_to_right(Align::Center)),
@@ -449,6 +465,7 @@ impl Viewer {
                 vec2(28., 28.),
                 true,
             )
+            .on_hover_cursor(CursorIcon::PointingHand)
             .clicked()
             {
                 toggled = true;
@@ -465,7 +482,7 @@ impl Viewer {
         };
         let font = t.font(0.875, weight);
         let cut = super::render::middle_cut(&row, name, &font, row.available_width());
-        row.label(RichText::new(cut).gpui(font).color(fg));
+        super::render::truncated(&mut row, &cut, font, fg);
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, current, name));
         ui.ctx().accesskit_node_builder(resp.id, |node| {
             node.set_level(depth + 1);
@@ -510,5 +527,72 @@ mod tests {
         gui.click(Gui::control(&out, "Hide folders"));
         gui.tap(egui::Key::Escape);
         assert!(!gui.viewer.gallery);
+    }
+
+    #[test]
+    fn folder_name_and_chevron_have_a_hand_cursor_at_large_text_scale() {
+        let mut gui = Gui::new(vec2(500., 440.), true);
+        gui.viewer.font.rem = Some(32.);
+        let path = gui.viewer.source.location().to_path_buf();
+        let tree = &mut gui.viewer.tree;
+        let name = "Trip";
+        tree.rows.push(Row {
+            path,
+            name: name.into(),
+            depth: 12,
+            archive: false,
+            expanded: false,
+            expandable: true,
+        });
+        let out = gui.frame(vec![]);
+        let chevron = Gui::control(&out, "Expand folder");
+        let text = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == name => {
+                    Some(Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(text.right() <= gui.viewer.tree_width(500.) - 8.);
+        assert!((text.center().y - chevron.y).abs() <= 1.);
+        for pos in [text.center(), chevron] {
+            let out = gui.frame(vec![egui::Event::PointerMoved(pos)]);
+            assert_eq!(out.platform_output.cursor_icon, CursorIcon::PointingHand);
+        }
+        gui.click(text.center());
+        assert!(gui.viewer.tree.focused);
+        assert_eq!(gui.viewer.tree.cursor, Some(0));
+    }
+
+    #[test]
+    fn loading_an_earlier_branch_keeps_keyboard_navigation_on_the_same_folder() {
+        let path = PathBuf::from("/photos");
+        let first = path.join("early");
+        let second = path.join("later");
+        let last = path.join("last");
+        let node = |p: &Path| Node {
+            path: p.to_path_buf(),
+            archive: false,
+        };
+        let mut gui = Gui::new(vec2(800., 600.), true);
+        let tree = &mut gui.viewer.tree;
+        tree.root = Some(path.clone());
+        tree.children
+            .insert(path.clone(), vec![node(&first), node(&second), node(&last)]);
+        tree.expanded.extend([path.clone(), first.clone()]);
+        tree.pending.insert(first.clone());
+        tree.rebuild(&path);
+        gui.tap(egui::Key::F6);
+        gui.tap(egui::Key::ArrowDown);
+        gui.tap(egui::Key::ArrowDown);
+
+        let subfolder = first.join("subfolder");
+        gui.viewer.tree_listed(first, vec![node(&subfolder)]);
+        gui.tap(egui::Key::ArrowDown);
+        let tree = &gui.viewer.tree;
+        assert_eq!(tree.rows[tree.cursor.unwrap()].path, last);
     }
 }

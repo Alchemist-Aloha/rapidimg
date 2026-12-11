@@ -6,6 +6,12 @@ All notable changes to this project are documented here. Format:
 
 ## [Unreleased]
 
+### Fixed
+
+- The gallery app bar keeps its actions at the right edge, moving them below the title when space is tight.
+- Folder names and expand arrows use a hand cursor. Deep folders keep room for names, larger text no longer clips, and loading new branches no longer moves keyboard focus to a different folder.
+- Clicking a thumbnail no longer shifts it out from under the pointer before the second click. Failed previews show an unavailable indicator instead of retrying continuously.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

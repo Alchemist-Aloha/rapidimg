@@ -520,74 +520,11 @@ impl Viewer {
     fn render_gallery(&mut self, ui: &mut Ui, p: &Palette, t: Type, content: Rect) {
         let saved = config::tile_size(self.cfg.view.gallery_tile_size);
         let tile = self.tile_drag.unwrap_or(saved);
-        // Top bar.
-        let bar = Frame::new()
-            .fill(p.surface_container)
-            .inner_margin(Margin::symmetric(16, 8))
-            .show(ui, |ui| {
-                ui.set_width(content.width() - 32.);
-                // Top-aligned: a centred row would start the zero-height title column halfway
-                // down its minimum height. The tools still centre on the title block's height.
-                ui.horizontal_top(|ui| {
-                    let tools_w = 4. * 36. + 2. * 36. + 6. * 4.;
-                    let title = ui.allocate_ui_with_layout(
-                        vec2((ui.available_width() - tools_w).max(40.), 0.),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.;
-                            let font = t.font(1.125, Weight::Medium);
-                            let label = middle_cut(
-                                ui,
-                                &self.source.source_label(),
-                                &font,
-                                ui.available_width(),
-                            );
-                            ui.label(RichText::new(label).gpui(font).color(p.on_surface));
-                            ui.label(
-                                RichText::new(format!("{} images", self.entries.len()))
-                                    .gpui(t.xs())
-                                    .color(p.on_surface_variant),
-                            );
-                        },
-                    );
-                    // Bounded to the title's height: unbounded, Center would use the page's.
-                    let h = title.response.rect.height().max(36.);
-                    let size = vec2(ui.available_width(), h);
-                    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.;
-                        let enabled = super::tree::folders_fit(content.width());
-                        let (label, icon) = if !enabled {
-                            ("Widen the gallery to show folders", Icon::PanelLeftOpen)
-                        } else if self.tree.open {
-                            ("Hide folders", Icon::PanelLeftClose)
-                        } else {
-                            ("Show folders", Icon::PanelLeftOpen)
-                        };
-                        let response = material::icon_button_sized(
-                            ui,
-                            &mut self.icons,
-                            icon,
-                            label,
-                            p,
-                            enabled && self.tree.open,
-                            vec2(36., 40.),
-                            enabled,
-                        );
-                        if enabled {
-                            self.control(&response);
-                            if response.clicked() {
-                                self.tree.open = !self.tree.open;
-                            }
-                        }
-                        self.tile_size_popover(ui, p, t, tile, saved);
-                        self.viewer_tools(ui, p);
-                    });
-                });
-            });
-        let below = Rect::from_min_max(
-            pos2(content.left(), bar.response.rect.bottom()),
-            content.max,
-        );
+        let bottom = self.gallery_header(ui, p, t, tile, saved, content.width());
+        if !self.gallery {
+            return;
+        }
+        let below = Rect::from_min_max(pos2(content.left(), bottom), content.max);
         let tree_w = self.tree_width(content.width());
         if tree_w == 0. {
             self.tree.focused = false;
@@ -625,8 +562,9 @@ impl Viewer {
         }
         let p = *p;
         let label_font = t.xs();
-        area.show_rows(&mut gui, row_h, rows, |ui, range| {
+        let click = area.show_rows(&mut gui, row_h, rows, |ui, range| {
             self.gallery_visible = range.start * cols..range.end * cols;
+            let mut click = None;
             for row in range {
                 let (row_rect, _) =
                     ui.allocate_exact_size(vec2(grid_rect.width(), row_h), Sense::hover());
@@ -635,11 +573,140 @@ impl Viewer {
                     // Centred in the row, as GPUI's `h_flex` rows placed the cards.
                     let y = row_rect.top() + GRID_INSET / 2.;
                     let cell = Rect::from_min_size(pos2(x, y), vec2(tile, tile_h));
-                    self.gallery_cell(ui, &p, t, &label_font, i, cell);
+                    if let Some(open) = self.gallery_cell(ui, &p, t, &label_font, i, cell) {
+                        click = Some((i, open));
+                    }
                 }
             }
             self.start_thumbs();
+            click
         });
+        if let Some((index, open)) = click.inner {
+            self.tree.focused = false;
+            self.set_index(index);
+            // The clicked card is already visible. Keep it under the pointer for a double-click.
+            self.gallery_scroll_to = None;
+            if open {
+                self.set_gallery(false);
+            }
+        }
+    }
+
+    fn gallery_header(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        t: Type,
+        tile: f32,
+        saved: f32,
+        width: f32,
+    ) -> f32 {
+        const INSET: i8 = 16;
+        const GAP: f32 = 4.;
+        let button = material::ICON_BUTTON_SIZE;
+        let tools_w = 6. * button.x + 5. * GAP;
+        let inner_w = width - 2. * f32::from(INSET);
+        let title_font = t.font(1.125, Weight::Medium);
+        let count_font = t.xs();
+        let title_h = t.line(&title_font) + t.line(&count_font);
+        let wrap = inner_w - tools_w - 2. * GAP < 6. * t.rem;
+        let height = if wrap {
+            title_h + GAP + button.y
+        } else {
+            title_h.max(button.y)
+        };
+        Frame::new()
+            .fill(p.surface_container)
+            .inner_margin(Margin::symmetric(INSET, 8))
+            .show(ui, |ui| {
+                let (bar, _) = ui.allocate_exact_size(vec2(inner_w, height), Sense::hover());
+                let tools = Rect::from_min_size(
+                    pos2(
+                        bar.right() - tools_w,
+                        if wrap {
+                            bar.bottom() - button.y
+                        } else {
+                            bar.center().y - button.y / 2.
+                        },
+                    ),
+                    vec2(tools_w, button.y),
+                );
+                let title = Rect::from_min_size(
+                    pos2(
+                        bar.left(),
+                        if wrap {
+                            bar.top()
+                        } else {
+                            bar.center().y - title_h / 2.
+                        },
+                    ),
+                    vec2(
+                        if wrap {
+                            inner_w
+                        } else {
+                            tools.left() - bar.left() - 2. * GAP
+                        },
+                        title_h,
+                    ),
+                );
+                let mut title_ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(title)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                title_ui.spacing_mut().item_spacing.y = 0.;
+                let source = self.source.source_label();
+                let label = middle_cut(&title_ui, &source, &title_font, title.width());
+                let heading = truncated(&mut title_ui, &label, title_font, p.on_surface);
+                heading
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Heading, true, &source));
+                if label != source {
+                    heading.on_hover_text(source);
+                }
+                let count = self.entries.len();
+                let caption = if count == 1 {
+                    "1 image".into()
+                } else {
+                    format!("{count} images")
+                };
+                truncated(&mut title_ui, &caption, count_font, p.on_surface_variant);
+
+                let mut actions = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(tools)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                actions.spacing_mut().item_spacing.x = GAP;
+                let enabled = super::tree::folders_fit(width);
+                let (label, icon) = if !enabled {
+                    ("Widen the gallery to show folders", Icon::PanelLeftOpen)
+                } else if self.tree.open {
+                    ("Hide folders", Icon::PanelLeftClose)
+                } else {
+                    ("Show folders", Icon::PanelLeftOpen)
+                };
+                let response = material::icon_button_sized(
+                    &mut actions,
+                    &mut self.icons,
+                    icon,
+                    label,
+                    p,
+                    enabled && self.tree.open,
+                    button,
+                    enabled,
+                );
+                if enabled {
+                    self.control(&response);
+                    if response.clicked() {
+                        self.tree.open = !self.tree.open;
+                    }
+                }
+                self.tile_size_popover(&mut actions, p, t, tile, saved);
+                self.viewer_tools(&mut actions, p);
+            })
+            .response
+            .rect
+            .bottom()
     }
 
     fn gallery_cell(
@@ -650,10 +717,13 @@ impl Viewer {
         font: &egui::FontId,
         i: usize,
         cell: Rect,
-    ) {
+    ) -> Option<bool> {
         self.request_thumb(i);
+        let unavailable = self.thumbs_failed.contains(&i);
         let selected = i == self.index;
-        let resp = ui.interact(cell, Id::unique(("cell", i)), Sense::click());
+        let resp = ui
+            .interact(cell, Id::unique(("cell", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let hovered = resp.hovered();
         let (bg, fg) = match (selected, hovered) {
             (true, _) => (p.secondary_container, p.on_secondary_container),
@@ -670,7 +740,7 @@ impl Viewer {
                 egui::StrokeKind::Inside,
             );
         }
-        let label = base_name(&self.entries[i].name).to_string();
+        let label = base_name(&self.entries[i].name);
         let line = t.line(font);
         let inner = cell.shrink(8.);
         let label_h = line * 2.;
@@ -691,36 +761,38 @@ impl Viewer {
                     Color32::WHITE,
                 );
             }
+            None if unavailable => {
+                self.icons
+                    .paint(ui, Icon::Info, img_rect, 20., p.on_surface_variant);
+            }
             None => {
                 ui.painter()
                     .rect_filled(img_rect, 8., p.surface_container_highest);
             }
         }
         // Cached per visible entry so scrolling doesn't re-measure labels every frame.
-        let display = match self.gallery_labels.2.get(&i) {
-            Some(d) => d.clone(),
-            None => {
-                let d = two_line_middle(ui, &label, font, cell.width() - 20.);
-                self.gallery_labels.2.insert(i, d.clone());
-                d
-            }
-        };
+        let display = self
+            .gallery_labels
+            .2
+            .entry(i)
+            .or_insert_with(|| two_line_middle(ui, label, font, cell.width() - 20.));
         let label_rect = Rect::from_min_size(
             pos2(inner.left(), inner.bottom() - label_h),
             vec2(inner.width(), label_h),
         );
         let mut lui = ui.new_child(UiBuilder::new().max_rect(label_rect));
-        two_lines(&mut lui, &display, t, font.clone(), fg, inner.width());
+        two_lines(&mut lui, display, t, font.clone(), fg, inner.width());
         resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::GridCell, true, selected, &label)
+            egui::WidgetInfo::selected(egui::Role::GridCell, true, selected, label)
         });
-        if resp.clicked() {
-            self.tree.focused = false;
-            self.set_index(i);
-            if resp.double_clicked() {
-                self.set_gallery(false);
-            }
+        let click = resp.clicked().then(|| resp.double_clicked());
+        if unavailable {
+            ui.ctx().accesskit_node_builder(resp.id, |node| {
+                node.set_description("Thumbnail unavailable")
+            });
+            resp.on_hover_text("Thumbnail unavailable");
         }
+        click
     }
 
     /// Top-bar icon button opening a card-size slider.
@@ -812,7 +884,7 @@ impl Viewer {
             "Information",
             p,
             info_on,
-            vec2(36., 40.),
+            material::ICON_BUTTON_SIZE,
             has_entry,
         );
         if has_entry {
