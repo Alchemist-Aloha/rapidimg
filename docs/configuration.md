@@ -67,8 +67,8 @@ can use to keep recently viewed and upcoming images ready.
 | Preset | Image cache | Thumbnail cache | Preload ahead / behind | Concurrent preloads / thumbnails |
 | --- | ---: | ---: | ---: | ---: |
 | Low | 128 MiB | 32 MiB | 0 / 0 | 0 / 1 |
-| Balanced | 512 MiB | 128 MiB | 2 / 1 | 1 / 2 |
-| High | 1,024 MiB | 256 MiB | 4 / 2 | 2 / 4 |
+| Balanced | 512 MiB | 128 MiB | 2 / 1 | 1 / 8 |
+| High | 1,024 MiB | 256 MiB | 4 / 2 | 2 / 16 |
 
 Explicit `cache_limit_mb`, `prefetch_ahead`, and `prefetch_behind` in the TOML file override
 their preset values. With explicit prefetch counts, Low allows one speculative decode.

@@ -6,6 +6,10 @@ All notable changes to this project are documented here. Format:
 
 ## [Unreleased]
 
+### Changed
+
+- The gallery fills in faster after switching from an image: 35 cards of 24 MP photos take 0.9 s instead of 2.1 s, or 0.3 s when HEIC files carry their own thumbnail (as phone and camera photos do). JPEG thumbnails decode at reduced size, and more thumbnails decode at once (8 on Balanced, 16 on High).
+
 ### Fixed
 
 - The gallery app bar keeps its actions at the right edge, moving them below the title when space is tight.

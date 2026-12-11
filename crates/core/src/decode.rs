@@ -267,11 +267,74 @@ fn thumbnail_unguarded(bytes: &[u8], name: &str, max_side: u32) -> Result<Decode
         raw_embedded(bytes, true)?
     } else if fmt == Fmt::Svg {
         decode_svg(bytes, |_, _| max_side)?
+    } else if let Some(d) = reduced(bytes, fmt, max_side)
+        .inspect_err(|e| log::debug!("{name}: reduced-size decode failed, decoding in full: {e:#}"))
+        .ok()
+        .flatten()
+    {
+        finish_exif(d, bytes, true)?
     } else {
         decode_plain(bytes, fmt, true)?
     };
     limit_size(&mut d, max_side, true);
     Ok(d)
+}
+
+/// Decode at about thumbnail size instead of full size, where the format allows it: JPEG by
+/// scaling in the DCT (1/2 to 1/8; 24 MP: 82 -> 52 ms), WebP through libwebp's scaler (no
+/// faster, but without a full-size buffer), HEIF from its embedded thumbnail (165 -> 13 ms).
+/// `None` when it doesn't apply; the caller then decodes in full.
+fn reduced(b: &[u8], fmt: Fmt, max_side: u32) -> Result<Option<Decoded>> {
+    match fmt {
+        Fmt::Jpeg => {
+            use jpeg_decoder::PixelFormat;
+            let mut dec = jpeg_decoder::Decoder::new(b);
+            dec.read_info()?;
+            let info = dec.info().ok_or_else(|| anyhow!("jpeg: no header"))?;
+            if u64::from(info.width) * u64::from(info.height) > MAX_PIXELS {
+                bail!("jpeg: {}x{} is too large", info.width, info.height);
+            }
+            let c = match info.pixel_format {
+                PixelFormat::RGB24 => 3,
+                PixelFormat::L8 => 1,
+                _ => return Ok(None), // CMYK and 16-bit: zune-jpeg converts them
+            };
+            let side = max_side.min(u16::MAX.into()) as u16;
+            let (w, h) = dec.scale(side, side)?;
+            let px = expand(dec.decode()?, c);
+            Ok(Some(rgba(w.into(), h.into(), px, "JPEG")))
+        }
+        #[cfg(feature = "libwebp")]
+        Fmt::Webp => {
+            let dec = image_webp::WebPDecoder::new(Cursor::new(b))?;
+            let (w, h) = dec.dimensions();
+            if dec.is_animated() || w.max(h) <= max_side {
+                return Ok(None);
+            }
+            let s = f64::from(max_side) / f64::from(w.max(h));
+            let fit = |v: u32| ((f64::from(v) * s).round() as u32).max(1);
+            let (w, h) = (fit(w), fit(h));
+            let px =
+                libwebp_rgba(b, w, h, true).ok_or_else(|| anyhow!("libwebp: decode failed"))?;
+            Ok(Some(rgba(w, h, px, "WebP")))
+        }
+        #[cfg(feature = "system-libheif")]
+        Fmt::Heif => {
+            // Phones and cameras store a small rendition; use it when it fills a card.
+            let ctx = libheif_rs::HeifContext::read_from_bytes(b)?;
+            let main = ctx.primary_image_handle()?;
+            let mut ids = vec![0; main.number_of_thumbnails()];
+            main.thumbnail_ids(&mut ids);
+            for id in ids {
+                let thumb = main.thumbnail(id)?;
+                if thumb.width().max(thumb.height()) >= max_side {
+                    return libheif_rgba(&thumb, None).map(Some);
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
 }
 
 fn rgba(width: u32, height: u32, rgba: Vec<u8>, format: &'static str) -> Decoded {
@@ -371,7 +434,7 @@ fn decode_plain(b: &[u8], fmt: Fmt, first_frame_only: bool) -> Result<Decoded> {
                 return Decoded::animated(w, h, frames, "WebP");
             }
             #[cfg(feature = "libwebp")]
-            if let Some(px) = libwebp_rgba(b, w, h) {
+            if let Some(px) = libwebp_rgba(b, w, h, false) {
                 return Ok(rgba(w, h, px, "WebP"));
             }
             let mut buf = vec![
@@ -634,14 +697,23 @@ fn decode_heif(b: &[u8]) -> Result<Decoded> {
 
 #[cfg(feature = "system-libheif")]
 fn decode_libheif(b: &[u8]) -> Result<Decoded> {
-    use libheif_rs::{ColorSpace, DecodingOptions, HeifContext, LibHeif, RgbChroma};
-    let lib = LibHeif::new();
+    use libheif_rs::{DecodingOptions, HeifContext};
     let ctx = HeifContext::read_from_bytes(b)?;
     let handle = ctx.primary_image_handle()?;
     let mut opts = DecodingOptions::new().ok_or_else(|| anyhow!("heif: no decoding options"))?;
     // libheif's default is one codec thread; libde265 needs more to decode WPP rows in parallel.
     opts.set_num_codec_threads(std::thread::available_parallelism().map_or(1, |n| n.get() as u32));
-    let img = lib.decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), Some(opts))?;
+    libheif_rgba(&handle, Some(opts))
+}
+
+/// Decode one libheif image (with its irot/imir applied) to RGBA.
+#[cfg(feature = "system-libheif")]
+fn libheif_rgba(
+    handle: &libheif_rs::ImageHandle,
+    opts: Option<libheif_rs::DecodingOptions>,
+) -> Result<Decoded> {
+    use libheif_rs::{ColorSpace, LibHeif, RgbChroma};
+    let img = LibHeif::new().decode(handle, ColorSpace::Rgb(RgbChroma::Rgba), opts)?;
     let plane = img
         .planes()
         .interleaved
@@ -817,12 +889,17 @@ fn fill_exif(info: &mut ImageInfo, ex: &exif::Exif) -> u32 {
 /// Still WebP through libwebp into an RGBA buffer we own. `use_threads` runs the loop filter
 /// on a second thread (24 MP: 107 -> 70 ms). `None` lets image-webp try.
 #[cfg(feature = "libwebp")]
-fn libwebp_rgba(b: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+/// Decode into `w`×`h` RGBA; `scaled` resizes to that instead of requiring the image's size.
+fn libwebp_rgba(b: &[u8], w: u32, h: u32, scaled: bool) -> Option<Vec<u8>> {
     use libwebp_sys::{VP8StatusCode, WEBP_CSP_MODE, WebPDecode, WebPDecoderConfig};
     let stride = w as usize * 4;
     let mut out = vec![0u8; stride * h as usize];
     let mut cfg = WebPDecoderConfig::new().ok()?;
     cfg.options.use_threads = 1;
+    if scaled {
+        cfg.options.use_scaling = 1;
+        (cfg.options.scaled_width, cfg.options.scaled_height) = (w as i32, h as i32);
+    }
     cfg.output.colorspace = WEBP_CSP_MODE::MODE_RGBA;
     cfg.output.is_external_memory = 1;
     cfg.output.u.RGBA.rgba = out.as_mut_ptr();
@@ -1517,12 +1594,12 @@ mod tests {
         image_webp::WebPEncoder::new(&mut file)
             .encode(&px, w, h, image_webp::ColorType::Rgba8)
             .unwrap();
-        assert_eq!(libwebp_rgba(&file, w, h).unwrap(), px);
+        assert_eq!(libwebp_rgba(&file, w, h, false).unwrap(), px);
         let mut dec = image_webp::WebPDecoder::new(Cursor::new(&file)).unwrap();
         let mut buf = vec![0; dec.output_buffer_size().unwrap()];
         dec.read_image(&mut buf).unwrap();
         assert_eq!(buf, px);
-        assert!(libwebp_rgba(&file[..file.len() / 2], w, h).is_none());
+        assert!(libwebp_rgba(&file[..file.len() / 2], w, h, false).is_none());
     }
 
     #[test]
@@ -1612,6 +1689,35 @@ mod tests {
         let f = decode(&raf, "x.raf", Want::Full, &cfg, None, None).unwrap();
         assert_eq!(f.stage, Stage::RawFull);
         assert!(f.width >= p.width);
+    }
+
+    #[test]
+    fn reduced_thumbnails_match_full_decodes() {
+        use crate::ui::THUMB;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let mut cases = vec![("synthetic-plasma-24mp.jpg", Fmt::Jpeg, 750)];
+        #[cfg(feature = "libwebp")]
+        cases.push(("synthetic-plasma-24mp.webp", Fmt::Webp, 256));
+        #[cfg(feature = "system-libheif")]
+        cases.push(("beatles-thumbnail.heic", Fmt::Heif, 256));
+        for (name, fmt, w) in cases {
+            let b = std::fs::read(dir.join(name)).unwrap();
+            assert_eq!(reduced(&b, fmt, THUMB).unwrap().unwrap().width, w, "{name}");
+            let t = thumbnail(&b, name, THUMB).unwrap();
+            let mut full = decode_plain(&b, fmt, true).unwrap();
+            limit_size(&mut full, THUMB, true);
+            assert_eq!((t.width, t.height), (full.width, full.height), "{name}");
+            let diff = t.pixels.iter().zip(&full.pixels);
+            let mean =
+                diff.map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>() / t.pixels.len() as u64;
+            assert!(mean <= 6, "{name}: mean difference {mean}");
+        }
+        // A thumbnail smaller than the card is not used.
+        #[cfg(feature = "system-libheif")]
+        {
+            let b = std::fs::read(dir.join("beatles-thumbnail.heic")).unwrap();
+            assert!(reduced(&b, Fmt::Heif, 512).unwrap().is_none());
+        }
     }
 
     #[test]

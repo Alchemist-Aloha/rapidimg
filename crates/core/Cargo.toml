@@ -27,6 +27,8 @@ natord = "1.0"
 log = "0.4"
 zune-jpeg = "0.5"
 zune-core = "0.5"
+# Thumbnails only: DCT-scaled decoding, which zune-jpeg lacks.
+jpeg-decoder = "0.3"
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["gif", "png", "bmp", "tiff", "ico"] }
 image-webp = "0.2"

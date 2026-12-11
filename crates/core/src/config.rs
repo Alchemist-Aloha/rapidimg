@@ -445,8 +445,8 @@ impl Config {
         let (images, thumbs, ahead, behind, preload_jobs, thumb_jobs) =
             match self.performance.memory_aggressiveness {
                 MemoryAggressiveness::Low => (128usize, 32, 0, 0, 1, 1),
-                MemoryAggressiveness::Balanced => (512, 128, 2, 1, 1, 2),
-                MemoryAggressiveness::High => (1024, 256, 4, 2, 2, 4),
+                MemoryAggressiveness::Balanced => (512, 128, 2, 1, 1, 8),
+                MemoryAggressiveness::High => (1024, 256, 4, 2, 2, 16),
             };
         MemoryPolicy {
             image_bytes: self

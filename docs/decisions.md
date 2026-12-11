@@ -419,3 +419,31 @@ build already needs `nasm`). Still images use libwebp. Animated WebP and builds 
 - **Not fixed:** gpui-kit's monospace check still logs a warning for
   `gpui-kit-font-that-is-not-installed` inside `gpui_kit::init`, before the app can intervene.
 
+## 2026-12-11: cheaper gallery thumbnails, eight at once on Balanced
+
+Supersedes the job counts of "cap concurrent gallery thumbnail jobs at half the pool"; the
+memory presets had since lowered them to 1 / 2 / 4. With two jobs, 35 visible 24 MP cards
+took 2.1 s to fill while 29 of 31 pool threads idled.
+
+Measured on 48 × 24 MP JPEG/HEIC/WebP, 32 threads, 35 visible cells; ms after Tab:
+
+| Change | First | 12th | Last |
+| --- | --- | --- | --- |
+| Before (2 jobs, full decodes) | 114 | 728 | 2074 |
+| Reduced JPEG/WebP decode | 96 | 661 | 1929 |
+| + 8 jobs | 98 | 350 | 864 |
+| + 16 jobs | 101 | 278 | 783 |
+| 8 jobs + HEICs with embedded thumbnails | 31 | 113 | 309 |
+
+- **jpeg-decoder for JPEG thumbnails:** zune-jpeg can't scale in the DCT. jpeg-decoder's 1/8
+  decode is 82 → 52 ms (entropy decoding still dominates) and its output is ~1.5 MB instead
+  of 96 MB. Full-size views stay on zune-jpeg. CMYK and 16-bit JPEGs keep the full path.
+- **WebP scaling:** no faster (VP8 decoding dominates), but libwebp rescales row by row, so the
+  job holds no full-size buffer.
+- **HEIF thumbnail item** only when its longer side reaches the card size (phones and cameras
+  store 320 px or more); otherwise the primary image is decoded.
+- **8 / 16 jobs:** 16 saves only 80 ms more over 8 on Balanced, so Balanced stays at 8. Formats
+  without a reduced path (AVIF, JXL, PNG, full HEIF) still hold a full-size buffer per job, so
+  worst-case transient memory on Balanced is ~8 × 96 MB for 24 MP. Low stays at one job.
+- shortcut: no persistent (freedesktop) thumbnail cache, so every gallery visit after a
+  restart decodes again; add one if large folders are revisited often.

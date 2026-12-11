@@ -186,6 +186,9 @@ RGBA8 in parallel rows. jxl-oxide's own `ImageStream` does that one sample at a 
 Animations (GIF, APNG, animated WebP) come back as fully composited frames
 (`Decoded::more`), capped at `MAX_ANIM_BYTES`; the viewer advances `frame` on a timer task.
 Gallery thumbnails decode only the first displayed frame of GIF, APNG, or animated WebP.
+`decode::reduced` skips the full-size decode where it can: JPEG through jpeg-decoder's DCT
+scaling (1/2 to 1/8; zune-jpeg has none), WebP through libwebp's scaler, and HEIF through its
+embedded thumbnail when that covers the card. Anything else, or a failure, decodes in full.
 
 ### Screen copy, then source resolution
 
@@ -242,7 +245,7 @@ thumbnails are pinned. Dropping the last `TextureHandle` of an evicted entry fre
   the sizes they had under GPUI. The toolbar wraps and centers complete action groups.
 - Gallery: a `ScrollArea::show_rows` of grid rows. The rows laid out in a frame queue their
   thumbnails (`request_thumb` → `thumbs_queue`, in reading order) and record `gallery_visible`.
-  `start_thumbs` caps concurrent decodes at one (Low), two (Balanced), or four (High),
+  `start_thumbs` caps concurrent decodes at one (Low), eight (Balanced), or sixteen (High),
   limited by pool size. It drops queued cells that have scrolled out of view. A listing
   generation prevents late thumbnails from being assigned to a reordered row. Jobs are
   counted until their one `Msg::Thumb` reply even if the source changed in the meantime.
