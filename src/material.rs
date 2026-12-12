@@ -42,7 +42,7 @@ icons! {
     LayoutGrid => "layout-grid",
     Maximize => "maximize",
     Minus => "minus",
-    MousePointer => "mouse-pointer",
+    Mouse => "mouse",
     Palette => "palette",
     PanelLeftClose => "panel-left-close",
     PanelLeftOpen => "panel-left-open",

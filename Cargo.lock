@@ -4538,6 +4538,7 @@ dependencies = [
  "heic-rs",
  "image",
  "image-webp",
+ "jiff",
  "jpeg-decoder",
  "jxl-oxide",
  "jxl-render",

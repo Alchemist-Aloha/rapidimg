@@ -668,6 +668,23 @@ impl Viewer {
                         (f.picks, f.menu)
                     });
                 (picks, menu) = output.inner;
+                // More rows below: fade the last 24 px into the page so the cut reads as scroll.
+                let view = output.inner_rect;
+                if output.state.clamped_offset().y + view.height() < output.content_size.y - 1. {
+                    let fade_rect = egui::Rect::from_min_max(
+                        pos2(page_rect.left(), view.bottom() - 24.),
+                        pos2(view.right() - scroll_w, view.bottom()),
+                    );
+                    let mut mesh = egui::Mesh::default();
+                    let clear = p.surface_container.gamma_multiply(0.);
+                    mesh.colored_vertex(fade_rect.left_top(), clear);
+                    mesh.colored_vertex(fade_rect.right_top(), clear);
+                    mesh.colored_vertex(fade_rect.right_bottom(), p.surface_container);
+                    mesh.colored_vertex(fade_rect.left_bottom(), p.surface_container);
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    ui.painter().add(mesh);
+                }
                 if dock_footer {
                     let footer =
                         egui::Rect::from_min_max(pos2(full.left(), body.bottom()), full.max);

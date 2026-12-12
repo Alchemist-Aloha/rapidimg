@@ -92,27 +92,20 @@ pub fn human_size(b: u64) -> String {
     }
 }
 
-/// `2026-12-08 20:27 UTC`, without a date-time dependency.
-pub fn utc_minutes(t: SystemTime) -> String {
-    let secs = t
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y}-{m:02}-{d:02} {:02}:{:02} UTC",
-        rem / 3600,
-        rem % 3600 / 60
-    )
+/// `2026-12-08 15:27 EST`: minutes in the system time zone.
+pub fn local_minutes(t: SystemTime) -> String {
+    zoned_minutes(t, jiff::tz::TimeZone::system())
+}
+
+fn zoned_minutes(t: SystemTime, tz: jiff::tz::TimeZone) -> String {
+    match jiff::Timestamp::try_from(t) {
+        Ok(ts) => ts
+            .to_zoned_datetime(tz)
+            .strftime("%Y-%m-%d %H:%M %Z")
+            .to_string(),
+        // Outside jiff's range (year ±9999): nothing meaningful to show.
+        Err(_) => "?".into(),
+    }
 }
 
 /// Fuzzy match score against the normalized filename; contiguous and word-start hits win.
@@ -236,8 +229,17 @@ mod tests {
     #[test]
     fn dates_sizes_delays() {
         assert_eq!(
-            utc_minutes(UNIX_EPOCH + Duration::from_secs(1_796_761_622)),
+            zoned_minutes(
+                UNIX_EPOCH + Duration::from_secs(1_796_761_622),
+                jiff::tz::TimeZone::UTC
+            ),
             "2026-12-08 20:27 UTC"
+        );
+        // Fixed offset: no dependency on the test machine's zoneinfo.
+        let tz = jiff::tz::TimeZone::fixed(jiff::tz::offset(-5));
+        assert!(
+            zoned_minutes(UNIX_EPOCH + Duration::from_secs(1_796_761_622), tz)
+                .starts_with("2026-12-08 15:27 ")
         );
         assert_eq!(human_size(1536), "2 KB");
         assert_eq!((frame_delay_ms(0), frame_delay_ms(40)), (100, 40));

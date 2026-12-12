@@ -6,7 +6,7 @@
 use super::{Viewer, Workspace, corner_uvs, past_dead_zone};
 use crate::material::{self, Emphasis, Icon};
 use crate::theme::GpuiText;
-use crate::theme::{Palette, Type, Weight};
+use crate::theme::{Palette, Type, Weight, blend, fade};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, Mesh, Order, Pos2, Rect,
     RichText, Sense, Stroke, TextureOptions, Ui, UiBuilder, Vec2, pos2, text::LayoutJob, vec2,
@@ -14,7 +14,7 @@ use eframe::egui::{
 use rapidimg_core::config::{self, CanvasBg, InfoStyle, OverlayTrigger, ScrollAction, ToolbarShow};
 use rapidimg_core::decode::Stage;
 use rapidimg_core::ui::{
-    CHECKER_CELL, GRID_INSET, LOADING_DELAY_MS, SORTS, base_name, grid, human_size, utc_minutes,
+    CHECKER_CELL, GRID_INSET, LOADING_DELAY_MS, SORTS, base_name, grid, human_size, local_minutes,
 };
 use std::time::{Duration, Instant};
 
@@ -740,6 +740,14 @@ impl Viewer {
                 egui::StrokeKind::Inside,
             );
         }
+        // Mid-tone cells under every thumbnail (opaque ones cover them), so dark and light
+        // content of transparent images both stay visible on the tile.
+        let base = p.surface_container_low;
+        let checker = self.checker_texture(
+            ui.ctx(),
+            blend(base, fade(p.on_surface, 0.25)),
+            blend(base, fade(p.on_surface, 0.4)),
+        );
         let label = base_name(&self.entries[i].name);
         let line = t.line(font);
         let inner = cell.shrink(8.);
@@ -754,8 +762,11 @@ impl Viewer {
                 let (w, h) = (w as f32, h as f32);
                 let s = (img_rect.width() / w).min(img_rect.height() / h);
                 let r = Rect::from_center_size(img_rect.center(), vec2(w * s, h * s));
+                let tex = th.0.id();
+                let uv = Rect::from_min_size(Pos2::ZERO, r.size() / CHECKER_CELL);
+                ui.painter().image(checker, r, uv, Color32::WHITE);
                 ui.painter().image(
-                    th.0.id(),
+                    tex,
                     r,
                     Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
                     Color32::WHITE,
@@ -1016,9 +1027,10 @@ impl Viewer {
 
     fn toolbar_actions(&mut self, ui: &mut Ui, p: &Palette) {
         // Center intact groups; only wrap at the split between zoom and viewer controls.
+        // Groups: zoom | gallery, jump, Information, Settings | toolbar mode, split by dividers.
         let zoom_width = 3. * 36. + 2. * 4.;
-        let viewer_width = 5. * 36. + 4. * 4.;
-        let width = zoom_width + 4. + viewer_width;
+        let viewer_width = 5. * 36. + 5. * 4. + DIVIDER_W;
+        let width = zoom_width + 2. * 4. + DIVIDER_W + viewer_width;
         let together = ui.available_width() >= width;
         let layout = Layout::left_to_right(Align::Center);
         ui.vertical_centered(|ui| {
@@ -1036,8 +1048,9 @@ impl Viewer {
             };
             let tools = |ui: &mut Ui, viewer: &mut Self| {
                 viewer.viewer_tools(ui, p);
+                toolbar_divider(ui, p);
                 let (label, icon) = match viewer.cfg.toolbar.show {
-                    ToolbarShow::Mouse => ("Toolbar: show on mouse movement", Icon::MousePointer),
+                    ToolbarShow::Mouse => ("Toolbar: show on mouse movement", Icon::Mouse),
                     ToolbarShow::Always => ("Toolbar: always shown", Icon::Pin),
                     ToolbarShow::Key => ("Toolbar: hidden, toggle with key", Icon::EyeOff),
                 };
@@ -1048,6 +1061,7 @@ impl Viewer {
             if together {
                 ui.allocate_ui_with_layout(vec2(width, 40.), layout, |ui| {
                     zoom(ui, self);
+                    toolbar_divider(ui, p);
                     tools(ui, self);
                 });
             } else {
@@ -1237,7 +1251,7 @@ impl Viewer {
             ),
         ];
         if let Some(m) = e.modified {
-            rows.push((None, "Modified".into(), utc_minutes(m)));
+            rows.push((None, "Modified".into(), local_minutes(m)));
         }
         let shown = self
             .shown
@@ -1338,4 +1352,17 @@ impl Viewer {
             self.poke_info();
         }
     }
+}
+
+/// Width of [`toolbar_divider`], including its side space.
+const DIVIDER_W: f32 = 9.;
+
+/// A short vertical rule between toolbar groups.
+fn toolbar_divider(ui: &mut Ui, p: &Palette) {
+    let (r, _) = ui.allocate_exact_size(vec2(DIVIDER_W, 40.), Sense::hover());
+    ui.painter().vline(
+        r.center().x,
+        r.center().y - 10.0..=r.center().y + 10.,
+        Stroke::new(1., p.outline_variant),
+    );
 }

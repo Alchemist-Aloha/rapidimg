@@ -193,8 +193,13 @@ impl Viewer {
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut search.query)
                                         .id(editor)
-                                        .hint_text("Jump to file…")
+                                        .hint_text(
+                                            RichText::new("Jump to file…")
+                                                .gpui(t.base())
+                                                .color(p.on_surface_variant),
+                                        )
                                         .font(t.base())
+                                        .align(egui::Align2::LEFT_CENTER)
                                         .desired_width(input_w)
                                         .min_size(vec2(input_w, entry_h))
                                         .margin(Margin::ZERO)
